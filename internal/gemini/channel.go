@@ -59,7 +59,10 @@ type channel struct {
 	aid   int
 	ended bool
 	// responded 表示已取得第一个长轮询的响应头
-	responded bool
+	responded   bool
+	binaryProto bool
+	ready       chan struct{}
+	readyOnce   sync.Once
 }
 
 // streamRecord 是生成流中的一条记录：生成载荷、Bard 错误码、上游状态错误或本轮收尾
@@ -70,11 +73,15 @@ type streamRecord struct {
 	end      bool
 }
 
-// channelHeaders 返回握手时与会话绑定的 $httpHeaders：登录会话带 SAPISIDHASH 授权与账号序号，扩展头写成 base64 protobuf，消息按 JSPB 编码
-func (c *Client) channelHeaders(bootstrap Bootstrap, modelHeader []byte, requestID string) string {
+// channelHeaders 返回握手时与会话绑定的 $httpHeaders：登录会话带 SAPISIDHASH 授权与账号序号，扩展头写成 base64 protobuf，binaryProto 为真时使用 Chrome 的 application/x-protobuf 线格式
+func (c *Client) channelHeaders(bootstrap Bootstrap, modelHeader []byte, requestID string, binaryProto bool) string {
 	var lines []string
 	if !c.guest {
 		lines = append(lines, "Authorization:"+c.sapisidHash(time.Now()), "X-Goog-AuthUser:"+strconv.Itoa(c.authUser))
+	}
+	contentType := "application/json+protobuf"
+	if binaryProto {
+		contentType = "application/x-protobuf"
 	}
 	encode := base64.StdEncoding.EncodeToString
 	lines = append(lines,
@@ -84,7 +91,7 @@ func (c *Client) channelHeaders(bootstrap Bootstrap, modelHeader []byte, request
 		"x-goog-ext-73010989-bin:"+encode(encodeJSPB([]any{0})),
 		"x-goog-ext-525005358-bin:"+encode(encodeJSPB([]any{requestID, 1})),
 		"x-goog-ext-73010990-bin:"+encode(encodeJSPB([]any{0, 0, 0})),
-		"X-WebChannel-Content-Type:application/json+protobuf",
+		"X-WebChannel-Content-Type:"+contentType,
 	)
 	return strings.Join(lines, "\r\n") + "\r\n"
 }
@@ -102,7 +109,15 @@ func (c *Client) sapisidHash(now time.Time) string {
 	return "SAPISIDHASH " + hash("SAPISID") + " SAPISID1PHASH " + hash("__Secure-1PAPISID") + " SAPISID3PHASH " + hash("__Secure-3PAPISID")
 }
 
-// encodeJSPB 把 JSPB 数组按下标 n 对应字段 n+1 编码为 protobuf：null 省略，整数写 varint，字符串写长度字段，整数切片写 packed 字段，其余数组写嵌套消息
+// repeatedMessages 表示 JSPB 中同字段编号的重复嵌套消息，按 JSON 编码为普通二维数组，按 protobuf 编码时逐项写出同字段 BytesType 标签
+type repeatedMessages [][]any
+
+// MarshalJSON 把 repeatedMessages 按 JSON 编码为二维数组
+func (r repeatedMessages) MarshalJSON() ([]byte, error) {
+	return json.Marshal([][]any(r))
+}
+
+// encodeJSPB 把 JSPB 数组按下标 n 对应字段 n+1 编码为 protobuf：null 省略，整数写 varint，字符串写长度字段，整数切片写 packed 字段，repeatedMessages 写重复消息字段，其余数组写嵌套消息
 func encodeJSPB(values []any) []byte {
 	var out []byte
 	for index, value := range values {
@@ -127,6 +142,10 @@ func encodeJSPB(values []any) []byte {
 				nested[position] = element
 			}
 			out = protowire.AppendBytes(protowire.AppendTag(out, number, protowire.BytesType), encodeJSPB(nested))
+		case repeatedMessages:
+			for _, element := range item {
+				out = protowire.AppendBytes(protowire.AppendTag(out, number, protowire.BytesType), encodeJSPB(element))
+			}
 		case []any:
 			out = protowire.AppendBytes(protowire.AppendTag(out, number, protowire.BytesType), encodeJSPB(item))
 		default:
@@ -194,7 +213,7 @@ func (c *Client) channelRequest(ctx context.Context, method, query, body string,
 }
 
 // openChannel 以握手请求建立 processSession 会话，headers 为与会话绑定的 $httpHeaders
-func (c *Client) openChannel(ctx context.Context, headers string) (*channel, error) {
+func (c *Client) openChannel(ctx context.Context, headers string, binaryProto bool) (*channel, error) {
 	rid := rand.IntN(100000)
 	query := "VER=8&RID=" + strconv.Itoa(rid) + "&CVER=22&X-HTTP-Session-Id=gsessionid&%24httpHeaders=" + channelEscape(headers) + "&zx=" + channelZX() + "&t=1"
 	resp, err := c.channelRequest(ctx, http.MethodPost, query, "count=0", false)
@@ -214,19 +233,30 @@ func (c *Client) openChannel(ctx context.Context, headers string) (*channel, err
 	if match == nil || gsessionid == "" {
 		return nil, retryableProtocolError(fmt.Sprintf("建立生成会话时官网没有返回会话: %s", body), nil)
 	}
-	return &channel{client: c, gsessionid: gsessionid, sid: string(match[1]), rid: rid + 1}, nil
+	return &channel{client: c, gsessionid: gsessionid, sid: string(match[1]), rid: rid + 1, binaryProto: binaryProto, ready: make(chan struct{})}, nil
 }
 
-// send 在一个上行请求中依次发送 JSPB 编码的 messages
+// send 在一个上行请求中依次发送编码后的 messages
 func (ch *channel) send(ctx context.Context, messages ...any) error {
 	ch.mu.Lock()
 	var body strings.Builder
 	body.WriteString("count=" + strconv.Itoa(len(messages)) + "&ofs=" + strconv.Itoa(ch.ofs))
 	for index, message := range messages {
-		encoded, err := pageJSON(message)
-		if err != nil {
-			ch.mu.Unlock()
-			return fmt.Errorf("encode processSession message: %w", err)
+		var encoded string
+		if ch.binaryProto {
+			values, ok := message.([]any)
+			if !ok {
+				ch.mu.Unlock()
+				return fmt.Errorf("encode processSession binary message: unexpected %T", message)
+			}
+			encoded = base64.StdEncoding.EncodeToString(encodeJSPB(values))
+		} else {
+			var err error
+			encoded, err = pageJSON(message)
+			if err != nil {
+				ch.mu.Unlock()
+				return fmt.Errorf("encode processSession message: %w", err)
+			}
 		}
 		body.WriteString("&req" + strconv.Itoa(index) + "___data__=" + channelEscape(encoded))
 	}
@@ -300,6 +330,7 @@ func (ch *channel) records(ctx context.Context, trace *logging.Request, yield fu
 		}
 		if !ch.responded {
 			ch.responded = true
+			ch.readyOnce.Do(func() { close(ch.ready) })
 			trace.UpstreamResponse(resp.StatusCode)
 		}
 		done, err := ch.readFrames(ctx, tracedReader{reader: resp.Body, trace: trace}, trace, yield)
@@ -346,6 +377,9 @@ func (ch *channel) frame(ctx context.Context, raw json.RawMessage, trace *loggin
 	}
 	if envelope, ok := content.(map[string]any); ok {
 		status, _ := envelope["__sm__"].(map[string]any)
+		if encoded, ok := status["status"].(string); ok {
+			return false, yield(channelBinaryStatus(encoded))
+		}
 		return false, yield(channelStatus(status["status"]))
 	}
 	values, _ := content.([]any)
@@ -355,6 +389,14 @@ func (ch *channel) frame(ctx context.Context, raw json.RawMessage, trace *loggin
 		return false, nil
 	case "close":
 		return true, nil
+	default:
+		if ch.binaryProto && tag != "" {
+			rawProto, err := base64.StdEncoding.DecodeString(tag)
+			if err != nil {
+				return false, fmt.Errorf("解析二进制官网回答失败: %w", err)
+			}
+			return ch.handleBinaryFrame(ctx, rawProto, yield)
+		}
 	}
 	message, _ := arrayAt(values, 0)
 	if len(message) == 4 && message[1] == nil {

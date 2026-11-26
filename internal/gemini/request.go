@@ -70,6 +70,7 @@ type GenerateRequest struct {
 	ModelMode     int
 	ThinkingLevel ThinkingLevel
 	Feature       Feature
+	FormatOption  int
 	// Gem 为在 Gem 中对话时的 Gem ID
 	Gem string
 	// AspectRatio 为生成媒体请求的宽高比，例如 16:9 或 1536x1024，空值使用官网默认

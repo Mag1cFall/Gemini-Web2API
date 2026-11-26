@@ -643,14 +643,18 @@ func responseImageGenerationItems(output CandidateOutput, responseID string) []g
 		if media.Type != gemini.MediaGeneratedImage {
 			continue
 		}
-		_, data, ok := splitDataURL(media.URL)
+		mimeType, data, ok := splitDataURL(media.URL)
 		if !ok {
 			continue
 		}
-		items = append(items, gin.H{
+		item := gin.H{
 			"id": fmt.Sprintf("ig_%s_%d", responseID, len(items)), "type": "image_generation_call",
 			"status": "completed", "result": data,
-		})
+		}
+		if format, ok := strings.CutPrefix(strings.ToLower(mimeType), "image/"); ok && format != "" {
+			item["output_format"] = format
+		}
+		items = append(items, item)
 	}
 	return items
 }
