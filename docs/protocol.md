@@ -278,6 +278,7 @@ payload[24] = ["neon_launch_ultra_policy",[
 | 公开 ID | 官网工具 | featureMode | 能力号 |
 | --- | --- | ---: | ---: |
 | `gemini-3.1-flash-image` | Create image | `14` | `82` |
+| `gemini-gif` | Create image（GIF） | `14` | `82`、`247` |
 | `gemini-video` | Create video | `11` | `71`、`140` |
 | `gemini-music` | Create music | `21` | `139` |
 | `gemini-canvas` | Canvas | `2` | `51` |
@@ -292,7 +293,7 @@ payload[24] = ["neon_launch_ultra_policy",[
 - **模型内容**：显示名称与说明取 Gem 行 `[ID,[名称,说明],[指令]]`，协调模型取账号默认模型，生成请求在 `inner[19]` 写 Gem ID
 - **读取失败**：重读时 Gem 列表读取失败（如 `CNgdBe` 返回 1096“无法加载对话”）沿用上次读到的 Gem；首次初始化就失败的账号不提供 Gem，其余模型照常可用
 
-Task、Deep Research 只在普通会话中提供，视频成品在生成流结束后从会话读取；这三类请求在 `GEMINI_SAVE_HISTORY=false` 时也使用普通会话。Deep Research 与 Create video 的会话保留在账号历史中；Task 会话的删除见 [Task](#task) 的“不保存历史时的清理”。
+Task、Deep Research、GIF 动图只在普通会话中提供，视频与 GIF 成品在生成流结束后从会话读取；这几类请求在 `GEMINI_SAVE_HISTORY=false` 时也使用普通会话。Deep Research、Create image（GIF）与 Create video 的会话保留在账号历史中；Task 会话的删除见 [Task](#task) 的“不保存历史时的清理”。
 
 `payload[19]` 是工具选项组。组槽 `0` 为 featureMode，`3` 为组名，`7` 为选项；选项槽 `0` 为选项 ID，`2` 为默认选中，`3` 为显示名称。Pro 账号的选项组为：
 
@@ -1162,7 +1163,9 @@ candidate[12][7] = [[[
 
 同一 payload 的镜像结构也在 `payload[26][0][0][0][9][0][0][3][18]` 重复 generator tag；当前解码器以候选 rich content 为主读取路径。
 
-服务公开的 `gemini-3.1-flash-image` 见「工具条目」，协调模型为账号默认模型。该 ID 支持对话入口、Gemini `generateContent` 与 `/v1/images/generations`、`/v1/images/edits`；Responses 的 `image_generation` 工具对所选模型发送 Create image。OpenAI Chat/Responses 通过 `provider_model` 返回实际 generator tag。
+服务公开的 `gemini-3.1-flash-image` 见「工具条目」，协调模型为账号默认模型。该 ID 支持对话入口、Gemini `generateContent` / `:predict` 与 `/v1/images/generations`、`/v1/images/edits`（均支持文生图与最多 10 张参考图）；Responses 的 `image_generation` 工具对所选模型发送 Create image。OpenAI Chat/Responses 通过 `provider_model` 返回实际 generator tag。
+
+服务同时公开 `gemini-gif`（Create image 工具并强制选中格式选项 `64`，宽高比自动对齐 `16:9` 或 `9:16`）：该请求在持久化会话中以 `application/x-protobuf` 二进制 WebChannel 通道发送和解码，服务端收到后台生成标记后以 `5s` 间隔调用 `hNvQHb` 轮询直至成品完成，并在 OpenAI `/v1/images/*` 与 Gemini `generateContent`（兼容 `responseModalities: ["IMAGE"]`） / `:predict` 中按标准 `image/gif` 返回，`provider_model` 为 `models/omni_1p5_gif`。
 
 图片生成期间还会先出现根级稀疏进度：
 

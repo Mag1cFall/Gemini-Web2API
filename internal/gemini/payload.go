@@ -6,7 +6,7 @@ func buildGeneratePayload(request GenerateRequest, language string, preferences 
 
 	attachments := any(nil)
 	if len(request.Files) > 0 {
-		values := make([]any, 0, len(request.Files))
+		values := make(repeatedMessages, 0, len(request.Files))
 		for _, file := range request.Files {
 			values = append(values, []any{[]any{file.URL, attachmentType(file.MimeType, file.FileName), nil, file.MimeType, file.FileID}, file.FileName, nil, nil, nil, nil, nil, nil, []any{0}})
 		}
@@ -23,6 +23,14 @@ func buildGeneratePayload(request GenerateRequest, language string, preferences 
 			duration = request.tools.durationOrder
 		}
 		message = append(message, nil, nil, []any{nil, nil, nil, nil, nil, nil, []any{[]any{nil, nil, duration, orientation}}})
+	case request.Feature == FeatureImage && request.FormatOption == 64:
+		var ratio any
+		if request.tools != nil && request.tools.aspectRatio != "" {
+			ratio = request.tools.aspectRatio
+		}
+		imageOpt := []any{nil, ratio, 1}
+		mediaBox := []any{nil, imageOpt, nil, nil, nil, nil, nil, nil, nil, nil, 3}
+		message = append(message, nil, nil, []any{nil, nil, nil, nil, nil, nil, mediaBox})
 	case request.Feature == FeatureDeepResearch:
 		message = append(message, nil, nil, []any{nil, nil, nil, nil, nil, nil, []any{}})
 	case request.tools != nil && request.tools.aspectRatio != "":
@@ -48,12 +56,13 @@ func buildGeneratePayload(request GenerateRequest, language string, preferences 
 	inner[7] = 1
 	inner[10] = 1
 	inner[11] = 0
+	inner[15] = []any{nil, nil, nil, nil, nil, nil, []int{539}}
 	inner[18] = 0
 	if request.Gem != "" {
 		inner[19] = request.Gem
 	}
 	inner[27] = 1
-	inner[30] = []any{4, 27, 28, 16, 19, 12}
+	inner[30] = []int{4, 27, 28, 16, 19, 12}
 	inner[41] = []any{2}
 	if preferences.Bool(preferenceSlot41) {
 		inner[41] = []any{1}
@@ -81,7 +90,7 @@ func buildGeneratePayload(request GenerateRequest, language string, preferences 
 	inner[61] = []any{}
 	if request.personalIntelligence {
 		inner[67] = 1
-		if temporaryChat {
+		if temporaryChat || request.FormatOption != 0 {
 			inner[67] = 0
 		}
 	}

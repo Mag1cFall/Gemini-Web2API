@@ -43,6 +43,8 @@ type FrameDecoder struct {
 	sawEnd          bool
 	// background 表示生成流以后台生成记录或运行中的 Task 状态结束，成品由 hNvQHb 读取
 	background bool
+	// videoBackground 表示生成流已收到 video_generation 后台进度，即使主候选伴随拒答文字先标完成，未收到媒体前仍需进入 hNvQHb 轮询
+	videoBackground bool
 	// awaitIncomplete 表示生成流没有完成的候选时按后台生成处理，用于 Deep Research 计划轮
 	awaitIncomplete bool
 	// continuedCID 是本轮续接的网页会话 ID，新会话为空
@@ -102,7 +104,7 @@ func (d *FrameDecoder) Decode(records func(yield func(streamRecord) error) error
 			return emit(Event{Kind: EventError, Err: protocolErr, FinishReason: FinishError})
 		case record.end:
 			d.sawEnd = true
-			if (d.background || d.awaitIncomplete) && !d.sawComplete && !d.sawError {
+			if ((d.background || d.awaitIncomplete) && !d.sawComplete || d.videoBackground && len(d.media) == 0) && !d.sawError {
 				d.background = true
 				return nil
 			}
@@ -219,6 +221,7 @@ func (d *FrameDecoder) reset() {
 	d.sawError = false
 	d.sawEnd = false
 	d.background = false
+	d.videoBackground = false
 }
 
 // conversationLostError 返回续接的网页会话已失效的 409 错误
@@ -311,6 +314,7 @@ func (d *FrameDecoder) decodeImageProgress(payload []any, emit func(Event) error
 	status, _ := intAt(raw, 1, 2)
 	if tool == "video_generation" {
 		d.background = true
+		d.videoBackground = true
 	}
 	if task, ok := intAt(raw, 12, 4, 0); ok {
 		d.background = task == 4
@@ -447,7 +451,7 @@ func trimTranscriptEnd(text string) string {
 
 // visibleContent 把候选正文原文 raw 转为输出的正文与代码块，返回正文、代码块与引用标记指向的网页来源，代码块偏移为它在正文中的 rune 位置
 func visibleContent(candidate []any, raw string) (string, []codeSnapshot, []Citation) {
-	raw = stripFollowUps(expandImageResults(candidate, renderWidgets(candidate, stripContentCards(candidate, raw))))
+	raw = stripTaskImageTags(candidate, stripFollowUps(expandImageResults(candidate, renderWidgets(candidate, stripContentCards(candidate, raw)))))
 	tables := citationTables(candidate)
 	text, codes := parseStructuredContent(markCitations(restoreAutolinks(expandDocuments(candidate, stripChameleon(raw))), tables))
 	text = trimTranscriptEnd(text)
@@ -512,6 +516,11 @@ func (d *FrameDecoder) decodeMedia(candidate []any, candidateIndex int, session 
 			}
 		}
 	}
+	if raw, ok := richContentField(candidate, 58); ok {
+		if err := d.decodeTaskImages(candidate, candidateIndex, raw, emit); err != nil {
+			return err
+		}
+	}
 	if raw, ok := richContentField(candidate, 59); ok {
 		if err := videoQuotaErrorFromRichContent(raw); err != nil {
 			return err
@@ -520,6 +529,9 @@ func (d *FrameDecoder) decodeMedia(candidate []any, candidateIndex int, session 
 		placeholder, _ := stringAt(candidate, 1, 0)
 		placeholder = generatedVideoPattern.FindString(placeholder)
 		if err := d.emitGeneratedFile(candidate, candidateIndex, MediaGeneratedVideo, file, placeholder, emit); err != nil {
+			return err
+		}
+		if err := d.decodeAnimatedImages(candidate, candidateIndex, raw, emit); err != nil {
 			return err
 		}
 	}
@@ -575,9 +587,155 @@ var (
 	structuredCodePattern = regexp.MustCompile("(?m)^```([^?`\\r\\n]*)\\?(code_reference|code_stdout|code_stderr)&code_event_index=(\\d+)\\r?\\n")
 	// generatedImageTagPattern 匹配正文中标出生成图片位置的图片标记，第 1 组为占位地址去掉 http://googleusercontent.com/ 的部分
 	generatedImageTagPattern = regexp.MustCompile(`<Image alt="[^"]*" src="(image_generation_content/\d+)"/>`)
-	artifactPattern          = regexp.MustCompile("(?m)^(?:https?://googleusercontent\\.com/(?:image_generation_content|generated_video_content|generated_music_content)/\\S+|" + generatedImageTagPattern.String() + ")\\s*")
+	artifactPattern          = regexp.MustCompile("(?m)^(?:https?://googleusercontent\\.com/(?:image_generation_content|generated_video_content|generated_music_content|generated_animated_image)/\\S+|" + generatedImageTagPattern.String() + ")\\s*")
 	generatedVideoPattern    = regexp.MustCompile(`https?://googleusercontent\.com/generated_video_content/\S+`)
 )
+
+// fullSizeImageAssetURL 给生成图/GIF 的 lh3 地址补上 =s0，避免 prepareGeneratedMediaURL 追加 =s1024-rj 把动图压成静态 JPEG
+func fullSizeImageAssetURL(mediaURL, mimeType string) string {
+	if !strings.HasPrefix(strings.ToLower(mimeType), "image/") || !strings.Contains(mediaURL, "lh3.googleusercontent.com/") {
+		return mediaURL
+	}
+	slash := strings.LastIndexByte(mediaURL, '/')
+	if slash >= 0 && !strings.Contains(mediaURL[slash+1:], "=") {
+		return mediaURL + "=s0"
+	}
+	return mediaURL
+}
+
+// decodeAnimatedImages 提取视频模型（models/omni_1p5_gif）在富内容第 60 项 [0][0][9] 下输出的循环 GIF 动图
+func (d *FrameDecoder) decodeAnimatedImages(candidate []any, candidateIndex int, raw any, emit func(Event) error) error {
+	itemsValue, ok := valueAt(raw, 0, 0, 9)
+	if !ok {
+		return nil
+	}
+	items, ok := itemsValue.([]any)
+	if !ok {
+		return nil
+	}
+	generator, _ := stringAt(raw, 0, 0, 1, 2, 2)
+	placeholder, _ := stringAt(raw, 0, 0, 2, 0)
+	for _, entry := range items {
+		mediaURL, _ := stringAt(entry, 3)
+		mimeType, _ := stringAt(entry, 11)
+		if !strings.Contains(mediaURL, "lh3.googleusercontent.com/gg/") || !strings.HasPrefix(strings.ToLower(mimeType), "image/") {
+			continue
+		}
+		fileName, _ := stringAt(entry, 2)
+		if fileName == "" {
+			fileName = "animated_image.gif"
+		}
+		width, _ := intAt(entry, 15, 0)
+		height, _ := intAt(entry, 15, 1)
+		sizeBytes, _ := intAt(entry, 15, 2)
+		if err := d.emitMedia(candidateIndex, &Media{
+			Type:        MediaGeneratedImage,
+			URL:         fullSizeImageAssetURL(mediaURL, mimeType),
+			Title:       fileName,
+			FileName:    fileName,
+			MIMEType:    mimeType,
+			Generator:   generator,
+			Placeholder: placeholder,
+			Width:       width,
+			Height:      height,
+			SizeBytes:   sizeBytes,
+			Offset:      mediaPlaceholderOffset(candidate, placeholder),
+		}, emit); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// taskImageEntry 表示 Task 模式富内容第 59 项中的图片/GIF 文件条目
+type taskImageEntry struct {
+	tag       string
+	fileName  string
+	url       string
+	mimeType  string
+	width     int
+	height    int
+	sizeBytes int
+}
+
+func collectTaskImageEntries(node any, out *[]taskImageEntry) {
+	switch typed := node.(type) {
+	case []any:
+		if len(typed) >= 3 {
+			if tag, ok := typed[0].(string); ok && strings.HasPrefix(tag, "[file-tag:") {
+				if meta, ok := typed[2].([]any); ok {
+					mediaURL, _ := stringAt(meta, 3)
+					mimeType, _ := stringAt(meta, 11)
+					if strings.Contains(mediaURL, "lh3.googleusercontent.com/") && strings.HasPrefix(strings.ToLower(mimeType), "image/") {
+						fileName, _ := stringAt(meta, 2)
+						if fileName == "" {
+							fileName = "image.gif"
+						}
+						width, _ := intAt(meta, 15, 0)
+						height, _ := intAt(meta, 15, 1)
+						sizeBytes, _ := intAt(meta, 15, 2)
+						*out = append(*out, taskImageEntry{
+							tag: tag, fileName: fileName, url: fullSizeImageAssetURL(mediaURL, mimeType),
+							mimeType: mimeType, width: width, height: height, sizeBytes: sizeBytes,
+						})
+						return
+					}
+				}
+			}
+		}
+		for _, child := range typed {
+			collectTaskImageEntries(child, out)
+		}
+	case map[string]any:
+		for _, child := range typed {
+			collectTaskImageEntries(child, out)
+		}
+	}
+}
+
+// decodeTaskImages 提取 Task 模式在富内容第 59 项生成的图片与 GIF 动图
+func (d *FrameDecoder) decodeTaskImages(candidate []any, candidateIndex int, raw any, emit func(Event) error) error {
+	var entries []taskImageEntry
+	collectTaskImageEntries(raw, &entries)
+	for _, item := range entries {
+		if err := d.emitMedia(candidateIndex, &Media{
+			Type:        MediaGeneratedImage,
+			URL:         item.url,
+			Title:       item.fileName,
+			FileName:    item.fileName,
+			MIMEType:    item.mimeType,
+			Placeholder: item.tag,
+			Width:       item.width,
+			Height:      item.height,
+			SizeBytes:   item.sizeBytes,
+			Offset:      mediaPlaceholderOffset(candidate, item.tag),
+		}, emit); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// stripTaskImageTags 仅去掉已转为内联图片/GIF 媒体的 [file-tag: ...]，非图片附件标签保留原样
+func stripTaskImageTags(candidate []any, raw string) string {
+	if !strings.Contains(raw, "[file-tag:") {
+		return raw
+	}
+	field58, ok := richContentField(candidate, 58)
+	if !ok {
+		return raw
+	}
+	var entries []taskImageEntry
+	collectTaskImageEntries(field58, &entries)
+	if len(entries) == 0 {
+		return raw
+	}
+	pairs := make([]string, 0, len(entries)*4)
+	for _, item := range entries {
+		pairs = append(pairs, item.tag+"\n", "", item.tag, "")
+	}
+	return strings.NewReplacer(pairs...).Replace(raw)
+}
 
 func parseStructuredContent(raw string) (string, []codeSnapshot) {
 	if !strings.Contains(raw, "&code_event_index=") {

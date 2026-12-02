@@ -115,6 +115,13 @@ func GeminiRouterHandler(pool *balancer.AccountPool, store *requestdb.Store) gin
 		bindScope(c, pool, model)
 		switch method {
 		case "generateContent", "streamGenerateContent", "countTokens":
+		case "predict":
+			if imageModel(pool, model) {
+				geminiImagePredict(c, pool, model)
+				return
+			}
+			writeGeminiError(c, http.StatusNotFound, "NOT_FOUND", geminiUnsupportedMethod(model, method, geminiMethodCapability(method)))
+			return
 		case "predictLongRunning":
 			if videoModel(pool, model) {
 				geminiVideoOperation(c, pool, store, model)
@@ -595,19 +602,53 @@ func geminiToolBridge(request GeminiGenerateContentRequest) (ToolBridge, []strin
 			return bridge, nil, err
 		}
 		for field := range config {
-			if field == "responseMimeType" || field == "responseJsonSchema" || field == "responseSchema" || field == "responseFormat" || field == "thinkingConfig" || field == "imageConfig" || field == "candidateCount" || field == "stopSequences" || field == "maxOutputTokens" {
+			if field == "responseMimeType" || field == "responseJsonSchema" || field == "responseSchema" || field == "responseFormat" || field == "responseModalities" || field == "thinkingConfig" || field == "imageConfig" || field == "candidateCount" || field == "stopSequences" || field == "maxOutputTokens" {
 				continue
 			}
 			unsupported = append(unsupported, "generationConfig."+field)
 		}
+		if raw, ok := config["responseModalities"]; ok && len(raw) > 0 && string(raw) != "null" {
+			var modalities []string
+			if err := json.Unmarshal(raw, &modalities); err != nil {
+				return bridge, nil, fmt.Errorf("generationConfig.responseModalities 必须是字符串数组")
+			}
+			var hasImage, hasText bool
+			for _, modality := range modalities {
+				switch strings.ToUpper(strings.TrimSpace(modality)) {
+				case "IMAGE":
+					hasImage = true
+				case "TEXT":
+					hasText = true
+				}
+			}
+			if hasImage && !hasText {
+				bridge.ImageOnly = true
+			}
+		}
 		var imageConfig map[string]json.RawMessage
-		_ = json.Unmarshal(config["imageConfig"], &imageConfig)
+		if len(config["imageConfig"]) > 0 && string(config["imageConfig"]) != "null" {
+			if err := json.Unmarshal(config["imageConfig"], &imageConfig); err != nil {
+				return bridge, nil, fmt.Errorf("generationConfig.imageConfig 必须是对象")
+			}
+		}
 		for field := range imageConfig {
-			if field != "aspectRatio" {
+			if field != "aspectRatio" && field != "outputMimeType" {
 				unsupported = append(unsupported, "generationConfig.imageConfig."+field)
 			}
 		}
-		_ = json.Unmarshal(imageConfig["aspectRatio"], &bridge.AspectRatio)
+		var rawAspectRatio string
+		_ = json.Unmarshal(imageConfig["aspectRatio"], &rawAspectRatio)
+		bridge.AspectRatio = normalizeGeminiAspectRatio(rawAspectRatio)
+		if rawOutMime := imageConfig["outputMimeType"]; len(rawOutMime) > 0 && string(rawOutMime) != "null" {
+			var outMime string
+			if err := json.Unmarshal(rawOutMime, &outMime); err != nil {
+				return bridge, nil, fmt.Errorf("generationConfig.imageConfig.outputMimeType 必须是字符串")
+			}
+			outMime = strings.ToLower(strings.TrimSpace(outMime))
+			if outMime != "" && outMime != "image/gif" && outMime != "image/png" && outMime != "image/jpeg" && outMime != "image/webp" {
+				unsupported = append(unsupported, "generationConfig.imageConfig.outputMimeType")
+			}
+		}
 		if raw, ok := config["maxOutputTokens"]; ok {
 			if err := json.Unmarshal(raw, &bridge.MaxTokens); err != nil {
 				return bridge, nil, fmt.Errorf("generationConfig.maxOutputTokens 必须是整数")
@@ -645,7 +686,7 @@ func geminiToolBridge(request GeminiGenerateContentRequest) (ToolBridge, []strin
 			}
 			if format.Image != nil {
 				if format.Image.AspectRatio != "" {
-					bridge.AspectRatio = geminiResponseFormatValue(format.Image.AspectRatio)
+					bridge.AspectRatio = normalizeGeminiAspectRatio(geminiResponseFormatValue(format.Image.AspectRatio))
 				}
 				if format.Image.ImageSize != "" {
 					unsupported = append(unsupported, "generationConfig.responseFormat.image.imageSize")
@@ -656,6 +697,7 @@ func geminiToolBridge(request GeminiGenerateContentRequest) (ToolBridge, []strin
 			}
 		}
 		switch {
+		case strings.HasPrefix(strings.ToLower(strings.TrimSpace(mime)), "image/"):
 		case mime == "text/x.enum":
 			var enum struct {
 				Enum []string `json:"enum"`
@@ -805,7 +847,11 @@ func buildGeminiResponse(result generationResult, bridge ToolBridge, includeThou
 	if includeThoughts && primary.Thought != "" {
 		parts = append(parts, gin.H{"text": primary.Thought, "thought": true})
 	}
-	for _, part := range geminiStructuredParts(content, primary) {
+	displayText := content
+	if bridge.ImageOnly && hasGeneratedImage(primary) {
+		displayText = ""
+	}
+	for _, part := range geminiStructuredParts(displayText, primary) {
 		parts = append(parts, geminiOutputPart(part))
 	}
 	for index, call := range calls {

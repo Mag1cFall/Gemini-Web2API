@@ -25,6 +25,8 @@ type Model struct {
 	ThinkingLevels []ThinkingLevel
 	// Feature 为该 ID 在生成请求中选中的官网工具，普通对话模型为零
 	Feature Feature
+	// FormatOption 为工具菜单中强制选中的选项 ID（如 GIF 格式 64），零表示使用默认选项
+	FormatOption int
 	// Gem 为 Gem 条目的 Gem ID，写入生成请求 19 槽
 	Gem string
 	// PredefinedGem 表示该条目是官网 CNgdBe 类型 3 的 Google 预置 Gem
@@ -38,6 +40,9 @@ type Model struct {
 // ImageModelID 是官网 Create image 工具的公开模型 ID
 const ImageModelID = "gemini-3.1-flash-image"
 
+// GIFModelID 是官网视频/动图工具的 GIF 公开模型 ID
+const GIFModelID = "gemini-gif"
+
 // featureTool 是以独立公开 ID 提供、由账户默认模型协调的官网输入框工具
 type featureTool struct {
 	id          string
@@ -46,16 +51,19 @@ type featureTool struct {
 	feature     Feature
 	// capabilities 为账户能力表 payload[17] 中启用该工具需要的全部能力号
 	capabilities []int
+	// formatOption 为工具子菜单中需强制选中的格式选项 ID（0 表示使用官网默认）
+	formatOption int
 }
 
 // featureTools 是公开为独立模型 ID 的官网工具
 var featureTools = []featureTool{
-	{ImageModelID, "Nano Banana 2", "Gemini Web image generation and editing", FeatureImage, []int{82}},
-	{"gemini-video", "Video", "Gemini Web video generation", FeatureVideo, []int{71, 140}},
-	{"gemini-music", "Music", "Gemini Web music generation", FeatureMusic, []int{139}},
-	{"gemini-canvas", "Canvas", "Gemini Web Canvas documents and code", FeatureCanvas, []int{51}},
-	{"gemini-deep-research", "Deep Research", "Gemini Web Deep Research reports", FeatureDeepResearch, []int{50}},
-	{"gemini-guided-learning", "Guided Learning", "Gemini Web Guided Learning", FeatureLearning, []int{117}},
+	{ImageModelID, "Nano Banana 2", "Gemini Web image generation and editing", FeatureImage, []int{82}, 0},
+	{"gemini-video", "Video", "Gemini Web video generation", FeatureVideo, []int{71, 140}, 0},
+	{GIFModelID, "GIF", "Gemini Web animated GIF generation", FeatureImage, []int{82, 247}, 64},
+	{"gemini-music", "Music", "Gemini Web music generation", FeatureMusic, []int{139}, 0},
+	{"gemini-canvas", "Canvas", "Gemini Web Canvas documents and code", FeatureCanvas, []int{51}, 0},
+	{"gemini-deep-research", "Deep Research", "Gemini Web Deep Research reports", FeatureDeepResearch, []int{50}, 0},
+	{"gemini-guided-learning", "Guided Learning", "Gemini Web Guided Learning", FeatureLearning, []int{117}, 0},
 }
 
 // ModelCatalog 表示单个账号当前可用的模型目录
@@ -131,11 +139,20 @@ type toolChoice struct {
 	durationOrder int
 }
 
-// toolSelection 返回工具选中的选项：各组默认项，请求宽高比时 Aspect ratio 组换成比例最接近的一项；工具没有选项组时为 nil
-func (c ModelCatalog) toolSelection(feature Feature, aspectRatio string) *toolChoice {
+// toolSelection 返回工具选中的选项：各组默认项，请求宽高比时 Aspect ratio 组换成比例最接近的一项，指定 formatOption 时强制选中对应格式选项；工具没有选项组时为 nil
+func (c ModelCatalog) toolSelection(feature Feature, aspectRatio string, formatOption int) *toolChoice {
 	options, ok := c.options[feature]
 	if !ok {
 		return nil
+	}
+	overrideGroup := ""
+	if formatOption > 0 {
+		for _, option := range options {
+			if option.id == formatOption {
+				overrideGroup = option.group
+				break
+			}
+		}
 	}
 	requested, hasRatio := parseAspectRatio(aspectRatio)
 	choice := &toolChoice{options: make([]int, 0)}
@@ -143,8 +160,18 @@ func (c ModelCatalog) toolSelection(feature Feature, aspectRatio string) *toolCh
 	order := make(map[string]int)
 	for _, option := range options {
 		order[option.group]++
+		if formatOption > 0 && option.id == formatOption {
+			choice.options = append(choice.options, option.id)
+			continue
+		}
+		if overrideGroup != "" && option.group == overrideGroup {
+			continue
+		}
 		ratio, isRatio := parseAspectRatio(option.label)
 		if hasRatio && option.group == "Aspect ratio" && isRatio {
+			if formatOption == 64 && option.id != 59 && option.id != 63 {
+				continue
+			}
 			if distance := math.Abs(math.Log(ratio / requested)); distance < closestDistance {
 				closest, closestDistance, closestOrder = option, distance, order[option.group]
 			}
@@ -166,7 +193,7 @@ func (c ModelCatalog) toolSelection(feature Feature, aspectRatio string) *toolCh
 	if closest.id >= 0 {
 		choice.options = append(choice.options, closest.id)
 		choice.aspectRatio, choice.aspectOrder = closest.label, closestOrder
-		if slices.Contains(nativeImageRatios, aspectRatio) {
+		if formatOption == 0 && slices.Contains(nativeImageRatios, aspectRatio) {
 			choice.aspectRatio = aspectRatio
 		}
 	}
@@ -375,9 +402,16 @@ func parseModelCatalog(payload []any) (ModelCatalog, error) {
 			continue
 		}
 		entry := defaultModel
-		entry.ID, entry.DisplayName, entry.Description, entry.Default, entry.Feature, entry.Position = tool.id, tool.displayName, tool.description, false, tool.feature, fmt.Sprintf("tool/%d", tool.feature)
-		if tool.feature == FeatureVideo {
+		pos := fmt.Sprintf("tool/%d", tool.feature)
+		if tool.formatOption > 0 {
+			pos = fmt.Sprintf("tool/%d/%d", tool.feature, tool.formatOption)
+		}
+		entry.ID, entry.DisplayName, entry.Description, entry.Default, entry.Feature, entry.FormatOption, entry.Position = tool.id, tool.displayName, tool.description, false, tool.feature, tool.formatOption, pos
+		if tool.feature == FeatureVideo && tool.formatOption == 0 {
 			entry.Capabilities = append(slices.Clone(entry.Capabilities), "predictLongRunning")
+		}
+		if tool.feature == FeatureImage {
+			entry.Capabilities = append(slices.Clone(entry.Capabilities), "predict")
 		}
 		catalog.add(entry)
 	}

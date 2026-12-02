@@ -400,14 +400,26 @@ func (c *Client) init(ctx context.Context, allowRefresh bool) error {
 // Stream 执行一次生成并只输出规范事件，Deep Research 按官网计划、确认与报告流程执行
 func (c *Client) Stream(ctx context.Context, request GenerateRequest, emit func(Event) error) error {
 	if bootstrap, err := c.bootstrapSnapshot(); err == nil {
-		if model, err := c.resolveRequestModel(bootstrap.Catalog, request.Model); err == nil && model.Feature == FeatureDeepResearch {
-			return c.deepResearch(ctx, request, model, emit)
+		if model, err := c.resolveRequestModel(bootstrap.Catalog, request.Model); err == nil {
+			if model.Feature == FeatureDeepResearch {
+				return c.deepResearch(ctx, request, model, emit)
+			}
 		}
 	}
 	return c.stream(ctx, request, emit, true)
 }
 
+// PromptRequestsGIF 判断普通对话提示词是否明确要求生成 GIF 或动图，这类请求需走持久会话以支持官网视频/动图模型后台轮询
+func PromptRequestsGIF(prompt string) bool {
+	lower := strings.ToLower(prompt)
+	return strings.Contains(lower, "gif") ||
+		strings.Contains(prompt, "动图") ||
+		strings.Contains(prompt, "动态图") ||
+		strings.Contains(lower, "animated")
+}
+
 func (c *Client) stream(ctx context.Context, request GenerateRequest, emit func(Event) error, allowRefresh bool) error {
+	initialCID := request.Conversation.Snapshot().CID
 	version := c.cookieVersion.Load()
 	bootstrap, err := c.bootstrapSnapshot()
 	if err != nil {
@@ -422,10 +434,13 @@ func (c *Client) stream(ctx context.Context, request GenerateRequest, emit func(
 	if model.Feature != 0 {
 		request.Feature = model.Feature
 	}
+	if model.FormatOption != 0 {
+		request.FormatOption = model.FormatOption
+	}
 	request.Gem = model.Gem
-	request.tools = bootstrap.Catalog.toolSelection(request.Feature, request.AspectRatio)
+	request.tools = bootstrap.Catalog.toolSelection(request.Feature, request.AspectRatio, request.FormatOption)
 	request.personalIntelligence = bootstrap.Catalog.personalIntelligence
-	temporaryChat := c.TemporaryChats() && !request.Feature.savedChatOnly() && !request.ClientTools
+	temporaryChat := c.TemporaryChats() && !request.Feature.savedChatOnly() && request.FormatOption == 0 && !request.ClientTools && !(request.Feature == 0 && PromptRequestsGIF(request.Prompt))
 	if request.Conversation.Snapshot().Saved {
 		temporaryChat = false
 	}
@@ -540,17 +555,28 @@ func (c *Client) stream(ctx context.Context, request GenerateRequest, emit func(
 		return err
 	}
 	trace.SetStage("等待官网响应")
-	session, err := c.openChannel(streamCtx, c.channelHeaders(bootstrap, modelHeader, streamRequestID))
+	binaryProto := request.FormatOption != 0
+	session, err := c.openChannel(streamCtx, c.channelHeaders(bootstrap, modelHeader, streamRequestID, binaryProto), binaryProto)
 	if err != nil {
 		return failed(err)
 	}
 	pollCtx, stopPoll := context.WithCancelCause(streamCtx)
 	defer stopPoll(nil)
 	go func() {
+		select {
+		case <-session.ready:
+		case <-time.After(1500 * time.Millisecond):
+		case <-streamCtx.Done():
+			return
+		}
 		err := session.send(streamCtx,
 			[]any{[]any{[]any{1, model.Hash, bootstrap.Language, streamRequestID}, 0, nil, nil, nil, nil, nil, []any{nil, nil, nil, nil, []any{inner, nil, nil, 1}}}},
-			[]any{nil, []any{1, nil, nil, nil, nil, nil, nil, nil, []any{request.Prompt}}},
 		)
+		if err == nil {
+			err = session.send(streamCtx,
+				[]any{nil, []any{1, nil, nil, nil, nil, nil, nil, nil, []any{request.Prompt}}},
+			)
+		}
 		if err == nil && taskTerms {
 			err = c.acceptTaskTerms(ctx, bootstrap, model, request.ThinkingLevel)
 		}
@@ -619,13 +645,26 @@ func (c *Client) stream(ctx context.Context, request GenerateRequest, emit func(
 			}
 		}
 	}
+	cleanupFailedChat := func() {
+		if !temporaryChat && c.TemporaryChats() && initialCID == "" {
+			if cid := decodeState.Snapshot().CID; cid != "" {
+				go func(cid string, mode int, variant string, level ThinkingLevel) {
+					cleanupCtx, cancel := context.WithTimeout(context.Background(), stopTimeout)
+					defer cancel()
+					_ = c.DeleteConversation(cleanupCtx, cid, mode, variant, level)
+				}(cid, model.Mode, model.Variant, request.ThinkingLevel)
+			}
+		}
+	}
 	if err != nil {
+		cleanupFailedChat()
 		if allowRefresh && !guard.Emitted() && renewable(err) && c.refresh != nil {
 			return c.restream(ctx, version, request, emit)
 		}
 		return err
 	}
 	if err := guard.Complete(); err != nil {
+		cleanupFailedChat()
 		return err
 	}
 	if request.Conversation != nil {

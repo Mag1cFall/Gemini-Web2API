@@ -110,6 +110,9 @@ func normalizeCookie(cookie Cookie, requestHost string) Cookie {
 	if cookie.Domain == "" {
 		cookie.Domain = strings.ToLower(requestHost)
 	}
+	if cookie.Domain == ".google.com" && (cookie.Name == "OSID" || cookie.Name == "__Secure-OSID" || strings.HasPrefix(cookie.Name, "__Host-")) {
+		cookie.Domain = strings.ToLower(requestHost)
+	}
 	if cookie.Path == "" {
 		cookie.Path = "/"
 	}
