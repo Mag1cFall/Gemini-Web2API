@@ -94,20 +94,10 @@ type ChatRequest struct {
 	N                   *int               `json:"n,omitempty"`
 	WebSearchOptions    json.RawMessage    `json:"web_search_options,omitempty"`
 	Audio               *ChatAudioOptions  `json:"audio,omitempty"`
-	Modalities          []string           `json:"modalities,omitempty"`
-	Size                string             `json:"size,omitempty"`
-	AspectRatio         string             `json:"aspect_ratio,omitempty"`
-	ImageConfig         *ChatImageConfig   `json:"image_config,omitempty"`
 	ExtraBody           ChatExtraBody      `json:"extra_body,omitempty"`
 	legacyFunctions     bool
 	// TruncateTo 大于 0 时提示词超过这个 token 数就从最早的轮次删起
 	TruncateTo int `json:"-"`
-}
-
-// ChatImageConfig 表示部分插件在 Chat Completions 传入的图片尺寸配置
-type ChatImageConfig struct {
-	AspectRatio string `json:"aspect_ratio,omitempty"`
-	ImageSize   string `json:"image_size,omitempty"`
 }
 
 // ChatExtraBody 表示 Gemini OpenAI 兼容层的 extra_body 扩展
@@ -197,14 +187,13 @@ func ChatCompletionHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 		responseID := fmt.Sprintf("chatcmpl_%d", time.Now().UnixNano())
 		created := time.Now().Unix()
 
-		chatMedia := generationMedia{aspectRatio: chatImageAspectRatio(request)}
 		generate := func(choice int, onEvent func(gemini.Event) error, projection *streamProjection) (generationResult, error) {
 			key, keyPolicy := sessionKey, policy
 			if choice > 0 {
 				key, keyPolicy = "", sessionCreate
 			}
 			result, accountID, err := runGeneration(
-				c.Request.Context(), pool, key, keyPolicy, request.Model, responseID, chatMedia, thinkingLevel, bridge,
+				c.Request.Context(), pool, key, keyPolicy, request.Model, responseID, generationMedia{}, thinkingLevel, bridge,
 				func(client *gemini.Client, continuation bool) (string, []gemini.FileData, error) {
 					return buildOpenAIChatPrompt(c, client, request, continuation, bridge.declared(continuation && isHistoryKey(key)))
 				},
@@ -816,23 +805,6 @@ func unsupportedChatParameters(request ChatRequest) []string {
 		fields = append(fields, "seed")
 	}
 	return fields
-}
-
-// chatImageAspectRatio 从 Chat 请求的 image_config.aspect_ratio、aspect_ratio 或 size 提取可用宽高比，未识别或挡位值按未指定处理
-func chatImageAspectRatio(request ChatRequest) string {
-	candidates := []string{}
-	if request.ImageConfig != nil {
-		candidates = append(candidates, request.ImageConfig.AspectRatio)
-	}
-	candidates = append(candidates, request.AspectRatio, request.Size)
-	for _, raw := range candidates {
-		if norm := normalizeGeminiAspectRatio(raw); norm != "" {
-			if _, canonical, ok := gemini.ParseAspectRatio(norm, false); ok {
-				return canonical
-			}
-		}
-	}
-	return ""
 }
 
 func openAIToolCallResponses(calls []ToolCall, bridge ToolBridge) []gin.H {

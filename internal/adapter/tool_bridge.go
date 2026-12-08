@@ -47,8 +47,6 @@ type ToolBridge struct {
 	RequireWebSearch       bool
 	RequireImageGeneration bool
 	RequireHostedTool      bool
-	// ImageOnly 表示请求显式只要图片模态（如 Gemini responseModalities=["IMAGE"]），产出图片时省略前导纯文本
-	ImageOnly bool
 	// AspectRatio 为生图请求的宽高比
 	AspectRatio string
 	// Enum 为 text/x.enum 响应可选的取值

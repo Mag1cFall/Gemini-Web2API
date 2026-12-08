@@ -27,6 +27,8 @@ type generationMedia struct {
 	requireImage bool
 	// aspectRatio 为生成媒体的宽高比
 	aspectRatio string
+	// imageCount 为 Create image 一次生成的张数
+	imageCount int
 }
 
 type generationResult struct {
@@ -99,7 +101,7 @@ type streamProjection struct {
 
 func newStreamProjection(bridge ToolBridge, includeThought bool) *streamProjection {
 	disallowHostedTools := bridge.disallowsHostedTools()
-	holdAll := len(bridge.JSONSchema) > 0 || len(bridge.Enum) > 0 || bridge.WebSearch || bridge.RequireImageGeneration || bridge.RequireCodeExecution || bridge.RequireHostedTool || bridge.ImageOnly || disallowHostedTools || fakeStream.Load()
+	holdAll := len(bridge.JSONSchema) > 0 || len(bridge.Enum) > 0 || bridge.WebSearch || bridge.RequireImageGeneration || bridge.RequireCodeExecution || bridge.RequireHostedTool || disallowHostedTools || fakeStream.Load()
 	return &streamProjection{
 		bridge:         bridge,
 		bufferText:     len(bridge.Definitions) > 0 || holdAll,
@@ -815,6 +817,7 @@ func runGenerationWithClient(
 		ThinkingLevel: thinkingLevel,
 		Feature:       feature,
 		AspectRatio:   media.aspectRatio,
+		ImageCount:    media.imageCount,
 		Files:         files,
 		Conversation:  conversation,
 		Branch:        branch,

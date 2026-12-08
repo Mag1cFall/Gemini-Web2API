@@ -451,7 +451,7 @@ func trimTranscriptEnd(text string) string {
 
 // visibleContent 把候选正文原文 raw 转为输出的正文与代码块，返回正文、代码块与引用标记指向的网页来源，代码块偏移为它在正文中的 rune 位置
 func visibleContent(candidate []any, raw string) (string, []codeSnapshot, []Citation) {
-	raw = stripTaskImageTags(candidate, stripFollowUps(expandImageResults(candidate, renderWidgets(candidate, stripContentCards(candidate, raw)))))
+	raw = stripFollowUps(expandImageResults(candidate, renderWidgets(candidate, stripContentCards(candidate, raw))))
 	tables := citationTables(candidate)
 	text, codes := parseStructuredContent(markCitations(restoreAutolinks(expandDocuments(candidate, stripChameleon(raw))), tables))
 	text = trimTranscriptEnd(text)
@@ -514,11 +514,6 @@ func (d *FrameDecoder) decodeMedia(candidate []any, candidateIndex int, session 
 					}
 				}
 			}
-		}
-	}
-	if raw, ok := richContentField(candidate, 58); ok {
-		if err := d.decodeTaskImages(candidate, candidateIndex, raw, emit); err != nil {
-			return err
 		}
 	}
 	if raw, ok := richContentField(candidate, 59); ok {
@@ -645,96 +640,6 @@ func (d *FrameDecoder) decodeAnimatedImages(candidate []any, candidateIndex int,
 		}
 	}
 	return nil
-}
-
-// taskImageEntry 表示 Task 模式富内容第 59 项中的图片/GIF 文件条目
-type taskImageEntry struct {
-	tag       string
-	fileName  string
-	url       string
-	mimeType  string
-	width     int
-	height    int
-	sizeBytes int
-}
-
-func collectTaskImageEntries(node any, out *[]taskImageEntry) {
-	switch typed := node.(type) {
-	case []any:
-		if len(typed) >= 3 {
-			if tag, ok := typed[0].(string); ok && strings.HasPrefix(tag, "[file-tag:") {
-				if meta, ok := typed[2].([]any); ok {
-					mediaURL, _ := stringAt(meta, 3)
-					mimeType, _ := stringAt(meta, 11)
-					if strings.Contains(mediaURL, "lh3.googleusercontent.com/") && strings.HasPrefix(strings.ToLower(mimeType), "image/") {
-						fileName, _ := stringAt(meta, 2)
-						if fileName == "" {
-							fileName = "image.gif"
-						}
-						width, _ := intAt(meta, 15, 0)
-						height, _ := intAt(meta, 15, 1)
-						sizeBytes, _ := intAt(meta, 15, 2)
-						*out = append(*out, taskImageEntry{
-							tag: tag, fileName: fileName, url: fullSizeImageAssetURL(mediaURL, mimeType),
-							mimeType: mimeType, width: width, height: height, sizeBytes: sizeBytes,
-						})
-						return
-					}
-				}
-			}
-		}
-		for _, child := range typed {
-			collectTaskImageEntries(child, out)
-		}
-	case map[string]any:
-		for _, child := range typed {
-			collectTaskImageEntries(child, out)
-		}
-	}
-}
-
-// decodeTaskImages 提取 Task 模式在富内容第 59 项生成的图片与 GIF 动图
-func (d *FrameDecoder) decodeTaskImages(candidate []any, candidateIndex int, raw any, emit func(Event) error) error {
-	var entries []taskImageEntry
-	collectTaskImageEntries(raw, &entries)
-	for _, item := range entries {
-		if err := d.emitMedia(candidateIndex, &Media{
-			Type:        MediaGeneratedImage,
-			URL:         item.url,
-			Title:       item.fileName,
-			FileName:    item.fileName,
-			MIMEType:    item.mimeType,
-			Placeholder: item.tag,
-			Width:       item.width,
-			Height:      item.height,
-			SizeBytes:   item.sizeBytes,
-			Offset:      mediaPlaceholderOffset(candidate, item.tag),
-		}, emit); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// stripTaskImageTags 仅去掉已转为内联图片/GIF 媒体的 [file-tag: ...]，非图片附件标签保留原样
-func stripTaskImageTags(candidate []any, raw string) string {
-	if !strings.Contains(raw, "[file-tag:") {
-		return raw
-	}
-	field58, ok := richContentField(candidate, 58)
-	if !ok {
-		return raw
-	}
-	var entries []taskImageEntry
-	collectTaskImageEntries(field58, &entries)
-	if len(entries) == 0 {
-		return raw
-	}
-	pairs := make([]string, 0, len(entries)*4)
-	for _, item := range entries {
-		pairs = append(pairs, item.tag+"\n", "", item.tag, "")
-	}
-	return strings.NewReplacer(pairs...).Replace(raw)
 }
 
 func parseStructuredContent(raw string) (string, []codeSnapshot) {

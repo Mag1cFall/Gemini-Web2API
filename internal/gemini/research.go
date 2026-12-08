@@ -14,9 +14,6 @@ import (
 // turnPollInterval 是读取会话中后台生成回答的轮询间隔
 var turnPollInterval = 30 * time.Second
 
-// gifPollInterval 是 GIF 动图后台生成的轮询间隔，比 Deep Research / 视频更短以降低成品检出延迟
-var gifPollInterval = 5 * time.Second
-
 // turnMissingPolls 是会话中连续读不到本轮回答时放弃等待的轮询次数
 const turnMissingPolls = 4
 
@@ -131,17 +128,11 @@ func (c *Client) awaitTurn(ctx context.Context, state *ConversationState, decode
 		}()
 	}
 	session := state.Snapshot()
-	request, err := json.Marshal([]any{session.CID, 10, nil, 1, []any{0}, []any{4}, nil, 1})
+	request, err := json.Marshal([]any{session.CID, 10, nil, 1, []any{0}, []any{4, 12}, nil, 1})
 	if err != nil {
 		return err
 	}
-	interval := turnPollInterval
-	missingLimit := turnMissingPolls
-	if model.FormatOption != 0 {
-		interval = gifPollInterval
-		missingLimit = 12
-	}
-	ticker := time.NewTicker(interval)
+	ticker := time.NewTicker(turnPollInterval)
 	defer ticker.Stop()
 	started := time.Now()
 	missing := 0
@@ -168,7 +159,7 @@ func (c *Client) awaitTurn(ctx context.Context, state *ConversationState, decode
 		}
 		turns, _ := arrayAt(payload, 0)
 		if !slices.ContainsFunc(turns, func(turn any) bool { rid, _ := stringAt(turn, 0, 1); return rid == session.RID }) {
-			if missing++; missing >= missingLimit {
+			if missing++; missing >= turnMissingPolls {
 				return retryableProtocolError("官网会话中没有本次请求的回答", nil)
 			}
 			continue

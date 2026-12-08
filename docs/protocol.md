@@ -278,7 +278,8 @@ payload[24] = ["neon_launch_ultra_policy",[
 | 公开 ID | 官网工具 | featureMode | 能力号 |
 | --- | --- | ---: | ---: |
 | `gemini-3.1-flash-image` | Create image | `14` | `82` |
-| `gemini-gif` | Create image（GIF） | `14` | `82`、`247` |
+| `gemini-gif` | Create image（GIF，选项 `64`） | `14` | `82` |
+| `gemini-video-gif` | Create video（GIF，选项 `66`） | `11` | `71`、`140` |
 | `gemini-video` | Create video | `11` | `71`、`140` |
 | `gemini-music` | Create music | `21` | `139` |
 | `gemini-canvas` | Canvas | `2` | `51` |
@@ -1163,9 +1164,9 @@ candidate[12][7] = [[[
 
 同一 payload 的镜像结构也在 `payload[26][0][0][0][9][0][0][3][18]` 重复 generator tag；当前解码器以候选 rich content 为主读取路径。
 
-服务公开的 `gemini-3.1-flash-image` 见「工具条目」，协调模型为账号默认模型。该 ID 支持对话入口、Gemini `generateContent` / `:predict` 与 `/v1/images/generations`、`/v1/images/edits`（均支持文生图与最多 10 张参考图）；Responses 的 `image_generation` 工具对所选模型发送 Create image。OpenAI Chat/Responses 通过 `provider_model` 返回实际 generator tag。
+服务公开的 `gemini-3.1-flash-image` 见「工具条目」，协调模型为账号默认模型。该 ID 支持对话入口、Gemini `generateContent` 与 `/v1/images/generations`、`/v1/images/edits`（`n` 支持 1 至 10 张，账号目录含 Count 选项 `70` 至 `79` 时在单次上游请求中写入 `inner[55]` 与 `mediaBox[1][3]`）；Responses 的 `image_generation` 工具对所选模型发送 Create image。OpenAI Chat/Responses 通过 `provider_model` 返回实际 generator tag。
 
-服务同时公开 `gemini-gif`（Create image 工具并强制选中格式选项 `64`，宽高比自动对齐 `16:9` 或 `9:16`）：该请求在持久化会话中以 `application/x-protobuf` 二进制 WebChannel 通道发送和解码，服务端收到后台生成标记后以 `5s` 间隔调用 `hNvQHb` 轮询直至成品完成，并在 OpenAI `/v1/images/*` 与 Gemini `generateContent`（兼容 `responseModalities: ["IMAGE"]`） / `:predict` 中按标准 `image/gif` 返回，`provider_model` 为 `models/omni_1p5_gif`。
+服务同时在账号目录含对应格式选项时公开 `gemini-gif`（Create image 格式选项 `64`）与 `gemini-video-gif`（Create video 格式选项 `66`），宽高比对齐 `16:9` 或 `9:16`，在普通会话中经 JSPB 通道发送并复用 `hNvQHb` 轮询读取 `candidate[12]["60"][0][0][9]` 中的 `image/gif` 成品（以 `=s0` 下载原图），`provider_model` 为 `models/omni_1p5_gif`。
 
 图片生成期间还会先出现根级稀疏进度：
 
