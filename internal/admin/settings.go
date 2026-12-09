@@ -77,6 +77,10 @@ type ServiceConfig struct {
 	ModelAccounts         string `json:"model_accounts"`
 	FirstEventHedge       string `json:"first_event_hedge"`
 	FirstEventHedgeModels string `json:"first_event_hedge_models"`
+	FirstEventTimeout     string `json:"first_event_timeout"`
+	MaxAccountSwitches    string `json:"max_account_switches"`
+	MaxQuotaSwitches      string `json:"max_quota_switches"`
+	AccountSwitchInterval string `json:"account_switch_interval"`
 	// Invalid 是启动时取值无效、按默认值运行的 .env 项
 	Invalid []config.InvalidValue `json:"invalid"`
 	// Locked 是由进程环境变量或启动参数决定的配置项，键为 .env 名，值为 env 或 flag
@@ -85,34 +89,38 @@ type ServiceConfig struct {
 
 // ConfigUpdate 是设置页提交的修改，nil 表示不修改
 type ConfigUpdate struct {
-	ProxyAPIKey      *string `json:"proxy_api_key"`
-	Proxy            *string `json:"proxy"`
-	SaveHistory      *bool   `json:"save_history"`
-	ContinueSession  *bool   `json:"continue_session"`
-	Keepalive        *bool   `json:"nonstream_keepalive"`
-	FakeStream       *bool   `json:"fake_stream"`
-	ModelMapping     *string `json:"model_mapping"`
-	HiddenModels     *string `json:"hidden_models"`
-	AccountCooldown  *string `json:"account_cooldown"`
-	SessionTTL       *string `json:"session_ttl"`
-	InitTimeout      *string `json:"init_timeout"`
-	LogLevel         *string `json:"log_level"`
-	RequestBodyLog   *bool   `json:"request_body_log"`
-	LogFile          *bool   `json:"log_file"`
-	LogMaxTotalMB    *int    `json:"log_max_total_mb"`
-	Concurrency      *int    `json:"per_account_concurrency"`
-	RoutingStrategy  *string `json:"routing_strategy"`
-	AdminAuthEnabled *bool   `json:"admin_auth_enabled"`
-	AdminUsername    *string `json:"admin_username"`
-	AdminPassword    *string `json:"admin_password"`
-	ListenAddr       *string `json:"listen_addr"`
-	AuthStates       *string `json:"auth_states"`
-	LogFormat        *string `json:"log_format"`
-	APIKeyAccounts   *string `json:"api_key_accounts"`
-	AccountOrder     *string `json:"account_order"`
-	ModelAccounts    *string `json:"model_accounts"`
-	FirstEventHedge  *string `json:"first_event_hedge"`
-	HedgeModels      *string `json:"first_event_hedge_models"`
+	ProxyAPIKey           *string `json:"proxy_api_key"`
+	Proxy                 *string `json:"proxy"`
+	SaveHistory           *bool   `json:"save_history"`
+	ContinueSession       *bool   `json:"continue_session"`
+	Keepalive             *bool   `json:"nonstream_keepalive"`
+	FakeStream            *bool   `json:"fake_stream"`
+	ModelMapping          *string `json:"model_mapping"`
+	HiddenModels          *string `json:"hidden_models"`
+	AccountCooldown       *string `json:"account_cooldown"`
+	SessionTTL            *string `json:"session_ttl"`
+	InitTimeout           *string `json:"init_timeout"`
+	LogLevel              *string `json:"log_level"`
+	RequestBodyLog        *bool   `json:"request_body_log"`
+	LogFile               *bool   `json:"log_file"`
+	LogMaxTotalMB         *int    `json:"log_max_total_mb"`
+	Concurrency           *int    `json:"per_account_concurrency"`
+	RoutingStrategy       *string `json:"routing_strategy"`
+	AdminAuthEnabled      *bool   `json:"admin_auth_enabled"`
+	AdminUsername         *string `json:"admin_username"`
+	AdminPassword         *string `json:"admin_password"`
+	ListenAddr            *string `json:"listen_addr"`
+	AuthStates            *string `json:"auth_states"`
+	LogFormat             *string `json:"log_format"`
+	APIKeyAccounts        *string `json:"api_key_accounts"`
+	AccountOrder          *string `json:"account_order"`
+	ModelAccounts         *string `json:"model_accounts"`
+	FirstEventHedge       *string `json:"first_event_hedge"`
+	HedgeModels           *string `json:"first_event_hedge_models"`
+	FirstEventTimeout     *string `json:"first_event_timeout"`
+	AccountSwitches       *string `json:"max_account_switches"`
+	QuotaSwitches         *string `json:"max_quota_switches"`
+	AccountSwitchInterval *string `json:"account_switch_interval"`
 }
 
 // View 返回设置页的配置视图
@@ -134,6 +142,10 @@ func (s *Settings) View() ServiceConfig {
 		APIKeyAccounts: config.FormatAccountBindings(cfg.APIKeyAccounts), FirstEventHedge: cfg.FirstEventHedge,
 		AccountOrder: strings.Join(cfg.AccountOrder, ","), ModelAccounts: config.FormatAccountBindings(cfg.ModelAccounts),
 		FirstEventHedgeModels: strings.Join(cfg.FirstEventHedgeModels, ","),
+		FirstEventTimeout:     cfg.FirstEventTimeout,
+		MaxAccountSwitches:    config.FormatAccountSwitches(cfg.MaxAccountSwitches),
+		MaxQuotaSwitches:      cfg.MaxQuotaSwitches,
+		AccountSwitchInterval: cfg.AccountSwitchInterval,
 	}
 	if cfg.ListenAddress != s.active.ListenAddress {
 		view.RestartFields = append(view.RestartFields, "listen_addr")
@@ -305,6 +317,14 @@ func (s *Settings) Update(update ConfigUpdate) error {
 		next.FirstEventHedgeModels = config.SplitList(*update.HedgeModels)
 		env["FIRST_EVENT_HEDGE_MODELS"] = strings.Join(next.FirstEventHedgeModels, ",")
 	}
+	setChecked(update.FirstEventTimeout, "FIRST_EVENT_TIMEOUT", &next.FirstEventTimeout)
+	if update.AccountSwitches != nil {
+		value := validate("MAX_ACCOUNT_SWITCHES", *update.AccountSwitches)
+		next.MaxAccountSwitches = config.ParseAccountSwitches(value)
+		env["MAX_ACCOUNT_SWITCHES"] = value
+	}
+	setChecked(update.QuotaSwitches, "MAX_QUOTA_SWITCHES", &next.MaxQuotaSwitches)
+	setChecked(update.AccountSwitchInterval, "ACCOUNT_SWITCH_INTERVAL", &next.AccountSwitchInterval)
 	for key := range env {
 		if source := s.current.Locked[key]; source != "" {
 			problems = append(problems, fmt.Errorf("%s 由%s决定，设置页不能修改", key, map[string]string{"env": "环境变量", "flag": "启动参数"}[source]))

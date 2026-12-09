@@ -1,5 +1,7 @@
 package gemini
 
+import "errors"
+
 // EventKind 表示规范化协议事件类型
 type EventKind string
 
@@ -107,6 +109,22 @@ type ProtocolError struct {
 	Message    string
 	Retryable  bool
 	Cause      error
+	// FailureSource 记录固定失败回复的命中来源（如 stream:flag、stream:text、stream:flag+text、report:text）
+	FailureSource string
+}
+
+// FailureOrigin 返回该协议错误对应的失败命中来源，供日志与请求账本统计
+func (e *ProtocolError) FailureOrigin() string {
+	return e.FailureSource
+}
+
+// FailureSource 返回错误携带的固定失败回复命中来源，未携带时为空
+func FailureSource(err error) string {
+	var protocolErr *ProtocolError
+	if errors.As(err, &protocolErr) {
+		return protocolErr.FailureSource
+	}
+	return ""
 }
 
 // Error 返回适合日志和公开错误映射的描述

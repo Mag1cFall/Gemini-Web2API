@@ -324,7 +324,8 @@ func parseListAccounts(body []byte, index int) (bool, bool, error) {
 		return false, false, fmt.Errorf("解析 Cookie 中的账号列表: %w", err)
 	}
 	var account []byte
-	for position := 0; len(data) > 0; {
+	position := 0
+	for len(data) > 0 {
 		number, kind, size := protowire.ConsumeTag(data)
 		if size < 0 {
 			return false, false, fmt.Errorf("解析 Cookie 中的账号列表: %w", protowire.ParseError(size))
@@ -344,7 +345,7 @@ func parseListAccounts(body []byte, index int) (bool, bool, error) {
 		data = data[size:]
 	}
 	if account == nil {
-		return false, false, nil
+		return position > 0, false, nil
 	}
 	fields, err := protoFields(account)
 	if err != nil {

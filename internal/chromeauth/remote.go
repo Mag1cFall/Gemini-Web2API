@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/Mag1cFall/Gemini-Web2API/internal/auth"
+	"github.com/Mag1cFall/Gemini-Web2API/internal/gemini"
 )
 
 var (
@@ -257,7 +258,7 @@ func renewRemoteStates(ctx context.Context, path string, renewals []remoteRenewa
 
 // pushRemoteRenewal 以本机设备绑定密钥签发新会话，凭续签凭据上传到远程实例
 func pushRemoteRenewal(ctx context.Context, client *http.Client, renewal remoteRenewal) error {
-	identity := browserIdentity{chrome: renewal.Metadata.Chrome, language: renewal.Metadata.Language}
+	identity := browserIdentity{chrome: gemini.ChromeVersion(renewal.Metadata.ID), language: renewal.Metadata.Language}
 	cookies, _, err := fetchGoogleCookies(ctx, identity, renewal.OAuth.GaiaID, renewal.OAuth.RefreshToken, renewal.OAuth.WrappedBindingKey, renewal.RequestProxy)
 	if err != nil {
 		return err

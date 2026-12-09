@@ -125,8 +125,6 @@ export function useAdminEvents(enabled: boolean): EventsConnection {
       appendLogs(client, batch)
     }
     source.onopen = () => {
-      client.setQueryData(logsKey, [])
-      client.setQueryData(runningKey, [])
       setPhase('open')
     }
     source.onerror = () => {

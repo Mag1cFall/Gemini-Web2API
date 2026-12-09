@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
@@ -66,20 +67,26 @@ func finishResponseJob(id string) bool {
 	return job != nil && job.cancelled
 }
 
+// backgroundRun 是后台任务的执行函数，以脱离请求取消的 ctx 与复制的请求上下文 background 执行，成功时返回保存结果的 save
+type backgroundRun func(ctx context.Context, background *gin.Context) (save func(), err error)
+
 // startBackgroundJob 在独立的请求跟踪中于新协程运行后台任务 id，客户端的请求结束后任务继续，cancelResponseJob 可停止它
-// run 以脱离请求取消的 ctx 与复制的请求上下文 background 执行，返回保存结果的 save 与错误；错误按上游状态记入请求跟踪，任务没有被取消时调用 save，最后把这次请求写入账本
-func startBackgroundJob(c *gin.Context, store *requestdb.Store, id string, kind string, model string, inputs int, tools int, run func(ctx context.Context, background *gin.Context) (save func(), err error)) {
-	trace, ctx := logging.NewRequest(context.WithoutCancel(c.Request.Context()), c.Request.Method, c.Request.URL.Path, c.ClientIP())
+// run 出错或 panic 时错误按上游状态记入请求跟踪，并以 failed 返回的 save 保存失败结果；任务没有被取消时调用 save，最后把这次请求写入账本
+func startBackgroundJob(c *gin.Context, store *requestdb.Store, id string, kind string, model string, inputs int, tools int, run backgroundRun, failed func(ctx context.Context, background *gin.Context, err error) (save func())) {
+	parent := logging.FromContext(c.Request.Context())
+	trace, ctx := logging.NewRequest(withBackgroundJob(context.WithoutCancel(c.Request.Context())), c.Request.Method, c.Request.URL.Path, c.ClientIP())
+	trace.SetAPIKey(parent.APIKey())
 	trace.Begin(kind, model, false, inputs, tools)
 	startResponseJob(id, trace.Cancel)
 	background := c.Copy()
 	background.Request = c.Request.Clone(ctx)
 	go func() {
-		save, err := run(ctx, background)
+		save, err := run.recovered(ctx, background)
 		status := http.StatusOK
 		if err != nil {
 			status = upstreamStatus(err)
 			trace.Fail(status, err.Error())
+			save = failed(ctx, background, err)
 		}
 		if !finishResponseJob(id) {
 			save()
@@ -88,10 +95,21 @@ func startBackgroundJob(c *gin.Context, store *requestdb.Store, id string, kind 
 	}()
 }
 
+// recovered 执行 run，panic 时记录调用栈并返回 500 错误
+func (run backgroundRun) recovered(ctx context.Context, background *gin.Context) (save func(), err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			logging.Error(logging.SourceService, "后台任务出错", "错误", recovered, "调用栈", string(debug.Stack()))
+			save, err = nil, &gemini.ProtocolError{HTTPStatus: http.StatusInternalServerError, Message: fmt.Sprintf("background task failed: %v", recovered)}
+		}
+	}()
+	return run(ctx, background)
+}
+
 // detachStream 让后台流式请求在客户端断开后继续生成：返回脱离请求取消的上下文并把 id 登记为可取消的后台任务，写往客户端的输出在断开后丢弃；处理结束时调用返回的 done
 func detachStream(c *gin.Context, id string) (context.Context, func()) {
 	requestContext := c.Request.Context()
-	ctx, cancel := context.WithCancelCause(context.WithoutCancel(requestContext))
+	ctx, cancel := context.WithCancelCause(withBackgroundJob(context.WithoutCancel(requestContext)))
 	logging.FromContext(requestContext).Detach(cancel)
 	startResponseJob(id, func() { cancel(nil) })
 	c.Writer = &detachedWriter{ResponseWriter: c.Writer}
@@ -231,15 +249,17 @@ func startBackgroundResponse(c *gin.Context, pool *balancer.AccountPool, store *
 		if err == nil {
 			response, err = buildResponsesObject(run.id, run.created, request.PreviousResponseID, result, run.bridge, run.includeThoughts)
 		}
-		if err == nil {
-			rememberHistory(pool, result, request.Instructions, run.bridge, run.turns, nil)
-		}
 		if err != nil {
-			response = responseShell(run.id, config.MapModel(request.Model), run.created, "failed")
-			response["error"] = gin.H{"code": responsesErrorCode(err), "message": publicMessage(background, err.Error())}
+			return nil, err
 		}
+		rememberHistory(pool, result, request.Instructions, run.bridge, run.turns, nil)
 		applyRequestFields(response, request)
-		return func() { saveResponse(ctx, store, request, run.id, run.created, response) }, err
+		return func() { saveResponse(ctx, store, request, run.id, run.created, response) }, nil
+	}, func(ctx context.Context, background *gin.Context, err error) func() {
+		response := responseShell(run.id, config.MapModel(request.Model), run.created, "failed")
+		response["error"] = gin.H{"code": responsesErrorCode(err), "message": publicMessage(background, err.Error())}
+		applyRequestFields(response, request)
+		return func() { saveResponse(ctx, store, request, run.id, run.created, response) }
 	})
 	c.Header("X-Response-ID", run.id)
 	c.JSON(http.StatusOK, fieldorder.Official("responses", shell))
@@ -676,7 +696,7 @@ func ResponsesInputTokensHandler(pool *balancer.AccountPool, store *requestdb.St
 		}
 		bindScope(c, pool, request.Model)
 		if request.Model != "" {
-			if err := modelKnown(pool, request.Model); err != nil {
+			if err := modelKnown(c.Request.Context(), pool, request.Model); err != nil {
 				writeOpenAIError(c, upstreamStatus(err), openAIUpstreamCode(err), err.Error())
 				return
 			}

@@ -58,9 +58,9 @@ const (
 	FeatureTask Feature = 40
 )
 
-// savedChatOnly 判断该工具是否需要普通会话：Task 与 Deep Research 只在普通会话中提供，视频成品由会话读取
-func (f Feature) savedChatOnly() bool {
-	return f == FeatureTask || f == FeatureDeepResearch || f == FeatureVideo
+// SavedChatOnly 判断该工具是否需要普通会话：Task、Deep Research 与音乐只在普通会话中可用，视频成品由会话读取
+func (f Feature) SavedChatOnly() bool {
+	return f == FeatureTask || f == FeatureDeepResearch || f == FeatureVideo || f == FeatureMusic
 }
 
 // GenerateRequest 表示一次网页协议生成请求

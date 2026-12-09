@@ -470,7 +470,7 @@ func geminiFileObject(c *gin.Context, file requestdb.StoredFile) gin.H {
 	return object
 }
 
-// RequestBaseURL 返回客户端访问本服务所用的协议与主机
+// RequestBaseURL 返回客户端访问本服务所用的协议、主机与反向代理的子路径前缀（X-Forwarded-Prefix）
 func RequestBaseURL(c *gin.Context) string {
 	scheme := "http"
 	if c.Request.TLS != nil {
@@ -483,7 +483,8 @@ func RequestBaseURL(c *gin.Context) string {
 	if forwarded := strings.TrimSpace(strings.Split(c.GetHeader("X-Forwarded-Host"), ",")[0]); forwarded != "" {
 		host = forwarded
 	}
-	return scheme + "://" + host
+	prefix := strings.TrimRight(strings.TrimSpace(strings.Split(c.GetHeader("X-Forwarded-Prefix"), ",")[0]), "/")
+	return scheme + "://" + host + prefix
 }
 
 // writeGeminiFileNotFound 与官方一样以 403 PERMISSION_DENIED 返回不存在的文件

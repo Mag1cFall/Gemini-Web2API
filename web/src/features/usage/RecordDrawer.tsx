@@ -33,6 +33,7 @@ export function RecordDrawer({
       ? [{ label: m.providerModel, value: record.provider_model }]
       : []),
     { label: m.account, value: f.label('account', record.account) },
+    ...(record.api_key_label ? [{ label: m.apiKey, value: record.api_key_label }] : []),
     { label: m.protocol, value: f.label('protocol', record.protocol) },
     { label: m.path, value: record.path },
     { label: m.status, value: String(record.status) },

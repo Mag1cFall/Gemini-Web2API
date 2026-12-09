@@ -1,5 +1,6 @@
 import { Check, ChevronDown } from 'lucide-react'
 import { Select as Primitive } from 'radix-ui'
+import { useState } from 'react'
 import { twMerge } from 'tailwind-merge'
 
 import { Tooltip } from '@/components/ui/tooltip'
@@ -11,7 +12,7 @@ export interface SelectOption<T extends string> {
   label: string
 }
 
-// Select 是单选下拉框，保留键盘选择与读屏语义
+// Select 是单选下拉框，保留键盘选择与读屏语义，收起时不渲染下拉项节点
 export function Select<T extends string>({
   value,
   onValueChange,
@@ -29,8 +30,12 @@ export function Select<T extends string>({
   className?: string
   id?: string
 }) {
+  const [open, setOpen] = useState(false)
+  const selectedLabel = options.find((option) => option.value === value)?.label
   return (
     <Primitive.Root
+      open={open}
+      onOpenChange={setOpen}
       value={value}
       onValueChange={(next) => {
         onValueChange(next as T)
@@ -45,39 +50,41 @@ export function Select<T extends string>({
           className,
         )}
       >
-        <Tooltip overflow label={options.find((option) => option.value === value)?.label}>
+        <Tooltip overflow label={selectedLabel}>
           <span className="truncate">
-            <Primitive.Value />
+            <Primitive.Value>{selectedLabel}</Primitive.Value>
           </span>
         </Tooltip>
         <Primitive.Icon className="shrink-0 text-foreground-muted">
           <ChevronDown size={16} aria-hidden />
         </Primitive.Icon>
       </Primitive.Trigger>
-      <Primitive.Portal>
-        <Primitive.Content
-          position="popper"
-          sideOffset={4}
-          collisionPadding={8}
-          className="z-popover max-h-(--radix-select-content-available-height) min-w-(--radix-select-trigger-width) overflow-hidden rounded-sm bg-surface py-1 shadow-popover data-[state=closed]:animate-fade-out data-[state=open]:animate-fade-in"
-        >
-          <Primitive.Viewport>
-            {options.map((option) => (
-              <Primitive.Item
-                key={option.value}
-                value={option.value}
-                onPointerUp={ignoreSecondaryRelease}
-                className="flex h-control-sm cursor-pointer items-center justify-between gap-4 px-4 text-sm text-foreground outline-none select-none data-highlighted:bg-hover data-[state=checked]:text-primary pointer-coarse:h-touch"
-              >
-                <Primitive.ItemText>{option.label}</Primitive.ItemText>
-                <Primitive.ItemIndicator>
-                  <Check size={16} aria-hidden />
-                </Primitive.ItemIndicator>
-              </Primitive.Item>
-            ))}
-          </Primitive.Viewport>
-        </Primitive.Content>
-      </Primitive.Portal>
+      {open && (
+        <Primitive.Portal>
+          <Primitive.Content
+            position="popper"
+            sideOffset={4}
+            collisionPadding={8}
+            className="z-popover max-h-(--radix-select-content-available-height) min-w-(--radix-select-trigger-width) overflow-hidden rounded-sm bg-surface py-1 shadow-popover data-[state=open]:animate-fade-in"
+          >
+            <Primitive.Viewport>
+              {options.map((option) => (
+                <Primitive.Item
+                  key={option.value}
+                  value={option.value}
+                  onPointerUp={ignoreSecondaryRelease}
+                  className="flex h-control-sm cursor-pointer items-center justify-between gap-4 px-4 text-sm text-foreground outline-none select-none data-highlighted:bg-hover data-[state=checked]:text-primary pointer-coarse:h-touch"
+                >
+                  <Primitive.ItemText>{option.label}</Primitive.ItemText>
+                  <Primitive.ItemIndicator>
+                    <Check size={16} aria-hidden />
+                  </Primitive.ItemIndicator>
+                </Primitive.Item>
+              ))}
+            </Primitive.Viewport>
+          </Primitive.Content>
+        </Primitive.Portal>
+      )}
     </Primitive.Root>
   )
 }

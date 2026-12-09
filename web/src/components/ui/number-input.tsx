@@ -29,7 +29,7 @@ export function NumberInput({
         aria-label={decreaseLabel}
         disabled={value <= min}
         onClick={() => {
-          onChange(clamp(value - 1))
+          onChange(Number.isNaN(value) ? min : clamp(value - 1))
         }}
       >
         <Minus size={16} aria-hidden />
@@ -49,7 +49,7 @@ export function NumberInput({
         aria-label={increaseLabel}
         disabled={value >= max}
         onClick={() => {
-          onChange(clamp(value + 1))
+          onChange(Number.isNaN(value) ? min : clamp(value + 1))
         }}
       >
         <Plus size={16} aria-hidden />

@@ -4,10 +4,28 @@ import { useEffect, useState } from 'react'
 import { Button } from '@/components/ui/button'
 import { Tooltip } from '@/components/ui/tooltip'
 
-// clipboardAvailable 表示页面处于可使用剪贴板 API 的安全上下文
-export const clipboardAvailable = window.isSecureContext
+// copyText 把文本写入剪贴板，非安全上下文（如局域网 HTTP）回退到隐藏文本框复制
+async function copyText(value: string) {
+  if (window.isSecureContext) {
+    await navigator.clipboard.writeText(value)
+    return
+  }
+  const area = document.createElement('textarea')
+  area.value = value
+  area.setAttribute('readonly', '')
+  area.style.position = 'fixed'
+  area.style.opacity = '0'
+  document.body.appendChild(area)
+  area.select()
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-deprecated
+    if (!document.execCommand('copy')) throw new Error('copy failed')
+  } finally {
+    document.body.removeChild(area)
+  }
+}
 
-// CopyButton 把文本写入剪贴板，成功后图标短暂变为对勾并调用 onCopied，非安全上下文中不显示
+// CopyButton 把文本写入剪贴板，成功后图标短暂变为对勾并调用 onCopied
 export function CopyButton({
   value,
   label,
@@ -29,7 +47,6 @@ export function CopyButton({
       clearTimeout(timer)
     }
   }, [copied])
-  if (!clipboardAvailable) return null
   return (
     <Tooltip label={copied ? copiedLabel : label}>
       <Button
@@ -38,10 +55,13 @@ export function CopyButton({
         aria-label={label}
         className="size-control-sm"
         onClick={() => {
-          void navigator.clipboard.writeText(value).then(() => {
-            setCopied(true)
-            onCopied?.()
-          })
+          void copyText(value).then(
+            () => {
+              setCopied(true)
+              onCopied?.()
+            },
+            () => undefined,
+          )
         }}
       >
         {copied ? (

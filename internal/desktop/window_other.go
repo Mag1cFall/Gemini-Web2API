@@ -61,9 +61,7 @@ func (s *shell) openInProcess() *application.WebviewWindow {
 	s.mu.Lock()
 	s.windows.window = window
 	s.mu.Unlock()
-	if closeToTray {
-		window.RegisterHook(events.Common.WindowClosing, func(event *application.WindowEvent) { s.closed(window, event) })
-	}
+	window.RegisterHook(events.Common.WindowClosing, func(event *application.WindowEvent) { s.closed(window, event) })
 	return window
 }
 
@@ -74,16 +72,13 @@ func (s *shell) handleWindowAction(action string) {
 	}
 }
 
-// closed 在关闭窗口时记下位置、大小与最大化状态并隐藏 Dock 图标；页面忙碌时只隐藏窗口，空闲后再销毁
+// closed 在关闭窗口时始终记下位置、大小与最大化状态；仅在 closeToTray 为 true 时隐藏 Dock 图标并在页面忙碌时隐藏窗口到托盘
 func (s *shell) closed(window *application.WebviewWindow, event *application.WindowEvent) {
 	maxed, minimised, bounds := window.IsMaximised(), window.IsMinimised(), window.Bounds()
 	s.mu.Lock()
-	keep := s.windows.window == window && s.windows.busy
-	if s.windows.window == window {
-		s.maxed = maxed
-		if !maxed && !minimised {
-			s.bounds = bounds
-		}
+	matched := s.windows.window == window
+	keep := closeToTray && matched && s.windows.busy
+	if matched {
 		if keep {
 			s.windows.closing = true
 		} else {
@@ -91,6 +86,12 @@ func (s *shell) closed(window *application.WebviewWindow, event *application.Win
 		}
 	}
 	s.mu.Unlock()
+	if matched {
+		s.recordWindowState(bounds, maxed, minimised)
+	}
+	if !closeToTray {
+		return
+	}
 	setDockIcon(false)
 	if keep {
 		event.Cancel()
@@ -107,4 +108,21 @@ func (s *shell) setBusy(busy bool) {
 	if release && window != nil {
 		window.Close()
 	}
+}
+
+// pickPath 打开系统目录选择对话框，依附当前主窗口
+func (s *shell) pickPath(start string) (string, error) {
+	s.pickMu.Lock()
+	defer s.pickMu.Unlock()
+	dialog := s.app.Dialog.OpenFile().
+		CanChooseDirectories(true).
+		CanChooseFiles(false).
+		CanCreateDirectories(true)
+	if start != "" {
+		dialog.SetDirectory(start)
+	}
+	if window := s.currentWindow(); window != nil {
+		dialog.AttachToWindow(window)
+	}
+	return dialog.PromptForSingleSelection()
 }

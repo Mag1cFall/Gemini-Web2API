@@ -21,6 +21,14 @@ import { Select } from '@/components/ui/select'
 import { EmptyState, ErrorState, Loading } from '@/components/ui/states'
 import { Tooltip } from '@/components/ui/tooltip'
 import { useModels } from '@/features/models/queries'
+import { splitApiKeys } from '@/features/settings/apiKeys'
+import { useConfig } from '@/features/settings/queries'
+import {
+  apiKeyMask,
+  expandApiKeyMasks,
+  groupApiKeysByMask,
+  selectedApiKeyMasks,
+} from '@/features/usage/apiKeyFilter'
 import { FilterMenu } from '@/features/usage/FilterMenu'
 import { type UsageFormat, useUsageFormat } from '@/features/usage/format'
 import { type Kpi, KpiCard, type KpiDelta } from '@/features/usage/KpiCard'
@@ -36,6 +44,7 @@ import {
   type UsageView,
   usageViewParams,
 } from '@/features/usage/model'
+import { PoolQuotaCard } from '@/features/usage/PoolQuotaCard'
 import { usePreference } from '@/features/usage/preference'
 import { useUsageReport } from '@/features/usage/queries'
 import { RangePicker } from '@/features/usage/RangePicker'
@@ -54,21 +63,11 @@ function isRefreshChoice(value: unknown): value is number {
   return refreshChoices.some((choice) => choice === value)
 }
 
-// RefreshStatus 显示最新请求的新鲜度、本页更新时间与下次自动刷新的倒计时
-function RefreshStatus({
-  latest,
-  updatedAt,
-  interval,
-  live,
-}: {
-  latest: string | undefined
-  updatedAt: number
-  interval: number
-  live: boolean
-}) {
+// LatestStatus 显示最新请求的新鲜度
+function LatestStatus({ latest }: { latest: string | undefined }) {
   const m = useMessages(usageMessages)
   const f = useUsageFormat()
-  const now = useNow(1000)
+  const now = useNow(30_000)
   const age = latest === undefined ? Number.POSITIVE_INFINITY : now.getTime() - Date.parse(latest)
   const tone =
     latest === undefined
@@ -78,6 +77,35 @@ function RefreshStatus({
         : age < 3_600_000
           ? 'bg-warning'
           : 'bg-foreground-subtle'
+  return (
+    <Tooltip label={m.latestHelp}>
+      <span className="flex items-center gap-2 text-xs text-foreground-muted">
+        <span aria-hidden className={'size-2 rounded-full ' + tone} />
+        {latest === undefined ? m.latestNone : fill(m.latest, { time: f.ago(latest, now) })}
+      </span>
+    </Tooltip>
+  )
+}
+
+// RefreshControl 是标题区右侧的自动刷新间隔与立即刷新按钮，更新时间与下次刷新提示放在刷新按钮悬停中
+function RefreshControl({
+  updatedAt,
+  interval,
+  live,
+  fetching,
+  onInterval,
+  onRefresh,
+}: {
+  updatedAt: number
+  interval: number
+  live: boolean
+  fetching: boolean
+  onInterval: (seconds: number) => void
+  onRefresh: () => void
+}) {
+  const m = useMessages(usageMessages)
+  const f = useUsageFormat()
+  const now = useNow(1000)
   const countdown = !live
     ? m.fixedRange
     : interval > 0 && updatedAt > 0
@@ -88,20 +116,35 @@ function RefreshStatus({
           ),
         })
       : ''
+  const tip = [
+    m.refresh,
+    updatedAt > 0 ? fill(m.updatedAt, { time: f.clock(new Date(updatedAt)) }) : '',
+    countdown,
+  ]
+    .filter(Boolean)
+    .join(' · ')
   return (
-    <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-foreground-muted">
-      <Tooltip label={m.latestHelp}>
-        <span className="flex items-center gap-2">
-          <span aria-hidden className={'size-2 rounded-full ' + tone} />
-          {latest === undefined ? m.latestNone : fill(m.latest, { time: f.ago(latest, now) })}
-        </span>
-      </Tooltip>
-      {updatedAt > 0 && (
-        <span aria-live="polite" className="tabular-nums">
-          {fill(m.updatedAt, { time: f.clock(new Date(updatedAt)) })}
-          {countdown && <span className="ml-1 text-foreground-subtle">· {countdown}</span>}
-        </span>
+    <div className="flex items-center gap-2">
+      {live && (
+        <Select
+          label={m.autoRefresh}
+          value={String(interval)}
+          onValueChange={(value) => {
+            onInterval(Number(value))
+          }}
+          options={refreshChoices.map((choice) => ({
+            value: String(choice),
+            label: choice === 0 ? m.autoRefreshOff : fill(m.autoRefreshEvery, { seconds: choice }),
+          }))}
+          size="sm"
+          className="min-w-[128px]"
+        />
       )}
+      <Tooltip label={tip}>
+        <Button size="icon" aria-label={m.refresh} onClick={onRefresh}>
+          <RefreshCw size={16} aria-hidden className={fetching ? 'animate-spin' : ''} />
+        </Button>
+      </Tooltip>
     </div>
   )
 }
@@ -120,10 +163,10 @@ function buildKpis(report: UsageReport, m: (typeof usageMessages)['zh-CN'], f: U
     if (change === null || previous.requests === 0) return undefined
     const flat = Math.abs(change) < 0.0005
     return {
-      text: (change >= 0 ? '+' : '−') + text(Math.abs(change)),
+      text: (flat ? '' : change > 0 ? '+' : '−') + text(Math.abs(change)),
       tone:
         flat || better === 'none' ? 'neutral' : change > 0 === (better === 'up') ? 'good' : 'bad',
-      direction: change >= 0 ? 'up' : 'down',
+      direction: flat ? 'flat' : change > 0 ? 'up' : 'down',
       help: fill(m.vsPrevious, { range: previousRange }),
     }
   }
@@ -170,7 +213,7 @@ function buildKpis(report: UsageReport, m: (typeof usageMessages)['zh-CN'], f: U
       ],
       delta: delta(
         rate === null || previousRate === null ? null : rate - previousRate,
-        (value) => fill(m.points, { value: (value * 100).toFixed(1) }),
+        (value) => fill(m.points, { value: f.decimal(value * 100, 1) }),
         'up',
       ),
       spark: series((bucket) => {
@@ -249,6 +292,7 @@ export function UsagePage() {
   const live = liveRange(view.range)
   const report = useUsageReport(view, live && autoRefresh > 0 ? autoRefresh * 1000 : false)
   const models = useModels().data?.models
+  const config = useConfig().data
   const invalid = view.range === 'custom' ? rangeError(new Date(view.from), new Date(view.to)) : ''
 
   // update 把视图变化同步写入地址栏，替换当前历史记录
@@ -279,9 +323,26 @@ export function UsagePage() {
     update({ filters: { ...view.filters, [dimension]: values } })
   }
 
+  const data = report.data
+  const recordedKeys = (data?.options.api_key ?? []).filter((value) => value !== '')
+  const apiKeyGroups = useMemo(
+    () =>
+      groupApiKeysByMask(
+        data?.options.api_key ?? [],
+        view.filters.api_key ?? [],
+        data?.api_key_labels,
+      ),
+    [data?.options.api_key, data?.api_key_labels, view.filters.api_key],
+  )
+  const selectedMasks = useMemo(
+    () => selectedApiKeyMasks(view.filters.api_key ?? [], data?.api_key_labels),
+    [view.filters.api_key, data?.api_key_labels],
+  )
+
   // filterOptions 返回筛选候选，服务端忽略空取值，模型按模型目录顺序排列，目录外的取值排在最后
   const filterOptions = (dimension: UsageDimension) => {
-    const options = (report.data?.options[dimension] ?? []).filter((value) => value !== '')
+    if (dimension === 'api_key') return apiKeyGroups.masks
+    const options = (data?.options[dimension] ?? []).filter((value) => value !== '')
     if (dimension !== 'model' || !models) return options
     const order = new Map(models.map((model, index) => [model.id, index]))
     const rank = (value: string) => order.get(value) ?? order.size
@@ -289,10 +350,20 @@ export function UsagePage() {
   }
 
   const chips = dimensions.flatMap((dimension) =>
-    (view.filters[dimension] ?? []).map((value) => ({ dimension, value })),
+    (dimension === 'api_key' ? selectedMasks : (view.filters[dimension] ?? [])).map((value) => ({
+      dimension,
+      value,
+    })),
   )
   const hasFilters = chips.length > 0
-  const data = report.data
+  const showApiKey =
+    splitApiKeys(config?.proxy_api_key ?? '').length > 1 ||
+    recordedKeys.length > 1 ||
+    (view.filters.api_key?.length ?? 0) > 0 ||
+    view.stack === 'api_key'
+  const visibleDimensions = showApiKey
+    ? dimensions
+    : dimensions.filter((dimension) => dimension !== 'api_key')
   const scope =
     data && !report.isPlaceholderData
       ? { from: data.from, to: data.to, filters: view.filters, status: view.status, q: view.q }
@@ -319,37 +390,15 @@ export function UsagePage() {
         description={m.description}
         actions={
           <>
-            <RefreshStatus
-              latest={data?.latest_at}
+            <LatestStatus latest={data?.latest_at} />
+            <RefreshControl
               updatedAt={report.dataUpdatedAt}
               interval={autoRefresh}
               live={live}
+              fetching={report.isFetching}
+              onInterval={setAutoRefresh}
+              onRefresh={refresh}
             />
-            {live && (
-              <Select
-                label={m.autoRefresh}
-                value={String(autoRefresh)}
-                onValueChange={(value) => {
-                  setAutoRefresh(Number(value))
-                }}
-                options={refreshChoices.map((choice) => ({
-                  value: String(choice),
-                  label:
-                    choice === 0 ? m.autoRefreshOff : fill(m.autoRefreshEvery, { seconds: choice }),
-                }))}
-                size="sm"
-                className="min-w-[128px]"
-              />
-            )}
-            <Tooltip label={m.refresh}>
-              <Button size="icon" aria-label={m.refresh} onClick={refresh}>
-                <RefreshCw
-                  size={16}
-                  aria-hidden
-                  className={report.isFetching ? 'animate-spin' : ''}
-                />
-              </Button>
-            </Tooltip>
           </>
         }
       />
@@ -369,15 +418,20 @@ export function UsagePage() {
           }}
         />
         <span aria-hidden className="mx-1 hidden h-6 w-px bg-border sm:block" />
-        {dimensions.map((dimension) => (
+        {visibleDimensions.map((dimension) => (
           <FilterMenu
             key={dimension}
             label={f.dimensionLabels[dimension]}
             options={filterOptions(dimension)}
-            selected={view.filters[dimension] ?? []}
-            format={(value) => f.label(dimension, value)}
+            selected={dimension === 'api_key' ? selectedMasks : (view.filters[dimension] ?? [])}
+            format={(value) =>
+              dimension === 'api_key' ? value : f.label(dimension, value, data?.api_key_labels)
+            }
             onChange={(values) => {
-              setFilter(dimension, values)
+              setFilter(
+                dimension,
+                dimension === 'api_key' ? expandApiKeyMasks(values, apiKeyGroups) : values,
+              )
             }}
           />
         ))}
@@ -396,7 +450,10 @@ export function UsagePage() {
       {hasFilters && (
         <ul aria-label={m.filters} className="-mt-3 flex flex-wrap gap-2">
           {chips.map((chip) => {
-            const label = f.label(chip.dimension, chip.value)
+            const label =
+              chip.dimension === 'api_key'
+                ? chip.value
+                : f.label(chip.dimension, chip.value, data?.api_key_labels)
             return (
               <li
                 key={chip.dimension + '\n' + chip.value}
@@ -412,7 +469,14 @@ export function UsagePage() {
                   onClick={() => {
                     setFilter(
                       chip.dimension,
-                      (view.filters[chip.dimension] ?? []).filter((item) => item !== chip.value),
+                      chip.dimension === 'api_key'
+                        ? expandApiKeyMasks(
+                            selectedMasks.filter((mask) => mask !== chip.value),
+                            apiKeyGroups,
+                          )
+                        : (view.filters[chip.dimension] ?? []).filter(
+                            (item) => item !== chip.value,
+                          ),
                     )
                   }}
                   className="flex size-4 items-center justify-center rounded-sm hover:bg-primary-soft-strong"
@@ -457,24 +521,33 @@ export function UsagePage() {
             </Callout>
           )}
           {data.totals.requests === 0 ? (
-            <EmptyState
-              icon={<ChartColumn size={20} aria-hidden />}
-              title={hasFilters ? m.emptyFiltered : m.empty}
-              description={hasFilters ? m.emptyFilteredHelp : m.emptyHelp}
-              action={
-                hasFilters && (
-                  <Button
-                    onClick={() => {
-                      update({ filters: {} })
-                    }}
-                  >
-                    {m.filtersClear}
-                  </Button>
-                )
-              }
-            />
+            <div className="flex flex-col gap-3">
+              <EmptyState
+                icon={<ChartColumn size={20} aria-hidden />}
+                title={hasFilters ? m.emptyFiltered : m.empty}
+                description={hasFilters ? m.emptyFilteredHelp : m.emptyHelp}
+                action={
+                  hasFilters && (
+                    <Button
+                      onClick={() => {
+                        update({ filters: {} })
+                      }}
+                    >
+                      {m.filtersClear}
+                    </Button>
+                  )
+                }
+              />
+              <PoolQuotaCard />
+            </div>
           ) : (
-            <>
+            <div
+              aria-busy={report.isPlaceholderData || undefined}
+              className={
+                'flex flex-col gap-3 transition-opacity ' +
+                (report.isPlaceholderData ? 'opacity-50' : '')
+              }
+            >
               <div className="@container">
                 <div className="grid grid-cols-1 gap-3 @min-[560px]:grid-cols-2 @min-[860px]:grid-cols-3 @min-[1440px]:grid-cols-6">
                   {buildKpis(data, m, f).map((kpi) => (
@@ -485,14 +558,25 @@ export function UsagePage() {
               <UsageCharts
                 report={data}
                 stack={view.stack}
+                showApiKey={showApiKey}
                 onStack={(stack) => {
                   update({ stack })
                 }}
               />
+              <PoolQuotaCard />
               <RankingTable
                 report={data}
+                showApiKey={showApiKey}
                 onFilter={(dimension, value) => {
                   const values = view.filters[dimension] ?? []
+                  if (dimension === 'api_key') {
+                    const mask = apiKeyMask(value, data.api_key_labels)
+                    const next = [
+                      ...new Set([...values, ...(apiKeyGroups.idsByMask.get(mask) ?? [value])]),
+                    ]
+                    if (next.length !== values.length) setFilter(dimension, next)
+                    return
+                  }
                   if (!values.includes(value)) setFilter(dimension, [...values, value])
                 }}
                 onStatus={onStatus}
@@ -503,11 +587,12 @@ export function UsagePage() {
                 total={data.totals.requests}
                 status={view.status}
                 q={view.q}
+                showApiKey={showApiKey}
                 statusOptions={data.groups.status.map((group) => group.key).sort()}
                 onStatus={onStatus}
                 onSearch={onSearch}
               />
-            </>
+            </div>
           )}
         </>
       )}

@@ -25,6 +25,7 @@ export interface Run {
   progress?: string
   result: Delta
   raw: string
+  markdownBlocks?: readonly string[]
 }
 
 // Update 把一次进度变化写入 Run
@@ -48,11 +49,32 @@ function wait(ms: number, signal: AbortSignal) {
   })
 }
 
-// readStream 逐个解析 SSE 事件并在每段数据到达时回调最新进度
+// readStream 逐个解析 SSE 事件，按动画帧合批推送进度，首事件与结束立即推送
 async function readStream(response: Response, protocol: Protocol, started: number, update: Update) {
   let result: Delta = {}
   let raw = ''
   let firstMs: number | undefined
+  const state = { emittedFirst: false, pending: false, frame: 0 }
+  const flush = () => {
+    state.pending = false
+    state.frame = 0
+    update({ raw, result, ...(firstMs === undefined ? {} : { firstMs }) })
+  }
+  const schedule = () => {
+    if (!state.emittedFirst && firstMs !== undefined) {
+      state.emittedFirst = true
+      if (state.frame !== 0) cancelAnimationFrame(state.frame)
+      flush()
+      return
+    }
+    if (state.pending) return
+    state.pending = true
+    if (typeof requestAnimationFrame === 'function') {
+      state.frame = requestAnimationFrame(flush)
+    } else {
+      flush()
+    }
+  }
   const parser = createParser({
     onEvent: (event) => {
       result = merge(result, parseEvent(protocol, event.data))
@@ -61,12 +83,20 @@ async function readStream(response: Response, protocol: Protocol, started: numbe
   })
   if (!response.body) return
   const reader = response.body.pipeThrough(new TextDecoderStream()).getReader()
-  for (;;) {
-    const { done, value } = await reader.read()
-    if (done) break
-    raw += value
-    parser.feed(value)
-    update({ raw, result, ...(firstMs === undefined ? {} : { firstMs }) })
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      raw += value
+      parser.feed(value)
+      schedule()
+    }
+    if (state.pending) {
+      if (state.frame !== 0) cancelAnimationFrame(state.frame)
+      flush()
+    }
+  } finally {
+    if (state.frame !== 0) cancelAnimationFrame(state.frame)
   }
 }
 

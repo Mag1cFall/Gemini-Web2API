@@ -177,7 +177,7 @@ func GeminiCacheCreateHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 			writeGeminiError(c, http.StatusBadRequest, "INVALID_ARGUMENT", "cachedContent model is required")
 			return
 		}
-		if err := modelKnown(pool, model); err != nil {
+		if err := modelKnown(c.Request.Context(), pool, model); err != nil {
 			writeGeminiError(c, upstreamStatus(err), geminiUpstreamStatus(err), err.Error())
 			return
 		}

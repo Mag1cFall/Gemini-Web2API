@@ -32,6 +32,14 @@ export interface ServiceConfig {
   // first_event_hedge 是首事件备用请求方式：off、auto 或等待秒数
   first_event_hedge: string
   first_event_hedge_models: string
+  // first_event_timeout 是单次尝试等待首个上游事件的最长时间：off 或正整数秒
+  first_event_timeout?: string
+  // max_account_switches 是非额度失败时最多换号次数，空串表示每个可用账号各试一次
+  max_account_switches?: string
+  // max_quota_switches 是额度用尽时最多换号次数：off、0 或正整数
+  max_quota_switches?: string
+  // account_switch_interval 是换号前从上次失败起等待的最短秒数：off 或正整数秒
+  account_switch_interval?: string
   active_listen_addr: string
   restart_required: boolean
   restart_fields: string[]
@@ -77,6 +85,10 @@ export const editableKeys = [
   'model_accounts',
   'first_event_hedge',
   'first_event_hedge_models',
+  'first_event_timeout',
+  'max_account_switches',
+  'max_quota_switches',
+  'account_switch_interval',
 ] as const
 
 // ConfigPatch 是提交给 PUT /api/config 的可写字段
@@ -86,10 +98,12 @@ export type ConfigPatch = Partial<
 
 // ProxyStatus 对应 GET /api/proxies 的 proxy，checked_at 在首次检测前省略
 export interface ProxyStatus {
+  id: string
   url: string
   healthy: boolean
   checked_at?: string
   latency_ms: number
+  exit_ip?: string
   error?: string
   accounts: string[]
 }

@@ -45,7 +45,6 @@ var videoQuotaPhrases = []string{
 	"usage limit",
 	"a lot of requests",
 	"too many requests",
-	"try again later",
 	"try again in",
 	"at full capacity",
 	"达到容量上限",
@@ -367,6 +366,18 @@ func videoQuotaError(text, limitNotice string, resetAt time.Time) *ProtocolError
 		Retryable:  true,
 		Cause:      &VideoQuotaError{ResetAt: resetAt},
 	}
+}
+
+// videoPollRefusal 检查后台视频生成轮询中尚未完成的候选，正文已是额度提示或拒答时返回对应错误以结束轮询
+func videoPollRefusal(candidate []any) error {
+	text, _ := stringAt(candidate, 1, 0)
+	switch {
+	case isVideoQuotaText(text):
+		return videoQuotaError(text, "", parseVideoResetTime(time.Now(), text))
+	case isVideoRefusalText(text):
+		return videoRefusalError(text)
+	}
+	return nil
 }
 
 // videoRefusalError 返回官网拒绝生成视频的可重试 502 协议错误

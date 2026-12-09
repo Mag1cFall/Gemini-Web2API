@@ -5,67 +5,85 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 )
 
 // incrementalVacuum 是 PRAGMA auto_vacuum 表示增量收缩的值
 const incrementalVacuum = 2
 
-// applySchema 为已有表补上 schema 定义而缺少的列，执行 schema，再删除 schema 没有定义的表、索引、视图与触发器
-func applySchema(db *sql.DB) error {
+// applySchema 按 schema 同步数据库结构：derived 中的派生表定义变化时先删除再重建并返回这些表名，其余已有表补上缺少的列，最后删除 schema 没有定义的旧对象
+func applySchema(db *sql.DB, derived ...string) ([]string, error) {
 	defined, err := sql.Open("sqlite", ":memory:")
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer defined.Close()
 	defined.SetMaxOpenConns(1)
 	if _, err := defined.Exec(schema); err != nil {
-		return err
+		return nil, err
 	}
-	want, err := schemaObjects(defined)
+	want, wantSQL, err := schemaObjects(defined)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	have, err := schemaObjects(db)
+	have, haveSQL, err := schemaObjects(db)
 	if err != nil {
-		return err
+		return nil, err
+	}
+	var rebuilt []string
+	for _, name := range derived {
+		if want[name] == "table" && have[name] == "table" && normalizeSQL(wantSQL[name]) != normalizeSQL(haveSQL[name]) {
+			if _, err := db.Exec(`DROP TABLE IF EXISTS ` + quoteIdentifier(name)); err != nil {
+				return nil, err
+			}
+			delete(have, name)
+			rebuilt = append(rebuilt, name)
+		}
 	}
 	for name, kind := range want {
-		if kind == "table" && have[name] == "table" {
+		if kind == "table" && have[name] == "table" && !slices.Contains(derived, name) {
 			if err := addMissingColumns(defined, db, name); err != nil {
-				return err
+				return nil, err
 			}
 		}
 	}
 	if _, err := db.Exec(schema); err != nil {
-		return err
+		return nil, err
 	}
 	for name, kind := range have {
 		if _, ok := want[name]; !ok {
 			if _, err := db.Exec(`DROP ` + strings.ToUpper(kind) + ` IF EXISTS ` + quoteIdentifier(name)); err != nil {
-				return err
+				return nil, err
 			}
 		}
 	}
-	return nil
+	return rebuilt, nil
 }
 
-// schemaObjects 返回库中除 SQLite 内部对象外的表、索引、视图与触发器的名称与类型
-func schemaObjects(db *sql.DB) (map[string]string, error) {
-	rows, err := db.Query(`SELECT name, type FROM sqlite_master WHERE type IN ('table', 'index', 'view', 'trigger') AND name NOT LIKE 'sqlite_%'`)
+// normalizeSQL 折叠 SQL 定义中的空白，用于比对表结构是否变化
+func normalizeSQL(text string) string {
+	return strings.Join(strings.Fields(text), " ")
+}
+
+// schemaObjects 返回库中除 SQLite 内部对象外的表、索引、视图与触发器的名称、类型与定义 SQL
+func schemaObjects(db *sql.DB) (map[string]string, map[string]string, error) {
+	rows, err := db.Query(`SELECT name, type, COALESCE(sql, '') FROM sqlite_master WHERE type IN ('table', 'index', 'view', 'trigger') AND name NOT LIKE 'sqlite_%'`)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer rows.Close()
 	objects := make(map[string]string)
+	defs := make(map[string]string)
 	for rows.Next() {
-		var name, kind string
-		if err := rows.Scan(&name, &kind); err != nil {
-			return nil, err
+		var name, kind, def string
+		if err := rows.Scan(&name, &kind, &def); err != nil {
+			return nil, nil, err
 		}
 		objects[name] = kind
+		defs[name] = def
 	}
-	return objects, rows.Err()
+	return objects, defs, rows.Err()
 }
 
 // addMissingColumns 按 defined 中同名表的列定义为 db 中的表追加缺少的列

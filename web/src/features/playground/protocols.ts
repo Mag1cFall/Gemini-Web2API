@@ -260,12 +260,50 @@ function form(fields: Record<string, string | Blob | undefined>, files: [string,
   return data
 }
 
+// endpointPath 返回给定输出类型、协议、模型、流式与附件状态对应的公开接口路径
+export function endpointPath(input: {
+  mode: Mode
+  protocol: Protocol
+  model: string
+  stream: boolean
+  hasAttachments: boolean
+}): string {
+  switch (input.protocol) {
+    case 'openai-chat':
+      return '/v1/chat/completions'
+    case 'openai-responses':
+      return '/v1/responses'
+    case 'anthropic':
+      return '/v1/messages'
+    case 'gemini': {
+      const base = '/v1beta/models/' + encodeURIComponent(input.model)
+      if (input.mode === 'video') return base + ':predictLongRunning'
+      if (input.mode === 'text' && input.stream) return base + ':streamGenerateContent?alt=sse'
+      return base + ':generateContent'
+    }
+    case 'openai-images':
+      return input.hasAttachments ? '/v1/images/edits' : '/v1/images/generations'
+    case 'openai-speech':
+      return '/v1/audio/speech'
+    case 'openai-transcriptions':
+      return '/v1/audio/transcriptions'
+    case 'openai-translations':
+      return '/v1/audio/translations'
+    case 'openai-videos':
+      return '/v1/videos'
+  }
+}
+
 // prepareChat 构造 Chat Completions 请求
-function prepareChat(input: PlaygroundInput, headers: Record<string, string>): Prepared {
+function prepareChat(
+  input: PlaygroundInput,
+  url: string,
+  headers: Record<string, string>,
+): Prepared {
   const system = input.system.trim()
   const effort = input.reasoning === 'off' ? 'none' : input.reasoning
   return {
-    url: '/v1/chat/completions',
+    url,
     headers: { ...headers, 'Content-Type': 'application/json' },
     response: input.stream ? 'stream' : 'json',
     body: {
@@ -300,7 +338,11 @@ function prepareChat(input: PlaygroundInput, headers: Record<string, string>): P
 }
 
 // prepareResponses 构造 Responses 请求
-function prepareResponses(input: PlaygroundInput, headers: Record<string, string>): Prepared {
+function prepareResponses(
+  input: PlaygroundInput,
+  url: string,
+  headers: Record<string, string>,
+): Prepared {
   const system = input.system.trim()
   const effort = level(input)
   const tools = [
@@ -309,7 +351,7 @@ function prepareResponses(input: PlaygroundInput, headers: Record<string, string
     ...input.functions.map((item) => ({ type: 'function', ...item })),
   ]
   return {
-    url: '/v1/responses',
+    url,
     headers: { ...headers, 'Content-Type': 'application/json' },
     response: input.stream ? 'stream' : 'json',
     body: {
@@ -338,7 +380,11 @@ function prepareResponses(input: PlaygroundInput, headers: Record<string, string
 }
 
 // prepareAnthropic 构造 Anthropic Messages 请求
-function prepareAnthropic(input: PlaygroundInput, headers: Record<string, string>): Prepared {
+function prepareAnthropic(
+  input: PlaygroundInput,
+  url: string,
+  headers: Record<string, string>,
+): Prepared {
   const system = input.system.trim()
   const effort = level(input)
   const tools = [
@@ -350,7 +396,7 @@ function prepareAnthropic(input: PlaygroundInput, headers: Record<string, string
     })),
   ]
   return {
-    url: '/v1/messages',
+    url,
     headers: { ...headers, 'anthropic-version': '2023-06-01', 'Content-Type': 'application/json' },
     response: input.stream ? 'stream' : 'json',
     body: {
@@ -374,13 +420,16 @@ function prepareAnthropic(input: PlaygroundInput, headers: Record<string, string
 }
 
 // prepareGemini 构造 Gemini 原生请求：文本按流式选择方法，图像与音乐用 generateContent，视频用 predictLongRunning
-function prepareGemini(input: PlaygroundInput, headers: Record<string, string>): Prepared {
-  const base = '/v1beta/models/' + encodeURIComponent(input.model)
+function prepareGemini(
+  input: PlaygroundInput,
+  url: string,
+  headers: Record<string, string>,
+): Prepared {
   const json = { ...headers, 'Content-Type': 'application/json' }
   if (input.mode === 'video') {
     const image = input.attachments[0]
     return {
-      url: base + ':predictLongRunning',
+      url,
       headers: json,
       response: 'video',
       body: {
@@ -397,7 +446,7 @@ function prepareGemini(input: PlaygroundInput, headers: Record<string, string>):
   const contents = [{ role: 'user', parts: geminiParts(input) }]
   if (input.mode !== 'text') {
     return {
-      url: base + ':generateContent',
+      url,
       headers: json,
       response: 'json',
       body: {
@@ -422,7 +471,7 @@ function prepareGemini(input: PlaygroundInput, headers: Record<string, string>):
     ...(input.functions.length > 0 ? [{ functionDeclarations: input.functions }] : []),
   ]
   return {
-    url: base + (input.stream ? ':streamGenerateContent?alt=sse' : ':generateContent'),
+    url,
     headers: json,
     response: input.stream ? 'stream' : 'json',
     body: {
@@ -436,21 +485,28 @@ function prepareGemini(input: PlaygroundInput, headers: Record<string, string>):
 
 // prepare 按协议构造请求路径、请求头与请求体
 export function prepare(input: PlaygroundInput): Prepared {
+  const url = endpointPath({
+    mode: input.mode,
+    protocol: input.protocol,
+    model: input.model,
+    stream: input.stream,
+    hasAttachments: input.attachments.length > 0,
+  })
   const headers = authHeaders(input.protocol, input.apiKey)
   const json = { ...headers, 'Content-Type': 'application/json' }
   switch (input.protocol) {
     case 'openai-chat':
-      return prepareChat(input, headers)
+      return prepareChat(input, url, headers)
     case 'openai-responses':
-      return prepareResponses(input, headers)
+      return prepareResponses(input, url, headers)
     case 'anthropic':
-      return prepareAnthropic(input, headers)
+      return prepareAnthropic(input, url, headers)
     case 'gemini':
-      return prepareGemini(input, headers)
+      return prepareGemini(input, url, headers)
     case 'openai-images':
       if (input.attachments.length > 0) {
         return {
-          url: '/v1/images/edits',
+          url,
           headers,
           response: 'json',
           body: form(
@@ -460,7 +516,7 @@ export function prepare(input: PlaygroundInput): Prepared {
         }
       }
       return {
-        url: '/v1/images/generations',
+        url,
         headers: json,
         response: 'json',
         body: {
@@ -472,7 +528,7 @@ export function prepare(input: PlaygroundInput): Prepared {
       }
     case 'openai-speech':
       return {
-        url: '/v1/audio/speech',
+        url,
         headers: json,
         response: 'audio',
         body: { model: input.model, input: input.prompt },
@@ -484,7 +540,7 @@ export function prepare(input: PlaygroundInput): Prepared {
         transcribe && input.stream && streamableTranscriptFormats.includes(input.transcriptFormat)
       const file = input.attachments[0]
       return {
-        url: transcribe ? '/v1/audio/transcriptions' : '/v1/audio/translations',
+        url,
         headers,
         response: stream ? 'stream' : 'json',
         body: form(
@@ -503,7 +559,7 @@ export function prepare(input: PlaygroundInput): Prepared {
       const image = input.attachments[0]
       if (image) {
         return {
-          url: '/v1/videos',
+          url,
           headers,
           response: 'video',
           body: form({ model: input.model, prompt: input.prompt, size }, [
@@ -512,7 +568,7 @@ export function prepare(input: PlaygroundInput): Prepared {
         }
       }
       return {
-        url: '/v1/videos',
+        url,
         headers: json,
         response: 'video',
         body: { model: input.model, prompt: input.prompt, ...(size ? { size } : {}) },

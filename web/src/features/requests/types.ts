@@ -28,6 +28,7 @@ export interface RequestUsage {
   reasoning_tokens: number
   reply_tokens: number
   output_tokens: number
+  after_first_tokens?: number
   total_tokens: number
 }
 
@@ -61,6 +62,7 @@ export interface RequestInfo {
   duration_ms: number
   queue_ms?: number
   first_event_ms?: number
+  attempt_first_event_ms?: number
   stage?: string
   messages?: number
   media?: number

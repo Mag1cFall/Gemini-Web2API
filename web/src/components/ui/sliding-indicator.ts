@@ -11,17 +11,30 @@ export function useSlidingIndicator<C extends HTMLElement, I extends HTMLElement
     const root = container.current
     const bar = indicator.current
     if (!root || !bar) return
+    let lastKey = ''
     const place = () => {
       const item = root.querySelector<HTMLElement>(selector)
       if (!item) {
-        bar.style.opacity = '0'
+        if (lastKey !== 'hidden') {
+          lastKey = 'hidden'
+          bar.style.opacity = '0'
+        }
         return
       }
-      if (fit) bar.style.width = `${String(item.offsetWidth)}px`
-      const left = fit
-        ? item.offsetLeft
-        : item.offsetLeft + (item.offsetWidth - bar.offsetWidth) / 2
-      const top = item.offsetTop + item.offsetHeight - bar.offsetTop - bar.offsetHeight
+      // 先一次性读取全部布局几何，再写入样式，避免读写交替触发强制同步回流
+      const itemWidth = item.offsetWidth
+      const itemLeft = item.offsetLeft
+      const itemTop = item.offsetTop
+      const itemHeight = item.offsetHeight
+      const barWidth = fit ? itemWidth : bar.offsetWidth
+      const barTop = bar.offsetTop
+      const barHeight = bar.offsetHeight
+      const left = fit ? itemLeft : itemLeft + (itemWidth - barWidth) / 2
+      const top = itemTop + itemHeight - barTop - barHeight
+      const key = `${String(fit ? itemWidth : -1)}:${String(left)}:${String(top)}`
+      if (key === lastKey) return
+      lastKey = key
+      if (fit) bar.style.width = `${String(itemWidth)}px`
       bar.style.transform = `translate(${String(left)}px, ${String(top)}px)`
       bar.style.opacity = '1'
     }

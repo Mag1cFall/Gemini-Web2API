@@ -1,6 +1,31 @@
 import { describe, expect, test } from 'vitest'
 
-import { formatAccountBindings, modelsForKey, parseAccountBindings } from './apiKeys'
+import {
+  formatAccountBindings,
+  maskKey,
+  modelsForKey,
+  parseAccountBindings,
+  splitApiKeys,
+} from './apiKeys'
+
+describe('maskKey', () => {
+  test('长 key 显示圆点加末 4 位，不足 8 字符的短 key 只显示后一半', () => {
+    expect(maskKey('a')).toBe('••••')
+    expect(maskKey('ab')).toBe('••••b')
+    expect(maskKey('123')).toBe('••••3')
+    expect(maskKey('dev')).toBe('••••v')
+    expect(maskKey('1234')).toBe('••••34')
+    expect(maskKey('123456')).toBe('••••456')
+    expect(maskKey('sk-abcdefgh12345678')).toBe('••••5678')
+  })
+})
+
+describe('splitApiKeys', () => {
+  test('拆分逗号分隔的 key 并去掉空白与空项', () => {
+    expect(splitApiKeys(' sk-a , , sk-b ')).toEqual(['sk-a', 'sk-b'])
+    expect(splitApiKeys('')).toEqual([])
+  })
+})
 
 describe('parseAccountBindings', () => {
   test('按最后一个冒号分开 key 与账号，账号以竖线分隔', () => {

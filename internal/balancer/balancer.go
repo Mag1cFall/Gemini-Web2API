@@ -1,6 +1,7 @@
 package balancer
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -53,17 +54,19 @@ type cooldown struct {
 }
 
 type accountEntry struct {
-	Client           *gemini.Client
-	AccountID        string
-	Info             AccountInfo
-	State            string
-	LastError        string
-	LastErrorAt      time.Time
-	LastUsed         time.Time
-	ReadyAt          time.Time
-	Cooldown         cooldown
-	ModelCooldowns   map[string]cooldown
-	ConsecutiveFails int
+	Client      *gemini.Client
+	AccountID   string
+	Info        AccountInfo
+	State       string
+	LastError   string
+	LastErrorAt time.Time
+	// lastErrorBackground 表示 LastError 由后台轮换写入，轮换成功后清除，不覆盖生成失败错误
+	lastErrorBackground bool
+	LastUsed            time.Time
+	ReadyAt             time.Time
+	Cooldown            cooldown
+	ModelCooldowns      map[string]cooldown
+	ConsecutiveFails    int
 	// registered 是账号的登记序号
 	registered int
 }
@@ -327,7 +330,7 @@ func (p *AccountPool) MarkReady(accountID string) {
 		return
 	}
 	entry.State, entry.ReadyAt = StateReady, time.Now()
-	entry.LastError, entry.LastErrorAt = "", time.Time{}
+	entry.LastError, entry.LastErrorAt, entry.lastErrorBackground = "", time.Time{}, false
 	entry.Cooldown, entry.ConsecutiveFails = cooldown{}, 0
 	for _, value := range p.restored[accountID] {
 		entry.restore(value)
@@ -363,7 +366,7 @@ func (p *AccountPool) MarkFailed(accountID string, err error) bool {
 	}
 	changed := entry.State != state || entry.LastError != errorText(err)
 	entry.State = state
-	entry.LastError, entry.LastErrorAt = errorText(err), time.Now()
+	entry.LastError, entry.LastErrorAt, entry.lastErrorBackground = errorText(err), time.Now(), false
 	p.notifyLocked()
 	return changed
 }
@@ -372,10 +375,20 @@ func (p *AccountPool) MarkFailed(accountID string, err error) bool {
 func (p *AccountPool) RecordError(accountID string, err error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if entry := p.entry(accountID); entry != nil {
-		entry.LastError, entry.LastErrorAt = errorText(err), time.Now()
+	if entry := p.entry(accountID); entry != nil && entry.State != StateDisabled {
+		entry.LastError, entry.LastErrorAt, entry.lastErrorBackground = errorText(err), time.Now(), true
 	}
 	p.reportTransport(err)
+}
+
+// ClearBackgroundError 清除后台轮换写入的最近错误，保留生成失败写入的错误
+func (p *AccountPool) ClearBackgroundError(accountID string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if entry := p.entry(accountID); entry != nil && entry.State != StateDisabled && entry.lastErrorBackground {
+		entry.LastError, entry.LastErrorAt, entry.lastErrorBackground = "", time.Time{}, false
+		p.notifyLocked()
+	}
 }
 
 // OnTransportError 设置账号遇到连接、TLS 或代理错误时调用的函数
@@ -464,12 +477,34 @@ func (p *AccountPool) AcquireForModel(ctx context.Context, sessionKey string, mo
 				return client, accountID, release, nil
 			}
 		}
+		var recovered <-chan time.Time
+		if until := p.nextRecovery(modelID, excludedAccountIDs); !until.IsZero() {
+			recovered = time.After(time.Until(until))
+		}
 		select {
 		case <-ctx.Done():
 			return nil, accountID, nil, ctx.Err()
 		case <-wake:
+		case <-recovered:
 		}
 	}
+}
+
+// nextRecovery 返回未排除、支持该模型的就绪账号中最早结束冷却的时间，没有冷却中的账号时为零值
+func (p *AccountPool) nextRecovery(modelID string, excludedAccountIDs map[string]struct{}) time.Time {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := time.Now()
+	var earliest time.Time
+	for _, entry := range p.entries {
+		if _, skip := excludedAccountIDs[entry.AccountID]; skip || entry.Client == nil || entry.State != StateReady || !entry.supportsModel(modelID) {
+			continue
+		}
+		if until := p.blockedUntil(entry, now, modelID); !until.IsZero() && (earliest.IsZero() || until.Before(earliest)) {
+			earliest = until
+		}
+	}
+	return earliest
 }
 
 // joinQueue 把请求排到排队键的队尾，返回排队键与唤醒通道；排队键为模型、会话绑定的账号与排除的账号
@@ -616,7 +651,7 @@ func (p *AccountPool) ReportSuccess(accountID string, modelID string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	if entry := p.entry(accountID); entry != nil {
+	if entry := p.entry(accountID); entry != nil && entry.State != StateDisabled {
 		_, modelCooling := entry.ModelCooldowns[modelID]
 		cleared = !entry.Cooldown.until.IsZero() || modelCooling
 		entry.ConsecutiveFails = 0
@@ -628,6 +663,11 @@ func (p *AccountPool) ReportSuccess(accountID string, modelID string) {
 
 // ReportFailure 按错误类型把账号或该模型移入冷却，会话失效时把账号标为待认证，网络层失败只记录错误
 func (p *AccountPool) ReportFailure(accountID string, modelID string, err error) {
+	p.ReportFailureContext(context.Background(), accountID, modelID, err)
+}
+
+// ReportFailureContext 同 ReportFailure，ctx 带请求跟踪时把冷却与失败原因并入该请求卡片的时间线而不单独输出日志行
+func (p *AccountPool) ReportFailureContext(ctx context.Context, accountID string, modelID string, err error) {
 	cooled := false
 	defer func() {
 		if cooled {
@@ -639,27 +679,37 @@ func (p *AccountPool) ReportFailure(accountID string, modelID string, err error)
 	defer p.notifyLocked()
 
 	entry := p.entry(accountID)
-	if entry == nil {
+	if entry == nil || entry.State == StateDisabled {
 		return
 	}
+	warn := func(message string, fields ...any) {
+		if trace := logging.FromContext(ctx); trace != nil {
+			trace.Progress("WARN", accountID, message, fields...)
+			return
+		}
+		logging.Warn(accountID, message, fields...)
+	}
 	now := time.Now()
-	entry.LastError, entry.LastErrorAt = errorText(err), now
+	entry.LastError, entry.LastErrorAt, entry.lastErrorBackground = errorText(err), now, false
 	if errors.Is(err, gemini.ErrTransport) {
-		logging.Warn(accountID, "网络错误，账号不冷却", "原因", err)
+		warn("网络错误，账号不冷却", "原因", err)
 		p.reportTransport(err)
 		return
 	}
 	if gemini.TransientError(err) {
-		logging.Warn(accountID, "上游临时失败，账号不冷却", "原因", err)
+		warn("上游临时失败，账号不冷却", "原因", err)
 		return
 	}
 	if gemini.IsAuthenticationError(err) {
 		entry.ConsecutiveFails++
 		entry.State = StateAuthRequired
-		logging.Warn(accountID, "账号需重新登录", "原因", err)
+		warn("账号需重新登录", "原因", err)
 		return
 	}
 	modelScope, reason := failureScope(err)
+	if errors.Is(err, gemini.ErrImageQuota) && modelID != gemini.ImageModelID && modelID != gemini.GIFModelID {
+		modelID = gemini.ImageModelID
+	}
 	existing := entry.Cooldown
 	if modelScope && modelID != "" {
 		existing = entry.ModelCooldowns[modelID]
@@ -689,11 +739,11 @@ func (p *AccountPool) ReportFailure(accountID string, modelID string, err error)
 	cooled = true
 	if modelScope && modelID != "" {
 		entry.ModelCooldowns[modelID] = value
-		logging.Warn(accountID, "模型冷却", "模型", modelID, "至", until, "原因", reasonTexts[reason])
+		warn("模型冷却", "模型", modelID, "至", until, "原因", reasonTexts[reason])
 		return
 	}
 	entry.Cooldown = value
-	logging.Warn(accountID, "账号冷却", "至", until, "原因", reasonTexts[reason])
+	warn("账号冷却", "至", until, "原因", reasonTexts[reason])
 	if reason == "captcha" {
 		if p.captcha != nil {
 			p.coolExitLocked(entry.Info.Proxy, until)
@@ -796,8 +846,12 @@ func failureScope(err error) (bool, string) {
 	var protocolErr *gemini.ProtocolError
 	if errors.As(err, &protocolErr) {
 		switch protocolErr.Code {
+		case 1033:
+			return false, "upstream_error"
 		case 1037:
 			return true, "usage_limit"
+		case 1061:
+			return true, "upstream_error"
 		case 1095:
 			return false, "rate_limited"
 		case 1060:
@@ -809,7 +863,7 @@ func failureScope(err error) (bool, string) {
 		return false, "captcha"
 	case errors.Is(err, gemini.ErrModelMismatch):
 		return true, "model_mismatch"
-	case errors.Is(err, gemini.ErrVideoQuota):
+	case errors.Is(err, gemini.ErrVideoQuota), errors.Is(err, gemini.ErrImageQuota):
 		return true, "usage_limit"
 	case errors.As(err, &protocolErr) && protocolErr.HTTPStatus == 429:
 		return true, "rate_limited"
@@ -817,9 +871,12 @@ func failureScope(err error) (bool, string) {
 	return false, "upstream_error"
 }
 
-// usageReset 返回用量上限与模型降级对应的冷却截止时刻：优先使用上游回答给出的重置时刻，其余取官网已用满窗口的重置时刻
+// usageReset 返回用量上限与模型降级对应的冷却截止时刻：视频与生图额度错误、带重置时刻的模型降级提示优先使用回答给出的重置时刻，其余用量上限与模型降级取官网已用满窗口的重置时刻
 func usageReset(client *gemini.Client, err error) time.Time {
 	if reset := gemini.VideoQuotaReset(err); reset.After(time.Now()) {
+		return reset
+	}
+	if reset := gemini.ImageQuotaReset(err); reset.After(time.Now()) {
 		return reset
 	}
 	if reset := gemini.ModelMismatchReset(err); reset.After(time.Now()) {
@@ -888,6 +945,28 @@ func (p *AccountPool) CatalogAccounts() []CatalogAccount {
 	return accounts
 }
 
+// OtherAccounts 返回除 accountID 以外全部账号与访客会话的 ID，用于只在该账号上选号
+func (p *AccountPool) OtherAccounts(accountID string) map[string]struct{} {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	others := make(map[string]struct{}, len(p.entries))
+	for _, entry := range p.entries {
+		if entry.AccountID != accountID {
+			others[entry.AccountID] = struct{}{}
+		}
+	}
+	return others
+}
+
+// CatalogAccountsFor 返回请求 API key 与指定账号可用范围内已就绪或已读取模型目录的账号
+func (p *AccountPool) CatalogAccountsFor(ctx context.Context) []CatalogAccount {
+	excluded := p.scopeExcluded(ctx, "", nil)
+	return slices.DeleteFunc(p.CatalogAccounts(), func(account CatalogAccount) bool {
+		_, out := excluded[account.ID]
+		return out
+	})
+}
+
 // ModelAccounts 返回每个模型当前可调度的账号数，模型绑定了账号时只计绑定的账号
 func (p *AccountPool) ModelAccounts() map[string]int {
 	p.mu.Lock()
@@ -912,6 +991,8 @@ func (p *AccountPool) ModelAccounts() map[string]int {
 
 // ModelAvailability 是目标模型在账号池中的调度情况
 type ModelAvailability struct {
+	// Scoped 表示在请求 API key 与目标模型绑定范围内的账号数
+	Scoped int
 	// Catalog 表示至少一个账号已就绪或已读取模型目录
 	Catalog bool
 	// Known 表示至少一个账号的模型目录含该模型
@@ -920,8 +1001,12 @@ type ModelAvailability struct {
 	Ready bool
 	// Reasons 为不可调度时支持该模型的各账号的原因
 	Reasons []string
-	// Pending 为尚未读取模型目录的未停用账号的状态
+	// Causes 为不可调度时支持该模型的账号的公开原因，英文，不含账号 ID，去重
+	Causes []string
+	// Pending 为尚未读取模型目录、不需要重新登录的未停用账号的状态
 	Pending []string
+	// PendingStates 为 Pending 各账号的状态，与 Pending 一一对应
+	PendingStates []string
 }
 
 // ModelAvailability 按请求 API key 与目标模型可用账号的模型目录返回该模型的调度情况
@@ -936,9 +1021,11 @@ func (p *AccountPool) ModelAvailability(ctx context.Context, modelID string) Mod
 		if _, skip := excluded[entry.AccountID]; skip {
 			continue
 		}
+		availability.Scoped++
 		if entry.Client == nil || entry.State != StateReady && len(entry.Client.Models()) == 0 {
-			if entry.State != StateDisabled {
+			if entry.State != StateDisabled && entry.State != StateAuthRequired {
 				availability.Pending = append(availability.Pending, p.unavailableReason(entry, now, modelID))
+				availability.PendingStates = append(availability.PendingStates, entry.State)
 			}
 			continue
 		}
@@ -952,11 +1039,52 @@ func (p *AccountPool) ModelAvailability(ctx context.Context, modelID string) Mod
 			continue
 		}
 		availability.Reasons = append(availability.Reasons, p.unavailableReason(entry, now, modelID))
+		if cause := p.publicReason(entry, now, modelID); !slices.Contains(availability.Causes, cause) {
+			availability.Causes = append(availability.Causes, cause)
+		}
 	}
 	if availability.Ready {
-		availability.Reasons = nil
+		availability.Reasons, availability.Causes = nil, nil
 	}
 	return availability
+}
+
+// publicReasonTexts 是冷却原因代码在公开错误中的英文说明
+var publicReasonTexts = map[string]string{
+	"usage_limit":    "usage limit reached",
+	"rate_limited":   "rate limited",
+	"ip_restricted":  "egress IP restricted",
+	"captcha":        "captcha challenge",
+	"model_mismatch": "model downgraded",
+	"upstream_error": "upstream error",
+}
+
+// publicStateTexts 是账号状态在公开错误中的英文说明
+var publicStateTexts = map[string]string{
+	StateInitializing: "initializing",
+	StateCooldown:     "cooling down",
+	StateAuthRequired: "needs sign-in",
+	StateUnavailable:  "unavailable",
+	StateDisabled:     "disabled",
+}
+
+// publicReason 返回账号不能调度该模型的公开原因：冷却原因的英文说明加上游原因原文，或账号状态的英文说明；不含账号 ID 与时刻，调用方持有 p.mu
+func (p *AccountPool) publicReason(e *accountEntry, now time.Time, modelID string) string {
+	if until := p.blockedUntil(e, now, modelID); e.State == StateReady && !until.IsZero() {
+		value := e.Cooldown
+		if model, ok := e.ModelCooldowns[modelID]; ok && !model.until.Before(value.until) {
+			value = model
+		}
+		if until.After(value.until) {
+			value = cooldown{until: until, reason: "usage_limit"}
+		}
+		reason := cmp.Or(publicReasonTexts[value.reason], "cooling down")
+		if value.cause != "" {
+			reason += ": " + value.cause
+		}
+		return reason
+	}
+	return cmp.Or(publicStateTexts[e.State], e.State)
 }
 
 // AccountReason 返回账号不能调度该模型的原因：不在请求 API key 或该模型的绑定账号中、冷却截止时间或账号状态
@@ -974,6 +1102,23 @@ func (p *AccountPool) AccountReason(ctx context.Context, accountID string, model
 		return p.unavailableReason(entry, time.Now(), modelID)
 	}
 	return accountID + " 已移除"
+}
+
+// PublicAccountReason 返回账号不能调度该模型的公开原因：不在请求 API key 或该模型的绑定账号中、冷却原因或账号状态，英文，不含账号 ID 与时刻
+func (p *AccountPool) PublicAccountReason(ctx context.Context, accountID string, modelID string) string {
+	key, _ := ctx.Value(apiKeyContextKey{}).(string)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if scope, bound := p.apiKeyAccounts[key]; key != "" && bound && !slices.Contains(scope, accountID) {
+		return "not one of the accounts bound to this API key"
+	}
+	if scope, bound := p.modelBinding(modelID); bound && !slices.Contains(scope, accountID) {
+		return "not one of the accounts bound to model " + modelID
+	}
+	if entry := p.entry(accountID); entry != nil {
+		return p.publicReason(entry, time.Now(), modelID)
+	}
+	return "removed"
 }
 
 // unavailableReason 返回账号不能调度该模型的原因，调用方持有 p.mu

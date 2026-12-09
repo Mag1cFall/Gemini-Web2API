@@ -18,12 +18,8 @@ defaults:
 
 env:
   GOTOOLCHAIN: local
-  WAILS_VERSION: v3.1.0
 
 jobs:
-  checks:
-    uses: ./.github/workflows/checks.yml
-
   version:
     runs-on: ubuntu-24.04
     outputs:
@@ -42,8 +38,36 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "numeric=$numeric" >> "$GITHUB_OUTPUT"
 
+  web:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+        with:
+          package_json_file: web/package.json
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22.23.3'
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+      - name: Build Frontend
+        working-directory: web
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run build
+      - uses: actions/upload-artifact@v7
+        with:
+          name: webui
+          path: internal/webui/dist
+          retention-days: 1
+
+  checks:
+    uses: ./.github/workflows/checks.yml
+    with:
+      skip-web: true
+
   headless:
-    needs: [checks, version]
+    needs: [web, version]
     runs-on: ubuntu-24.04
     strategy:
       matrix:
@@ -93,7 +117,7 @@ jobs:
           retention-days: 7
 
   desktop-windows:
-    needs: [checks, version]
+    needs: [web, version]
     runs-on: ubuntu-24.04
     env:
       CGO_ENABLED: '0'
@@ -117,15 +141,14 @@ jobs:
             ~/.cache/go-build
           key: go-windows-amd64-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
           restore-keys: go-windows-amd64-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}-
-      - name: Install Packaging Tools
-        run: go install "github.com/wailsapp/wails/v3/cmd/wails3@$WAILS_VERSION"
+      - name: Install Resource Compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64
       - name: Build Desktop Package
         run: |
-          mkdir -p bin dist
-          for file in info.json wails.exe.manifest; do
-            sed "s/\"0\.0\.0\"/\"$NUMERIC\"/g" "build/windows/$file" > "bin/$file"
-          done
-          wails3 generate syso -arch amd64 -icon build/windows/icon.ico -manifest bin/wails.exe.manifest -info bin/info.json -out cmd/gemini-web2api/wails_windows_amd64.syso
+          mkdir -p dist
+          bash build/windows/syso.sh "$NUMERIC" cmd/gemini-web2api/rsrc_windows_amd64.syso
           name="gemini-web2api-${VERSION}-windows-amd64"
           mkdir -p "dist/$name"
           GOOS=windows GOARCH=amd64 go build -mod=readonly -tags desktop,production,nomsgpack -trimpath -ldflags="-s -w -H windowsgui -X github.com/Mag1cFall/Gemini-Web2API/internal/app.version=${VERSION}" -o "dist/$name/gemini-web2api.exe" ./cmd/gemini-web2api
@@ -143,7 +166,7 @@ jobs:
           retention-days: 7
 
   desktop-macos:
-    needs: [checks, version]
+    needs: [web, version]
     runs-on: macos-15
     env:
       CGO_ENABLED: '1'
@@ -172,9 +195,14 @@ jobs:
           restore-keys: go-desktop-macos-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}-
       - name: Build App Bundle
         run: |
-          for arch in arm64 amd64; do
-            GOARCH="$arch" go build -mod=readonly -tags desktop,production,nomsgpack -trimpath -ldflags="-s -w -X github.com/Mag1cFall/Gemini-Web2API/internal/app.version=${VERSION}" -o "bin/gemini-web2api-$arch" ./cmd/gemini-web2api
-          done
+          mkdir -p bin dist
+          build_arch() {
+            GOARCH="$1" go build -mod=readonly -tags desktop,production,nomsgpack -trimpath -ldflags="-s -w -X github.com/Mag1cFall/Gemini-Web2API/internal/app.version=${VERSION}" -o "bin/gemini-web2api-$1" ./cmd/gemini-web2api
+          }
+          build_arch arm64 & p1=$!
+          build_arch amd64 & p2=$!
+          wait "$p1"
+          wait "$p2"
           lipo -create -output bin/gemini-web2api bin/gemini-web2api-arm64 bin/gemini-web2api-amd64
           app=bin/Gemini-Web2API.app
           mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
@@ -184,7 +212,6 @@ jobs:
           plutil -replace CFBundleShortVersionString -string "$NUMERIC" "$app/Contents/Info.plist"
           plutil -replace CFBundleVersion -string "$NUMERIC" "$app/Contents/Info.plist"
           codesign --force --deep --sign - "$app"
-          mkdir -p dist
           tar -czf "dist/gemini-web2api-desktop-${VERSION}-darwin-universal.tar.gz" -C bin Gemini-Web2API.app
       - uses: actions/cache/save@v5
         with:
@@ -199,7 +226,7 @@ jobs:
           retention-days: 7
 
   desktop-linux:
-    needs: [checks, version]
+    needs: [web, version]
     strategy:
       matrix:
         include:
@@ -234,6 +261,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libgtk-3-dev libwebkit2gtk-4.1-dev
+      - name: Test Desktop Package
+        run: go test -mod=readonly -tags desktop,production,gtk3,nomsgpack ./internal/desktop
       - name: Build Desktop Package
         run: |
           name="gemini-web2api-desktop-${VERSION}-linux-${ARCH}"
@@ -254,7 +283,7 @@ jobs:
 
   release:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
-    needs: [headless, desktop-windows, desktop-macos, desktop-linux]
+    needs: [checks, headless, desktop-windows, desktop-macos, desktop-linux]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -276,7 +305,7 @@ jobs:
 
   docker:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
-    needs: headless
+    needs: [checks, headless]
     strategy:
       matrix:
         include:
@@ -331,7 +360,7 @@ jobs:
           retention-days: 1
 
   docker-manifest:
-    needs: docker
+    needs: [checks, docker]
     runs-on: ubuntu-24.04
     permissions:
       packages: write

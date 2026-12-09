@@ -84,35 +84,15 @@ func SpeechHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 		setUnsupportedParameters(c, unsupported)
 
 		modelID := config.MapModel(request.Model)
-		trace.SetStage("等待账号")
-		client, accountID, release, err := pool.AcquireForModel(c.Request.Context(), "", modelID, nil)
-		if err != nil {
-			err = cancelledError(c.Request.Context(), err)
-			writeOpenAIError(c, upstreamStatus(err), openAIUpstreamCode(err), err.Error())
-			return
-		}
-		if client == nil {
-			writeOpenAIError(c, http.StatusServiceUnavailable, "upstream_error", "No account is ready for the requested model")
-			return
-		}
-		c.Set("account_id", accountID)
-		trace.AccountReady(accountID, modelID)
 		upstreamFormat := gemini.SpeechMP3
 		if format == "opus" {
 			upstreamFormat = gemini.SpeechOggOpus
 		}
-		audio, err := client.Speech(c.Request.Context(), request.Input, "", upstreamFormat)
-		err = cancelledError(c.Request.Context(), err)
+		audio, err := speechWithFailover(c, pool, modelID, request.Input, upstreamFormat)
 		if err != nil {
-			if retryableAccountError(err) {
-				pool.ReportFailure(accountID, modelID, err)
-			}
-			release()
 			writeOpenAIError(c, upstreamStatus(err), openAIUpstreamCode(err), err.Error())
 			return
 		}
-		pool.ReportSuccess(accountID, modelID)
-		release()
 		contentType := audioContentTypes[format]
 		if upstreamFormat == gemini.SpeechMP3 {
 			if audio, contentType, err = transcodeMP3(audio, format); err != nil {
@@ -138,6 +118,73 @@ func SpeechHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 		_ = writeSSEJSON(c.Writer, gin.H{"type": "speech.audio.done", "usage": gin.H{
 			"input_tokens": inputTokens, "output_tokens": outputTokens, "total_tokens": inputTokens + outputTokens,
 		}})
+	}
+}
+
+// speechWithFailover 依次以可用账号朗读 input，账号以可重试的错误失败时按 MAX_ACCOUNT_SWITCHES、MAX_QUOTA_SWITCHES 与 ACCOUNT_SWITCH_INTERVAL 换用尚未试过的账号，没有候选或次数用尽时返回最后一个错误
+func speechWithFailover(c *gin.Context, pool *balancer.AccountPool, modelID string, input string, format gemini.SpeechFormat) ([]byte, error) {
+	ctx := c.Request.Context()
+	trace := logging.FromContext(ctx)
+	excluded := make(map[string]struct{})
+	poolSize := pool.Size()
+	attempts, used, quotaSwitchCount := accountAttempts(max(poolSize, 1)), 0, 0
+	var lastFailedAt time.Time
+	lastFailedAccount := ""
+	var lastErr error
+	for {
+		if !lastFailedAt.IsZero() && len(excluded) < poolSize {
+			if err := waitSwitchInterval(ctx, lastFailedAt, lastFailedAccount, ""); err != nil {
+				return nil, cancelledError(ctx, err)
+			}
+		}
+		trace.SetStage("等待账号")
+		client, accountID, release, err := pool.AcquireForModel(ctx, "", modelID, excluded)
+		if err != nil {
+			return nil, cancelledError(ctx, err)
+		}
+		if client == nil {
+			if lastErr != nil {
+				return nil, lastErr
+			}
+			return nil, &gemini.ProtocolError{HTTPStatus: http.StatusServiceUnavailable, Message: "No account is ready for the requested model"}
+		}
+		if lastErr != nil {
+			trace.RetryLastAttempt()
+		}
+		c.Set("account_id", accountID)
+		trace.AccountReady(accountID, modelID)
+		audio, err := client.Speech(ctx, input, "", format)
+		err = cancelledError(ctx, err)
+		if err == nil {
+			pool.ReportSuccess(accountID, modelID)
+			release()
+			return audio, nil
+		}
+		retryable := retryableAccountError(err) && ctx.Err() == nil
+		if retryable {
+			pool.ReportFailureContext(ctx, accountID, modelID, err)
+		}
+		release()
+		isQuota := quotaSwitchError(err)
+		limitHit := false
+		if isQuota {
+			limit := quotaSwitches.Load()
+			limitHit = limit >= 0 && quotaSwitchCount >= int(limit)
+		} else {
+			used++
+			limitHit = used >= attempts
+		}
+		retry := retryable && !limitHit
+		trace.AttemptFailed(accountID, upstreamStatus(err), err)
+		if !retry {
+			return nil, err
+		}
+		if isQuota {
+			quotaSwitchCount++
+		}
+		excluded[accountID] = struct{}{}
+		lastErr = err
+		lastFailedAt, lastFailedAccount = time.Now(), accountID
 	}
 }
 

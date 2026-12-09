@@ -1,9 +1,18 @@
+// ClaudeTiers 是 Claude Code 四个档位对应的模型 ID
+export interface ClaudeTiers {
+  fable: string
+  opus: string
+  sonnet: string
+  haiku: string
+}
+
 // SnippetInput 是生成客户端配置所需的地址、key 与模型
 export interface SnippetInput {
   origin: string
   key: string
   model: string
   smallModel: string
+  tiers?: ClaudeTiers
   models: { id: string; name: string }[]
 }
 
@@ -37,12 +46,9 @@ const openCodePackages: Record<ClientProtocol, string> = {
   gemini: '@ai-sdk/google',
 }
 
-// cherryTypes 是 Cherry Studio 各协议的提供商类型名称
-export const cherryTypes: Record<ClientProtocol, string> = {
-  chat: 'OpenAI',
-  responses: 'OpenAI-Response',
-  anthropic: 'Anthropic',
-  gemini: 'Gemini',
+// homeFile 按终端返回用户目录下的配置文件路径
+export function homeFile(shell: Shell, relative: string) {
+  return shell === 'windows' ? `%USERPROFILE%\\${relative.replaceAll('/', '\\')}` : `~/${relative}`
 }
 
 // protocolURL 是各协议的 API 地址：OpenAI 两种协议带 /v1，Gemini 带 /v1beta，Anthropic 为服务地址
@@ -79,14 +85,93 @@ function envBlock(shell: Shell, vars: [string, string][], command: string) {
   return [...lines, command].join('\n')
 }
 
-// claudeVars 是 Claude Code 使用的环境变量
+// claudeTiers 返回 Claude Code 四档模型，未单独指定时前三个档位跟随主模型、Haiku 跟随后台任务模型
+function claudeTiers(input: SnippetInput): ClaudeTiers {
+  return (
+    input.tiers ?? {
+      fable: input.model,
+      opus: input.model,
+      sonnet: input.model,
+      haiku: input.smallModel,
+    }
+  )
+}
+
+// claudeVars 是 Claude Code 使用的环境变量，含 Fable、Opus、Sonnet、Haiku 四档模型
 function claudeVars(input: SnippetInput): [string, string][] {
+  const tiers = claudeTiers(input)
   return [
     ['ANTHROPIC_BASE_URL', input.origin],
     ['ANTHROPIC_AUTH_TOKEN', input.key],
     ['ANTHROPIC_MODEL', input.model],
-    ['ANTHROPIC_DEFAULT_HAIKU_MODEL', input.smallModel],
+    ['ANTHROPIC_DEFAULT_FABLE_MODEL', tiers.fable],
+    ['ANTHROPIC_DEFAULT_OPUS_MODEL', tiers.opus],
+    ['ANTHROPIC_DEFAULT_SONNET_MODEL', tiers.sonnet],
+    ['ANTHROPIC_DEFAULT_HAIKU_MODEL', tiers.haiku],
   ]
+}
+
+// ccSwitchFormats 是 CC Switch 深度链接协议 v1 的 apiFormat 取值
+const ccSwitchFormats: Record<ClientProtocol, string> = {
+  chat: 'openai_chat',
+  responses: 'openai_responses',
+  anthropic: 'anthropic',
+  gemini: 'gemini',
+}
+
+// ccSwitchLink 返回 CC Switch 导入提供商的深度链接
+function ccSwitchLink(app: string, params: Record<string, string>) {
+  const query = new URLSearchParams({
+    resource: 'provider',
+    app,
+    name: 'Gemini-Web2API',
+    ...params,
+  })
+  return `ccswitch://v1/import?${query.toString()}`
+}
+
+// ccSwitchClaude 返回 Claude Code 导入 CC Switch 的深度链接
+export function ccSwitchClaude(input: SnippetInput) {
+  const tiers = claudeTiers(input)
+  return ccSwitchLink('claude', {
+    endpoint: input.origin,
+    apiKey: input.key,
+    apiFormat: 'anthropic',
+    model: input.model,
+    opusModel: tiers.opus,
+    sonnetModel: tiers.sonnet,
+    haikuModel: tiers.haiku,
+  })
+}
+
+// ccSwitchCodex 返回 Codex 导入 CC Switch 的深度链接
+export function ccSwitchCodex(input: SnippetInput) {
+  return ccSwitchLink('codex', {
+    endpoint: input.origin + '/v1',
+    apiKey: input.key,
+    apiFormat: 'openai_responses',
+    model: input.model,
+  })
+}
+
+// ccSwitchOpenCode 返回 OpenCode 导入 CC Switch 的深度链接
+export function ccSwitchOpenCode(input: SnippetInput, protocol: ClientProtocol) {
+  return ccSwitchLink('opencode', {
+    endpoint: protocol === 'anthropic' ? input.origin + '/v1' : protocolURL(input.origin, protocol),
+    apiKey: input.key,
+    apiFormat: ccSwitchFormats[protocol],
+    model: input.model,
+  })
+}
+
+// ccSwitchOpenClaw 返回 OpenClaw 导入 CC Switch 的深度链接
+export function ccSwitchOpenClaw(input: SnippetInput, protocol: ClientProtocol) {
+  return ccSwitchLink('openclaw', {
+    endpoint: protocolURL(input.origin, protocol),
+    apiKey: input.key,
+    apiFormat: ccSwitchFormats[protocol],
+    model: input.model,
+  })
 }
 
 // claudeEnv 是启动 Claude Code 的终端命令
@@ -202,7 +287,7 @@ export function piConfig(input: SnippetInput, protocol: ClientProtocol) {
         'gemini-web2api': {
           baseUrl: protocolURL(input.origin, protocol),
           api: providerApis[protocol],
-          apiKey: 'GEMINI_WEB2API_KEY',
+          apiKey: '$GEMINI_WEB2API_KEY',
           models: input.models.map((model) => ({
             id: model.id,
             name: model.name,
@@ -227,9 +312,9 @@ export function piEnv(input: SnippetInput, shell: Shell) {
 }
 
 // dshProtocols 是 dsh 支持的接入协议
-export const dshProtocols: ClientProtocol[] = ['chat', 'responses', 'anthropic']
+export const dshProtocols: ClientProtocol[] = ['chat', 'responses', 'anthropic', 'gemini']
 
-// dshPatch 是 dsh 的补丁文件，登记提供商并设为默认模型
+// dshPatch 是 dsh 的全局补丁文件，登记提供商并设为默认模型
 export function dshPatch(input: SnippetInput, protocol: ClientProtocol) {
   return [
     '- id: llm-pi-ai',
@@ -248,13 +333,9 @@ export function dshPatch(input: SnippetInput, protocol: ClientProtocol) {
   ].join('\n')
 }
 
-// dshEnv 是设置 key 后以补丁文件启动 dsh 的终端命令
+// dshEnv 是设置 key 后启动 dsh 的终端命令
 export function dshEnv(input: SnippetInput, shell: Shell) {
-  return envBlock(
-    shell,
-    [['GEMINI_WEB2API_KEY', input.key]],
-    'dsh --patch gemini-web2api.patch.yml',
-  )
+  return envBlock(shell, [['GEMINI_WEB2API_KEY', input.key]], 'dsh web')
 }
 
 // agyConfig 是 ~/.gemini/antigravity-cli/settings.json，让 agy 使用 Gemini 接口
@@ -274,8 +355,8 @@ export function agyEnv(input: SnippetInput, shell: Shell) {
   )
 }
 
-// magpieImport 是把本服务导入 Magpie 的命令，模型由 Magpie 从 /v1/models 读取
-export function magpieImport(input: SnippetInput) {
+// magpieLink 返回把本服务导入 Magpie 的深度链接，模型由 Magpie 从 /v1/models 读取
+export function magpieLink(input: SnippetInput) {
   const query = new URLSearchParams({
     name: 'Gemini-Web2API',
     chat: input.origin + '/v1',
@@ -284,7 +365,37 @@ export function magpieImport(input: SnippetInput) {
     gemini: input.origin + '/v1beta',
     key: input.key,
   })
-  return `magpie import 'magpie://import?${query.toString()}'`
+  return `magpie://import?${query.toString()}`
+}
+
+// magpieImport 是把本服务导入 Magpie 的命令，双引号在 bash、PowerShell 与 cmd 中均可执行
+export function magpieImport(input: SnippetInput) {
+  return `magpie import -y "${magpieLink(input)}"`
+}
+
+// agentPrompt 是交给 Claude Code、Codex 等 AI 代理执行的接入指令：服务地址、key、模型、要做的配置与连通检查
+export function agentPrompt(input: SnippetInput) {
+  return [
+    'Configure the AI coding tools on this machine to use my local Gemini-Web2API service.',
+    '',
+    'Service:',
+    `- OpenAI-compatible base URL (Chat Completions and Responses): ${input.origin}/v1`,
+    `- Anthropic-compatible base URL: ${input.origin}`,
+    `- Gemini-compatible base URL: ${input.origin}`,
+    `- MCP (Streamable HTTP): ${input.origin}/mcp`,
+    `- API key: ${input.key}`,
+    `- Model: ${input.model}`,
+    `- Model list: GET ${input.origin}/v1/models`,
+    '',
+    'Steps:',
+    '1. Find which clients are installed (Claude Code, Codex, OpenCode and others) and point each one',
+    '   at the service above with its matching protocol. Back up every config file before changing it.',
+    '2. Check the connection with this request and confirm it returns a reply:',
+    '',
+    curlOpenai(input),
+    '',
+    '3. Tell me which clients you configured, which files you changed, and the result of the check.',
+  ].join('\n')
 }
 
 // curlOpenai 是 OpenAI Chat Completions 的流式请求

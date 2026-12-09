@@ -80,17 +80,49 @@ func (m *Manager) CheckProxies(ctx context.Context) []proxypool.Status {
 	var mu sync.Mutex
 	moved := m.proxies.Check(ctx, func(probeCtx context.Context, proxyURL string) (time.Duration, error) {
 		latency, err := gemini.ProbeProxy(probeCtx, proxyURL)
-		if errors.Is(err, gemini.ErrCaptcha) {
-			until := time.Now().Add(balancer.CaptchaCooldown)
-			m.proxies.Block(proxyURL, until)
-			logging.Warn(logging.SourceService, "代理探测被人机验证拦截，暂停使用", "出口", proxypool.Redact(proxyURL), "恢复时间", until)
+		m.handleProbeCaptcha(proxyURL, err, func(url string) {
 			mu.Lock()
-			blocked = append(blocked, proxyURL)
+			blocked = append(blocked, url)
 			mu.Unlock()
-		}
+		})
 		return latency, err
 	})
-	for _, status := range m.proxies.Status() {
+	statuses := m.proxies.Status()
+	m.applyProxyCheckEffects(statuses, moved, blocked)
+	return statuses
+}
+
+// CheckProxy 单独检测代理池中的一个代理并查询出口 IP，代理不可用或遇人机验证拦截时改绑受影响账号，返回该代理状态、完整代理列表与是否命中代理池
+func (m *Manager) CheckProxy(ctx context.Context, target string) (proxypool.Status, []proxypool.Status, bool) {
+	var blocked []string
+	status, moved, ok := m.proxies.CheckOne(ctx, target, func(probeCtx context.Context, proxyURL string) (time.Duration, string, error) {
+		latency, exitIP, err := gemini.ProbeProxyWithIP(probeCtx, proxyURL)
+		m.handleProbeCaptcha(proxyURL, err, func(url string) {
+			blocked = append(blocked, url)
+		})
+		return latency, exitIP, err
+	})
+	if !ok {
+		return proxypool.Status{}, nil, false
+	}
+	m.applyProxyCheckEffects([]proxypool.Status{status}, moved, blocked)
+	return status, m.proxies.Status(), true
+}
+
+// handleProbeCaptcha 在代理探测遇到人机验证拦截时停用该代理并记录待冷却出口
+func (m *Manager) handleProbeCaptcha(proxyURL string, err error, record func(string)) {
+	if !errors.Is(err, gemini.ErrCaptcha) {
+		return
+	}
+	until := time.Now().Add(balancer.CaptchaCooldown)
+	m.proxies.Block(proxyURL, until)
+	logging.Warn(logging.SourceService, "代理探测被人机验证拦截，暂停使用", "出口", proxypool.Redact(proxyURL), "恢复时间", until)
+	record(proxyURL)
+}
+
+// applyProxyCheckEffects 记录不可用代理、改绑受影响账号并冷却被人机验证拦截的出口
+func (m *Manager) applyProxyCheckEffects(statuses []proxypool.Status, moved []string, blocked []string) {
+	for _, status := range statuses {
 		if !status.Healthy {
 			logging.Warn(logging.SourceService, "代理不可用", "代理", status.URL, "原因", status.Error)
 		}
@@ -99,7 +131,6 @@ func (m *Manager) CheckProxies(ctx context.Context) []proxypool.Status {
 	for _, proxyURL := range blocked {
 		m.pool.CoolExit(proxyURL, time.Now().Add(balancer.CaptchaCooldown))
 	}
-	return m.proxies.Status()
 }
 
 // moveAccounts 并行为账号与访客会话重新分配代理池中的代理，代理有变化的以新代理重新初始化
@@ -134,6 +165,24 @@ func (m *Manager) handleCaptcha(accountID string, proxy string, pooled bool) {
 // ProxyStatus 返回代理池中每个代理的状态
 func (m *Manager) ProxyStatus() []proxypool.Status {
 	return m.proxies.Status()
+}
+
+// ResolveProxy 把代理池条目唯一标识换为真实代理地址，非池内标识原样返回
+func (m *Manager) ResolveProxy(value string) (string, error) {
+	value = strings.TrimSpace(value)
+	if !strings.HasPrefix(value, proxypool.IDPrefix) {
+		return value, nil
+	}
+	resolved, ok := m.proxies.Resolve(value)
+	if !ok {
+		return "", errors.New("代理不在代理池中")
+	}
+	return resolved, nil
+}
+
+// PoolProxyID 返回池内与原始代理地址匹配的唯一标识，不在池中时返回空字符串
+func (m *Manager) PoolProxyID(rawURL string) string {
+	return m.proxies.IDFor(rawURL)
 }
 
 // rebind 为从代理池分配代理的账号重新分配，代理有变化时以新代理重新初始化

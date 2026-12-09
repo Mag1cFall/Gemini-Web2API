@@ -111,6 +111,9 @@ func (m *Manager) Start(accounts []auth.LoadedAccount) {
 // guestReloadInterval 是访客会话重读首页与模型目录的间隔，与账号的默认轮换间隔相同
 const guestReloadInterval = 10 * time.Minute
 
+// chromeWaitInterval 是等待本机 Chrome 更新被拒续签材料时的轮询间隔
+var chromeWaitInterval = guestReloadInterval
+
 // launchGuest 创建访客客户端并启动其生命周期，firstDone 在首轮初始化结束时调用；previous 不为 nil 时它在新客户端首轮初始化结束前继续处理请求
 func (m *Manager) launchGuest(previous *managed, firstDone func()) {
 	settings := m.Settings()
@@ -226,9 +229,13 @@ func (m *Manager) handover(accountID string, client *gemini.Client, previous *ma
 	}
 }
 
+// chromeVersionFor 返回账号当前应使用的 Chrome 主版本，由测试替换以模拟跨版本切换日
+var chromeVersionFor = gemini.ChromeVersion
+
 // launch 创建账号客户端并启动其生命周期，firstDone 在首轮初始化结束或账号停用时调用；有认证文件的账号以文件当前的 Cookie、续签材料与设置启动；previous 不为 nil 时它在新客户端首轮初始化结束前继续处理请求
 func (m *Manager) launch(account auth.LoadedAccount, previous *managed, firstDone func()) {
 	account = account.File.Account()
+	account.Source.Chrome = chromeVersionFor(account.ID)
 	proxy, source := m.accountProxy(account)
 	account.ProxyURL = proxy
 	info := balancer.AccountInfo{Source: "cookie", Profile: account.Profile, Proxy: proxy, ProxySource: source}
@@ -299,6 +306,12 @@ func (m *Manager) run(ctx context.Context, account auth.LoadedAccount, client *g
 	first := sync.OnceFunc(firstDone)
 	defer first()
 	for {
+		if m.state(account.ID) == balancer.StateAuthRequired && m.waitingForChrome(account.ID) {
+			if !sleep(ctx, rotationWait(chromeWaitInterval)) {
+				return
+			}
+			continue
+		}
 		settings := m.Settings()
 		started := time.Now()
 		err := initialize(ctx, client, settings.InitTimeout)
@@ -315,6 +328,13 @@ func (m *Manager) run(ctx context.Context, account auth.LoadedAccount, client *g
 		}
 		err = withAccountProxyHint(account.ProxyURL, err)
 		retry := retryInterval(settings.RetryInterval, err)
+		if gemini.IsAuthenticationError(err) {
+			if m.waitingForChrome(account.ID) {
+				retry = rotationWait(chromeWaitInterval)
+			} else if account.OAuth == nil {
+				retry = max(retry, time.Hour)
+			}
+		}
 		if m.pool.MarkFailed(account.ID, err) {
 			logging.Error(account.ID, "账号初始化失败", "耗时", time.Since(started), "下次重试", retry, "错误", err)
 		} else {
@@ -333,7 +353,7 @@ func (m *Manager) run(ctx context.Context, account auth.LoadedAccount, client *g
 			return
 		}
 		if m.state(account.ID) == balancer.StateAuthRequired && m.waitingForChrome(account.ID) {
-			if !sleep(ctx, rotationWait(guestReloadInterval)) {
+			if !sleep(ctx, rotationWait(chromeWaitInterval)) {
 				return
 			}
 			continue
@@ -352,8 +372,15 @@ func (m *Manager) run(ctx context.Context, account auth.LoadedAccount, client *g
 			if state == balancer.StateAuthRequired || state == balancer.StateUnavailable {
 				m.pool.MarkReady(account.ID)
 				logging.Info(account.ID, "账号恢复就绪", "耗时", time.Since(started))
+			} else {
+				m.pool.ClearBackgroundError(account.ID)
 			}
 			logging.Debug(account.ID, "Cookie 轮换完成", "耗时", time.Since(started), "下次", next)
+			if target := chromeVersionFor(account.ID); target != client.ChromeVersion() {
+				logging.Info(account.ID, "Chrome 版本池前进，替换账号客户端", "旧版本", client.ChromeVersion(), "新版本", target)
+				go m.replaceClient(account.ID, client)
+				return
+			}
 		case rotationTooSoon(err):
 			logging.Debug(account.ID, "Cookie 轮换过早", "下次", next)
 		case gemini.IsAuthenticationError(err):
@@ -378,6 +405,24 @@ func (m *Manager) run(ctx context.Context, account auth.LoadedAccount, client *g
 			return
 		}
 	}
+}
+
+// replaceClient 在账号的 Chrome 主版本前进后整体替换客户端，新客户端首轮初始化结束前旧客户端继续处理请求
+func (m *Manager) replaceClient(accountID string, previous *gemini.Client) {
+	if m.ctx.Err() != nil {
+		return
+	}
+	defer m.operate(accountID)()
+	if m.ctx.Err() != nil {
+		return
+	}
+	m.mu.Lock()
+	entry := m.accounts[accountID]
+	m.mu.Unlock()
+	if entry == nil || entry.account.Disabled || m.pool.Client(accountID) != previous {
+		return
+	}
+	_ = m.await(func(firstDone func()) { m.launch(entry.account, entry, firstDone) })
 }
 
 // rotationJitter 是周期轮换的随机错峰上限，避免同一出口的多个账号同时发出轮换与重读请求
@@ -539,6 +584,7 @@ func (m *Manager) Remove(accountID string) error {
 		}
 	}
 	m.mu.Unlock()
+	entry.account.File.Detach()
 	path := entry.account.File.Path()
 	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("删除认证状态 %s: %w", path, err)
@@ -569,9 +615,13 @@ func (m *Manager) SetEnabled(accountID string, enabled bool) error {
 	return m.restart(entry.account)
 }
 
-// SetProxy 修改账号固定代理并重新初始化账号，空值表示从代理池分配，direct 表示直连
+// SetProxy 修改账号固定代理并重新初始化账号，空值表示从代理池分配，direct 表示直连，pool: 前缀按代理池条目唯一标识解析为真实地址
 func (m *Manager) SetProxy(accountID string, proxy string) error {
-	proxy = strings.TrimSpace(proxy)
+	resolved, err := m.ResolveProxy(proxy)
+	if err != nil {
+		return err
+	}
+	proxy = resolved
 	if proxy != "" && proxy != proxypool.Direct {
 		if _, err := chromeauth.ValidateProxy(proxy); err != nil {
 			return err
@@ -600,6 +650,7 @@ func (m *Manager) TemporaryClient(ctx context.Context, accountID string) (*gemin
 		return nil, fmt.Errorf("账号 %q 不存在", accountID)
 	}
 	account := entry.account.File.Account()
+	account.Source.Chrome = chromeVersionFor(account.ID)
 	proxy := fixedProxy(account)
 	switch proxy {
 	case "":
@@ -751,11 +802,15 @@ func (m *Manager) ChromeImporter(proxy string) func(ctx context.Context, email s
 		return chromeauth.OpenChrome(root)
 	})
 	return func(ctx context.Context, email string) error {
+		resolvedProxy, err := m.ResolveProxy(proxy)
+		if err != nil {
+			return err
+		}
 		chrome, err := open()
 		if err != nil {
 			return err
 		}
-		paths, _, err := chrome.Import(ctx, chromeauth.ImportOptions{Output: m.Settings().AuthDir, Proxy: proxy, RequestProxy: m.importProxy(), Emails: []string{email}})
+		paths, _, err := chrome.Import(ctx, chromeauth.ImportOptions{Output: m.Settings().AuthDir, Proxy: resolvedProxy, RequestProxy: m.importProxy(), Emails: []string{email}})
 		if err != nil {
 			return err
 		}
@@ -773,7 +828,11 @@ type CookieAccount struct {
 
 // DiscoverCookie 识别 Cookie 中各会话登录的账号，并标出已导入的账号
 func (m *Manager) DiscoverCookie(ctx context.Context, cookies string, proxy string) ([]CookieAccount, error) {
-	found, err := chromeauth.DiscoverCookieAccounts(ctx, cookies, proxy, m.importProxy())
+	resolvedProxy, err := m.ResolveProxy(proxy)
+	if err != nil {
+		return nil, err
+	}
+	found, err := chromeauth.DiscoverCookieAccounts(ctx, cookies, resolvedProxy, m.importProxy())
 	if err != nil {
 		return nil, err
 	}
@@ -786,11 +845,68 @@ func (m *Manager) DiscoverCookie(ctx context.Context, cookies string, proxy stri
 	return result, nil
 }
 
+// BrowserDiscovery 是经远程调试地址从浏览器读取的产品名、Google 域 Cookie 与已登录账号；Cookies 仅留在服务端，不随接口返回前端
+type BrowserDiscovery struct {
+	Product     string          `json:"product"`
+	Cookies     string          `json:"-"`
+	DeviceBound bool            `json:"device_bound"`
+	Accounts    []CookieAccount `json:"accounts"`
+}
+
+// DebugBrowsers 返回本机开启远程调试端口的浏览器地址列表
+func (m *Manager) DebugBrowsers(ctx context.Context) ([]string, error) {
+	return chromeauth.DebugAddresses(ctx)
+}
+
+// DiscoverBrowser 经远程调试地址读取浏览器 Cookie 并识别其中登录的账号
+func (m *Manager) DiscoverBrowser(ctx context.Context, address string, proxy string) (BrowserDiscovery, error) {
+	browser, err := chromeauth.ReadBrowserCookies(ctx, address)
+	if err != nil {
+		return BrowserDiscovery{Product: browser.Product}, err
+	}
+	found, err := m.DiscoverCookie(ctx, browser.Cookies, proxy)
+	if err != nil {
+		return BrowserDiscovery{Product: browser.Product}, err
+	}
+	return BrowserDiscovery{
+		Product:     browser.Product,
+		Cookies:     browser.Cookies,
+		DeviceBound: chromeauth.HasDeviceBoundCookie(browser.Cookies),
+		Accounts:    found,
+	}, nil
+}
+
 // ImportCookie 从 Cookie Header、浏览器导出的 JSON 或 Netscape cookies.txt 导入账号并启动
 func (m *Manager) ImportCookie(ctx context.Context, cookies string, id string, proxy string, authUser int) (string, error) {
-	path, _, err := chromeauth.ImportCookies(ctx, chromeauth.CookieImportOptions{Cookies: cookies, ID: id, Output: m.Settings().AuthDir, Proxy: proxy, RequestProxy: m.importProxy(), AuthUser: authUser})
+	resolvedProxy, err := m.ResolveProxy(proxy)
 	if err != nil {
 		return "", err
+	}
+	path, _, err := chromeauth.ImportCookies(ctx, chromeauth.CookieImportOptions{Cookies: cookies, ID: id, Output: m.Settings().AuthDir, Proxy: resolvedProxy, RequestProxy: m.importProxy(), AuthUser: authUser})
+	if err != nil {
+		return "", err
+	}
+	return m.addFile(path)
+}
+
+// UpdateAccountCookie 按原账号邮箱在粘贴的新 Cookie 中匹配会话后就地更新该账号凭据，直接写入原认证文件并保留原账号 ID，不匹配时原凭据不动
+func (m *Manager) UpdateAccountCookie(ctx context.Context, id string, expectedEmail string, cookies string) (string, error) {
+	var targetPath string
+	var previousFile *auth.File
+	m.mu.Lock()
+	if entry := m.accounts[id]; entry != nil && entry.account.File != nil {
+		previousFile = entry.account.File
+		targetPath = previousFile.Path()
+	}
+	m.mu.Unlock()
+	path, _, err := chromeauth.UpdateAccountCookies(ctx, chromeauth.CookieImportOptions{
+		Cookies: cookies, ID: id, ExpectedEmail: expectedEmail, Output: m.Settings().AuthDir, TargetPath: targetPath, RequestProxy: m.importProxy(),
+	})
+	if err != nil {
+		return "", err
+	}
+	if previousFile != nil {
+		previousFile.Detach()
 	}
 	return m.addFile(path)
 }
@@ -807,6 +923,12 @@ func (m *Manager) ImportState(data []byte) (string, error) {
 	file, err := auth.New(path, state)
 	if err != nil {
 		return "", err
+	}
+	m.mu.Lock()
+	existing := m.accounts[state.Metadata.ID]
+	m.mu.Unlock()
+	if existing != nil && existing.account.File != nil {
+		existing.account.File.Detach()
 	}
 	if err := file.Write(); err != nil {
 		return "", err
@@ -829,6 +951,9 @@ func (m *Manager) addFile(path string) (string, error) {
 		m.mu.Lock()
 		previous := m.accounts[account.ID]
 		m.mu.Unlock()
+		if previous != nil && previous.account.File != nil && previous.account.File != account.File {
+			previous.account.File.Detach()
+		}
 		logging.Info(account.ID, "账号认证已更新")
 		return account.ID, m.await(func(firstDone func()) { m.launch(account, previous, firstDone) })
 	}

@@ -5,6 +5,11 @@ on:
   push:
     branches: [main]
   workflow_call:
+    inputs:
+      skip-web:
+        description: 为 true 时跳过前端构建，避免与调用方重复上传 webui 产物
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -22,6 +27,7 @@ env:
 
 jobs:
   web:
+    if: ${{ !inputs.skip-web }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -66,7 +72,6 @@ jobs:
           pnpm run test
 
   checks:
-    needs: web
     runs-on: ubuntu-24.04
     strategy:
       matrix:
@@ -75,10 +80,6 @@ jobs:
       CGO_ENABLED: '0'
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
-        with:
-          name: webui
-          path: internal/webui/dist
       - uses: actions/setup-go@v7
         id: go
         with:
@@ -93,10 +94,13 @@ jobs:
           restore-keys: go-checks-${{ matrix.check }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}-
       - name: Run Unit Tests
         if: matrix.check == 'test'
-        run: go test -mod=readonly -vet=off ./...
+        run: |
+          mkdir -p internal/webui/dist && : > internal/webui/dist/index.html
+          go test -mod=readonly -vet=off ./...
       - name: Check Minimum Go Version
         if: matrix.check == 'vet'
         run: |
+          mkdir -p internal/webui/dist && : > internal/webui/dist/index.html
           go version
           go vet -mod=readonly ./...
           go build -mod=readonly ./cmd/gemini-web2api

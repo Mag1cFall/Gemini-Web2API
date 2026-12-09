@@ -34,7 +34,7 @@ func ModelMismatchReset(err error) time.Time {
 	return time.Time{}
 }
 
-// modelGuard 在公开任何上游事件前确认实际回答的模型，视频生成在未收到成品视频前同时暂存事件以识别额度用尽、文字拒答与没有视频的文字回答
+// modelGuard 在公开任何上游事件前确认实际回答的模型，预期产出媒体（视频、图片、GIF）的请求在收到预期媒体或回答结束前同时暂存事件，以识别固定失败、额度用尽与文字拒答
 type modelGuard struct {
 	expected     Model
 	emit         func(Event) error
@@ -46,8 +46,9 @@ type modelGuard struct {
 	failureReply bool
 	// blockNotice 表示正文中出现过按输入拦截的过滤提示
 	blockNotice  bool
-	hasVideo     bool
-	videoChecked bool
+	hasMedia     bool
+	mediaChecked bool
+	mismatch     *ProtocolError
 }
 
 func newModelGuard(expected Model, emit func(Event) error) *modelGuard {
@@ -55,22 +56,28 @@ func newModelGuard(expected Model, emit func(Event) error) *modelGuard {
 }
 
 func (g *modelGuard) expectsMedia() bool {
-	return g.expected.Feature == FeatureVideo || g.expected.FormatOption != 0
+	return g.expected.Feature == FeatureVideo || g.expected.Feature == FeatureImage || g.expected.FormatOption != 0
 }
 
 func (g *modelGuard) Emit(event Event) error {
-	if g.expectsMedia() && !g.videoChecked {
-		g.observeVideoEvent(event)
+	if g.expectsMedia() && !g.mediaChecked {
+		g.observeMediaEvent(event)
 	}
-	if g.validated && (!g.expectsMedia() || g.videoChecked) {
+	if g.validated && (!g.expectsMedia() || g.mediaChecked) {
 		g.emitted = true
 		return g.emit(event)
 	}
 	if !g.validated && event.Kind == EventMetadata && event.Metadata != nil && event.Metadata.ModelHash != "" {
 		if !g.expected.ServedBy(*event.Metadata) {
-			return modelMismatchError(g.expected, *event.Metadata)
+			err := modelMismatchError(g.expected, *event.Metadata)
+			if !g.expectsMedia() {
+				return err
+			}
+			g.mismatch = err
+		} else {
+			g.validated = true
+			g.mismatch = nil
 		}
-		g.validated = true
 	}
 	if !g.expectsMedia() {
 		g.pending = append(g.pending, event)
@@ -83,25 +90,28 @@ func (g *modelGuard) Emit(event Event) error {
 		return g.emit(event)
 	}
 	g.pending = append(g.pending, event)
-	if g.hasVideo && g.validated {
-		g.videoChecked = true
+	if g.hasMedia && g.validated {
+		g.mediaChecked = true
 		return g.flush()
 	}
 	if event.Kind == EventDone {
-		if err := g.checkVideoReply(); err != nil {
+		if err := g.checkMediaReply(); err != nil {
 			return err
+		}
+		if g.mismatch != nil {
+			return g.mismatch
 		}
 		if !g.validated {
 			return nil
 		}
-		g.videoChecked = true
+		g.mediaChecked = true
 		return g.flush()
 	}
 	return nil
 }
 
-// observeVideoEvent 记录视频生成响应的正文、额度提示、失败回复标记与成品视频事件
-func (g *modelGuard) observeVideoEvent(event Event) {
+// observeMediaEvent 记录预期媒体请求的正文、额度提示、失败回复标记与预期媒体事件
+func (g *modelGuard) observeMediaEvent(event Event) {
 	switch {
 	case event.Kind == EventText && event.Candidate == 0:
 		if event.Snapshot != "" || event.Operation != SnapshotAppend {
@@ -116,17 +126,35 @@ func (g *modelGuard) observeVideoEvent(event Event) {
 		}
 		g.failureReply = event.Metadata.FailureReply
 	case event.Kind == EventMedia && event.Candidate == 0 && event.Media != nil &&
-		((g.expected.FormatOption == 0 && event.Media.Type == MediaGeneratedVideo) ||
-			(g.expected.FormatOption != 0 && event.Media.Type == MediaGeneratedImage && strings.EqualFold(event.Media.MIMEType, "image/gif"))):
-		g.hasVideo = true
+		((g.expected.Feature == FeatureVideo && g.expected.FormatOption == 0 && event.Media.Type == MediaGeneratedVideo) ||
+			(g.expected.FormatOption != 0 && event.Media.Type == MediaGeneratedImage && strings.EqualFold(event.Media.MIMEType, "image/gif")) ||
+			(g.expected.Feature == FeatureImage && g.expected.FormatOption == 0 && event.Media.Type == MediaGeneratedImage)):
+		g.hasMedia = true
 	}
 }
 
-// checkVideoReply 在视频生成没有产出成品视频时识别额度用尽、限流、文字拒答与其他文字回答，按输入拦截的回答交给 failureTextGuard 返回输入拒绝
-func (g *modelGuard) checkVideoReply() error {
-	switch {
-	case g.hasVideo, g.blockNotice && g.failureReply && !isFailureText(g.text):
+// checkMediaReply 在未收到预期媒体时识别固定失败、额度用尽与文字拒答；按输入拦截的回答交给 failureTextGuard 返回输入拒绝
+func (g *modelGuard) checkMediaReply() error {
+	if g.hasMedia || g.blockNotice && g.failureReply && !isFailureText(g.text) {
 		return nil
+	}
+	if g.limitNotice == "" && isKnownFailureText(g.text) {
+		source := "stream:text"
+		if g.failureReply {
+			source = "stream:flag+text"
+		}
+		return failureTextError(g.text, source)
+	}
+	if g.expected.Feature == FeatureImage && g.expected.FormatOption == 0 {
+		switch {
+		case g.limitNotice != "" || isImageQuotaText(g.text):
+			return imageQuotaError(g.text, g.limitNotice, parseVideoResetTime(time.Now(), g.limitNotice, g.text))
+		case g.failureReply || isImageRefusalText(g.text):
+			return imageRefusalError(g.text)
+		}
+		return nil
+	}
+	switch {
 	case g.limitNotice != "" || isVideoQuotaText(g.text):
 		return videoQuotaError(g.text, g.limitNotice, parseVideoResetTime(time.Now(), g.limitNotice, g.text))
 	case g.expected.FormatOption != 0:
@@ -155,10 +183,13 @@ func (g *modelGuard) flush() error {
 }
 
 func (g *modelGuard) Complete() error {
-	if g.expectsMedia() && !g.videoChecked && !g.hasVideo {
-		if err := g.checkVideoReply(); err != nil {
+	if g.expectsMedia() && !g.mediaChecked && !g.hasMedia {
+		if err := g.checkMediaReply(); err != nil {
 			return err
 		}
+	}
+	if g.mismatch != nil {
+		return g.mismatch
 	}
 	if !g.validated {
 		return &ProtocolError{
@@ -168,8 +199,8 @@ func (g *modelGuard) Complete() error {
 			Retryable:  true,
 		}
 	}
-	if g.expectsMedia() && !g.videoChecked {
-		g.videoChecked = true
+	if g.expectsMedia() && !g.mediaChecked {
+		g.mediaChecked = true
 		return g.flush()
 	}
 	return nil
@@ -179,14 +210,25 @@ func (g *modelGuard) Emitted() bool {
 	return g.emitted
 }
 
-// ServedBy 报告上游元数据是否表明回答来自该模型：变体模型的响应带账号默认模型的 hash，按型号名核对，上游在 Low 以外的思考强度下于型号名后加档位名（如 4 Neon High）
+// isMediaGeneratorModel 判断上游回报的模型名是否为生图或生音乐模型
+func isMediaGeneratorModel(name string) bool {
+	return strings.HasPrefix(name, "Nano Banana") || strings.HasPrefix(name, "Lyria")
+}
+
+// ServedBy 报告上游元数据是否表明回答来自该模型：变体模型的响应带账号默认模型的 hash，按型号名核对，上游在 Low 以外的思考强度下于型号名后加档位名（如 4 Neon High），会话中自行切到生图或生音乐模型时不视为降级
 func (m Model) ServedBy(metadata EventMetadataData) bool {
+	if isMediaGeneratorModel(metadata.ModelName) {
+		return true
+	}
 	if m.Variant == "" {
 		return metadata.ModelHash == m.Hash
 	}
 	name := m.DisplayName
-	if m.Feature == FeatureTask {
+	switch m.Feature {
+	case FeatureTask:
 		name = strings.TrimSuffix(name, " Task")
+	case FeatureDeepResearch:
+		name = strings.TrimSuffix(name, " Deep Research")
 	}
 	return metadata.ModelName == name || strings.HasPrefix(metadata.ModelName, name+" ")
 }

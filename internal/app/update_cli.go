@@ -3,7 +3,6 @@
 package app
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"os"
@@ -17,19 +16,21 @@ import (
 	"github.com/Mag1cFall/Gemini-Web2API/internal/logging"
 )
 
-// install 下载当前系统与架构的命令行版发行包，校验 SHA-256 后替换可执行文件
+// install 下载当前系统与架构的命令行版发行包并替换可执行文件
 func (u *selfUpdater) install(ctx context.Context, release *githubRelease) error {
 	name, binary := releasePackage(release.TagName)
 	archive, err := u.download(ctx, release, name)
 	if err != nil {
 		return err
 	}
-	executable, err := extractExecutable(archive, name, binary)
+	executable, _, err := openArchiveExecutable(archive, name, binary)
 	if err != nil {
 		return err
 	}
+	defer executable.Close()
+	u.setStage("install")
 	logging.Info(logging.SourceService, "在线更新", "阶段", "2/2 替换可执行文件", "版本", release.TagName)
-	if err := selfupdate.Apply(bytes.NewReader(executable), selfupdate.Options{TargetPath: u.executable}); err != nil {
+	if err := selfupdate.Apply(executable, selfupdate.Options{TargetPath: u.executable}); err != nil {
 		if rollback := selfupdate.RollbackError(err); rollback != nil {
 			return fmt.Errorf("替换可执行文件: %w；恢复原文件失败: %v", err, rollback)
 		}

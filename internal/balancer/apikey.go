@@ -119,8 +119,8 @@ func (p *AccountPool) sortLocked() {
 	})
 }
 
-// TryAcquireIdle 立即占用一个没有进行中请求、可调度该模型且未排除的账号的请求槽，都没有时再试 fallback 账号的其余请求槽；没有可用请求槽时客户端为空
-func (p *AccountPool) TryAcquireIdle(ctx context.Context, modelID string, excludedAccountIDs map[string]struct{}, fallback string) (*gemini.Client, string, func()) {
+// TryAcquireIdle 立即占用一个没有进行中请求、可调度该模型且未排除的账号的请求槽，没有时客户端为空
+func (p *AccountPool) TryAcquireIdle(ctx context.Context, modelID string, excludedAccountIDs map[string]struct{}) (*gemini.Client, string, func()) {
 	outside := p.scopeExcluded(ctx, modelID, nil)
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -134,13 +134,6 @@ func (p *AccountPool) TryAcquireIdle(ctx context.Context, modelID string, exclud
 		if release, ok := entry.Client.TryAcquireRequest(); ok {
 			entry.LastUsed = now
 			return entry.Client, entry.AccountID, release
-		}
-	}
-	if _, out := outside[fallback]; !out {
-		if entry := p.entry(fallback); entry != nil && p.schedulable(entry, now, modelID) {
-			if release, ok := entry.Client.TryAcquireRequest(); ok {
-				return entry.Client, entry.AccountID, release
-			}
 		}
 	}
 	return nil, "", nil

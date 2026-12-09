@@ -43,6 +43,7 @@ var prices = map[string][]Price{
 	"gemini-4-argon":         gemini4,
 	"gemini-4-carbon":        gemini4,
 	"gemini-4-hydrogen":      {{Input: 1.50, Output: 7.50}},
+	"gemini-4-neon":          {{Input: 3, Output: 15}},
 	"gemini-3.1-flash-image": {{Input: 0.50, Output: 3, Media: 60}},
 	"gemini-video":           {{Input: 1.50, Output: 9, Media: 12}},
 	"gemini-music":           {{Song: 0.08}},

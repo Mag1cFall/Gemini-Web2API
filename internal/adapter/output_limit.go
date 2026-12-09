@@ -13,12 +13,12 @@ type outputLimit struct {
 	hit bool
 }
 
-// newOutputLimit 返回输出上限为 max 的 outputLimit，max 不大于 0 时为 nil；接续生成时已发出的内容计入用量
-func newOutputLimit(max int, resume partialOutput) *outputLimit {
+// newOutputLimit 返回输出上限为 max 的 outputLimit，max 不大于 0 时为 nil
+func newOutputLimit(max int) *outputLimit {
 	if max <= 0 {
 		return nil
 	}
-	return &outputLimit{max: max, used: tokencount.Text(resume.text) + tokencount.Text(resume.thought)}
+	return &outputLimit{max: max}
 }
 
 // apply 在候选 0 的思考或正文事件写入 accumulator 之后核对上限：超过时把该段截到上限内并改写事件，返回改写后的事件与本次是否达到上限

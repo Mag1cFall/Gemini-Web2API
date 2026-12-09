@@ -7,7 +7,15 @@ const proxySchemes = ['http:', 'https:', 'socks4:', 'socks4a:', 'socks5:', 'sock
 export type SettingErrors = Partial<
   Record<
     keyof ServiceConfig | 'admin_password',
-    'listen' | 'proxy' | 'authStates' | 'password' | 'incomplete' | 'duplicate'
+    | 'listen'
+    | 'proxy'
+    | 'authStates'
+    | 'password'
+    | 'incomplete'
+    | 'duplicate'
+    | 'switches'
+    | 'nonNegativeInt'
+    | 'positiveInt'
   >
 >
 
@@ -76,5 +84,23 @@ export function validateSettings(
   if (mapping) errors.model_mapping = mapping
   const accounts = pairProblem(splitPairs(value.model_accounts))
   if (accounts) errors.model_accounts = accounts
+  const switches = (value.max_account_switches ?? '').trim()
+  if (switches !== '' && !/^\d+$/.test(switches)) errors.max_account_switches = 'switches'
+  const quotaSwitches = (value.max_quota_switches ?? 'off').trim()
+  if (quotaSwitches !== 'off' && !/^\d+$/.test(quotaSwitches)) {
+    errors.max_quota_switches = 'nonNegativeInt'
+  }
+  const timeout = (value.first_event_timeout ?? 'off').trim()
+  if (timeout !== 'off' && (!/^\d+$/.test(timeout) || Number(timeout) < 1)) {
+    errors.first_event_timeout = 'positiveInt'
+  }
+  const interval = (value.account_switch_interval ?? 'off').trim()
+  if (interval !== 'off' && (!/^\d+$/.test(interval) || Number(interval) < 1)) {
+    errors.account_switch_interval = 'positiveInt'
+  }
+  const hedge = value.first_event_hedge.trim()
+  if (hedge !== 'off' && hedge !== 'auto' && (!/^\d+$/.test(hedge) || Number(hedge) < 1)) {
+    errors.first_event_hedge = 'positiveInt'
+  }
   return errors
 }

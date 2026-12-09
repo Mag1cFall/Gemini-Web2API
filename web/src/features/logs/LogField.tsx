@@ -12,7 +12,7 @@ export function LogField({ label, value }: { label?: string | undefined; value: 
   )
 }
 
-// LogMessage 把日志显示为来源、消息与一组键值，只在键值之间换行，超过三行时折叠
+// LogMessage 把日志显示为来源、消息与一组键值，只在键值之间换行，超过两行时折叠
 export function LogMessage({
   source,
   message,
@@ -23,7 +23,7 @@ export function LogMessage({
   fields?: LogFieldEntry[] | undefined
 }) {
   return (
-    <ClampText className="flex min-w-0 flex-wrap items-baseline gap-x-4 gap-y-1">
+    <ClampText lines={2} className="flex min-w-0 flex-wrap items-baseline gap-x-4 gap-y-1">
       <span className="text-foreground-muted">{source}</span>
       <span className="min-w-0 wrap-anywhere whitespace-pre-wrap text-foreground">
         {serverText(message)}

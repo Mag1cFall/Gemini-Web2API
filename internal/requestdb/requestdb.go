@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -58,11 +59,14 @@ const hourMS = int64(time.Hour / time.Millisecond)
 // rollupColumns 是小时与本地日汇总表的列，start 是分段起点
 const rollupColumns = `
  start INTEGER NOT NULL, model TEXT NOT NULL, account TEXT NOT NULL, protocol TEXT NOT NULL,
- state TEXT NOT NULL, status INTEGER NOT NULL, requests INTEGER NOT NULL,
+ api_key TEXT NOT NULL, state TEXT NOT NULL, status INTEGER NOT NULL, requests INTEGER NOT NULL,
  input_tokens INTEGER NOT NULL, reasoning_tokens INTEGER NOT NULL, reply_tokens INTEGER NOT NULL, total_tokens INTEGER NOT NULL,
  duration_ms INTEGER NOT NULL, first_event_ms INTEGER NOT NULL, first_events INTEGER NOT NULL, queue_ms INTEGER NOT NULL,
  duration_hist BLOB NOT NULL, first_event_hist BLOB NOT NULL, last_time INTEGER NOT NULL,
- PRIMARY KEY (start, model, account, protocol, state, status)`
+ PRIMARY KEY (start, model, account, protocol, api_key, state, status)`
+
+// rollupTables 是可由 requests 重建的汇总表
+var rollupTables = []string{"hours", "days"}
 
 const schema = `
 CREATE TABLE IF NOT EXISTS requests (
@@ -71,11 +75,12 @@ CREATE TABLE IF NOT EXISTS requests (
  status INTEGER NOT NULL, state TEXT NOT NULL, duration_ms INTEGER NOT NULL, first_event_ms INTEGER NOT NULL, queue_ms INTEGER NOT NULL,
  input_tokens INTEGER NOT NULL, reasoning_tokens INTEGER NOT NULL, reply_tokens INTEGER NOT NULL,
  total_tokens INTEGER NOT NULL, tool_calls INTEGER NOT NULL, error TEXT NOT NULL, attempts TEXT NOT NULL,
- thinking TEXT NOT NULL DEFAULT '');
+ thinking TEXT NOT NULL DEFAULT '', api_key TEXT NOT NULL DEFAULT '', failure_source TEXT NOT NULL DEFAULT '');
 CREATE INDEX IF NOT EXISTS requests_time ON requests(time);
 CREATE INDEX IF NOT EXISTS requests_model_time ON requests(model, time);
 CREATE INDEX IF NOT EXISTS requests_account_time ON requests(account, time);
 CREATE INDEX IF NOT EXISTS requests_state_time ON requests(state, time);
+CREATE TABLE IF NOT EXISTS api_keys (id TEXT PRIMARY KEY, mask TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS hours (` + rollupColumns + `) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS days (` + rollupColumns + `) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS request_bodies (
@@ -149,7 +154,7 @@ func Open(path string) (*Store, error) {
 		return nil, err
 	}
 	options := url.Values{"_pragma": {"busy_timeout(10000)", "journal_mode(WAL)", "synchronous(NORMAL)", "journal_size_limit(524288)"}}
-	dsn := "file:" + filepath.ToSlash(path) + "?" + options.Encode()
+	dsn := fileURI(path) + "?" + options.Encode()
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
@@ -158,7 +163,8 @@ func Open(path string) (*Store, error) {
 	if err := useIncrementalVacuum(db); err != nil {
 		return nil, errors.Join(fmt.Errorf("初始化请求账本: %w", err), db.Close())
 	}
-	if err := applySchema(db); err != nil {
+	stale, err := applySchema(db, rollupTables...)
+	if err != nil {
 		return nil, errors.Join(fmt.Errorf("初始化请求账本: %w", err), db.Close())
 	}
 	reads, err := sql.Open("sqlite", dsn+"&_query_only=1")
@@ -170,6 +176,20 @@ func Open(path string) (*Store, error) {
 	store := &Store{db: db, reads: reads, writes: make(chan write, queueLimit), done: make(chan struct{})}
 	if err := db.QueryRow(`SELECT COALESCE(MAX(seq), 0) FROM logs`).Scan(&store.startLog); err != nil {
 		return nil, errors.Join(fmt.Errorf("初始化请求账本: %w", err), reads.Close(), db.Close())
+	}
+	if empty, err := store.emptyRollups(); err != nil {
+		return nil, errors.Join(fmt.Errorf("重建汇总: %w", err), reads.Close(), db.Close())
+	} else {
+		for _, table := range empty {
+			if !slices.Contains(stale, table) {
+				stale = append(stale, table)
+			}
+		}
+	}
+	if len(stale) > 0 {
+		if err := store.rebuildRollups(stale); err != nil {
+			return nil, errors.Join(fmt.Errorf("重建汇总: %w", err), reads.Close(), db.Close())
+		}
 	}
 	if err := store.alignDays(); err != nil {
 		return nil, errors.Join(fmt.Errorf("重建本地日汇总: %w", err), reads.Close(), db.Close())
@@ -208,8 +228,8 @@ func (store *Store) Record(info logging.RequestInfo, body *Body) {
 	item := write{info: &info}
 	if body != nil {
 		item.body = &RequestBody{
-			ID: info.ID, Time: finishedAt(&info).UTC(), Request: truncate(body.Request), RequestSize: body.RequestSize,
-			Response: truncate(body.Response), ResponseSize: body.ResponseSize,
+			ID: info.ID, Time: finishedAt(&info).UTC(), Request: truncate(body.Request, body.RequestSize), RequestSize: body.RequestSize,
+			Response: truncate(body.Response, body.ResponseSize), ResponseSize: body.ResponseSize,
 		}
 	}
 	store.enqueue(item)
@@ -228,9 +248,53 @@ func usageOf(info *logging.RequestInfo) logging.Usage {
 	return *info.Usage
 }
 
-// truncate 返回正文前 BodyLimit 字节
-func truncate(data []byte) string {
-	return string(data[:min(len(data), BodyLimit)])
+// uriEscaper 转义 SQLite 文件 URI 路径中的保留字符
+var uriEscaper = strings.NewReplacer("%", "%25", "?", "%3F", "#", "%23")
+
+// fileURI 返回转义保留字符后的 SQLite file URI
+func fileURI(path string) string {
+	return "file:" + uriEscaper.Replace(filepath.ToSlash(path))
+}
+
+// truncate 返回正文前 BodyLimit 字节并在截断时按 UTF-8 字符边界收尾
+func truncate(data []byte, total int64) string {
+	truncated := total > int64(len(data))
+	if len(data) > BodyLimit {
+		data = data[:BodyLimit]
+		truncated = true
+	}
+	if truncated {
+		data = trimIncompleteUTF8(data)
+	}
+	return string(data)
+}
+
+// trimIncompleteUTF8 去掉截断留在末尾的不完整 UTF-8 字节序列
+func trimIncompleteUTF8(data []byte) []byte {
+	n := len(data)
+	if n == 0 || data[n-1] < 0x80 {
+		return data
+	}
+	start := n - 1
+	for start > 0 && n-start < 4 && data[start]&0xc0 == 0x80 {
+		start--
+	}
+	lead := data[start]
+	var width int
+	switch {
+	case lead&0xe0 == 0xc0:
+		width = 2
+	case lead&0xf0 == 0xe0:
+		width = 3
+	case lead&0xf8 == 0xf0:
+		width = 4
+	default:
+		return data
+	}
+	if n-start < width {
+		return data[:start]
+	}
+	return data
 }
 
 // enqueue 把记录交给写入协程，队列已满时计入丢弃数而不阻塞请求
@@ -317,6 +381,7 @@ type rollupKey struct {
 	model    string
 	account  string
 	protocol string
+	apiKey   string
 	state    string
 	status   int
 }
@@ -324,7 +389,8 @@ type rollupKey struct {
 // keyOf 返回条目在指定分段起点下的汇总键
 func keyOf(start int64, value *entry) rollupKey {
 	return rollupKey{
-		start: start, model: value.model, account: value.account, protocol: value.protocol, state: value.state, status: value.status,
+		start: start, model: value.model, account: value.account, protocol: value.protocol,
+		apiKey: value.apiKey, state: value.state, status: value.status,
 	}
 }
 
@@ -363,12 +429,17 @@ func (store *Store) write(batch []write) (err error) {
 				return err
 			}
 			usage := usageOf(info)
-			result, err := tx.Exec(`INSERT OR IGNORE INTO requests (id,time,protocol,path,model,provider_model,response_id,account,status,state,duration_ms,first_event_ms,queue_ms,input_tokens,reasoning_tokens,reply_tokens,total_tokens,tool_calls,error,attempts,thinking) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			result, err := tx.Exec(`INSERT OR IGNORE INTO requests (id,time,protocol,path,model,provider_model,response_id,account,status,state,duration_ms,first_event_ms,queue_ms,input_tokens,reasoning_tokens,reply_tokens,total_tokens,tool_calls,error,attempts,thinking,api_key,failure_source) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 				info.ID, finishedAt(info).UnixMilli(), info.Protocol, info.Path, info.Model, info.ProviderModel, info.ResponseID,
 				info.Account, info.Status, info.State, info.DurationMS, info.FirstEventMS, info.QueueMS,
-				usage.InputTokens, usage.ReasoningTokens, usage.ReplyTokens, usage.TotalTokens, info.ToolCalls, info.Error, string(encoded), info.Thinking)
+				usage.InputTokens, usage.ReasoningTokens, usage.ReplyTokens, usage.TotalTokens, info.ToolCalls, info.Error, string(encoded), info.Thinking, info.APIKey, info.FailureSource)
 			if err != nil {
 				return err
+			}
+			if info.APIKey != "" && info.APIKeyMask != "" {
+				if _, err := tx.Exec(`INSERT OR REPLACE INTO api_keys (id, mask) VALUES (?, ?)`, info.APIKey, info.APIKeyMask); err != nil {
+					return err
+				}
 			}
 			if inserted, err := result.RowsAffected(); err != nil {
 				return err
@@ -431,8 +502,8 @@ func mergeRollup(tx *sql.Tx, table string, key rollupKey, value *entry) error {
 	var durations, firstEvents []byte
 	err := tx.QueryRow(`SELECT requests, input_tokens, reasoning_tokens, reply_tokens, total_tokens, duration_ms, first_event_ms,
  first_events, queue_ms, duration_hist, first_event_hist, last_time FROM `+table+`
- WHERE start=? AND model=? AND account=? AND protocol=? AND state=? AND status=?`,
-		key.start, key.model, key.account, key.protocol, key.state, key.status).Scan(
+ WHERE start=? AND model=? AND account=? AND protocol=? AND api_key=? AND state=? AND status=?`,
+		key.start, key.model, key.account, key.protocol, key.apiKey, key.state, key.status).Scan(
 		&existing.requests, &existing.inputTokens, &existing.reasoningTokens, &existing.replyTokens, &existing.totalTokens,
 		&existing.durationMS, &existing.firstEventMS, &existing.firstEvents, &existing.queueMS, &durations, &firstEvents, &existing.lastTime)
 	switch {
@@ -448,12 +519,104 @@ func mergeRollup(tx *sql.Tx, table string, key rollupKey, value *entry) error {
 		}
 		value.combine(existing)
 	}
-	_, err = tx.Exec(`INSERT OR REPLACE INTO `+table+` VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		key.start, key.model, key.account, key.protocol, key.state, key.status, value.requests,
+	_, err = tx.Exec(`INSERT OR REPLACE INTO `+table+` VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		key.start, key.model, key.account, key.protocol, key.apiKey, key.state, key.status, value.requests,
 		value.inputTokens, value.reasoningTokens, value.replyTokens, value.totalTokens,
 		value.durationMS, value.firstEventMS, value.firstEvents, value.queueMS,
 		value.duration.encode(), value.firstEvent.encode(), value.lastTime)
 	return err
+}
+
+// emptyRollups 返回 requests 非空但自身为空的汇总表名
+func (store *Store) emptyRollups() ([]string, error) {
+	var hasRequests int
+	if err := store.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM requests LIMIT 1)`).Scan(&hasRequests); err != nil || hasRequests == 0 {
+		return nil, err
+	}
+	var empty []string
+	for _, table := range rollupTables {
+		var hasRows int
+		if err := store.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM ` + table + ` LIMIT 1)`).Scan(&hasRows); err != nil {
+			return nil, err
+		}
+		if hasRows == 0 {
+			empty = append(empty, table)
+		}
+	}
+	return empty, nil
+}
+
+// rebuildRollups 从 requests 重新汇总指定的派生表（hours、days）
+func (store *Store) rebuildRollups(tables []string) (err error) {
+	wantHours := slices.Contains(tables, "hours")
+	wantDays := slices.Contains(tables, "days")
+	if !wantHours && !wantDays {
+		return nil
+	}
+	hours, days := map[rollupKey]*entry{}, map[rollupKey]*entry{}
+	rows, err := store.reads.Query(`SELECT time, model, account, protocol, api_key, state, status,
+ duration_ms, first_event_ms, queue_ms, input_tokens, reasoning_tokens, reply_tokens, total_tokens FROM requests`)
+	if err != nil {
+		return err
+	}
+	value := &entry{requests: 1}
+	var duration, firstEvent [1]bucketCount
+	for rows.Next() {
+		if err := rows.Scan(&value.time, &value.model, &value.account, &value.protocol, &value.apiKey, &value.state, &value.status,
+			&value.durationMS, &value.firstEventMS, &value.queueMS, &value.inputTokens, &value.reasoningTokens, &value.replyTokens,
+			&value.totalTokens); err != nil {
+			return errors.Join(err, rows.Close())
+		}
+		value.lastTime = value.time
+		duration[0] = bucketCount{bucket: histogramBucket(value.durationMS), count: 1}
+		value.duration, value.firstEvent, value.firstEvents = duration[:], nil, 0
+		if value.firstEventMS > 0 {
+			firstEvent[0] = bucketCount{bucket: histogramBucket(value.firstEventMS), count: 1}
+			value.firstEvent, value.firstEvents = firstEvent[:], 1
+		} else {
+			value.firstEventMS = 0
+		}
+		if wantHours {
+			collect(hours, keyOf(floorDiv(value.time, hourMS)*hourMS, value), value)
+		}
+		if wantDays {
+			day, _ := localDay(value.time)
+			collect(days, keyOf(day, value), value)
+		}
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return err
+	}
+	tx, err := store.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, tx.Rollback())
+		}
+	}()
+	if wantHours {
+		if _, err := tx.Exec(`DELETE FROM hours`); err != nil {
+			return err
+		}
+		for key, item := range hours {
+			if err := mergeRollup(tx, "hours", key, item); err != nil {
+				return err
+			}
+		}
+	}
+	if wantDays {
+		if _, err := tx.Exec(`DELETE FROM days`); err != nil {
+			return err
+		}
+		for key, item := range days {
+			if err := mergeRollup(tx, "days", key, item); err != nil {
+				return err
+			}
+		}
+	}
+	return tx.Commit()
 }
 
 // prune 删除超过保留期的数据并交还空闲页：请求记录与汇总从截止时间所在本地日的起点开始保留，使各层数据覆盖同一范围；Responses、视频任务与文件按各自的保留期删除
@@ -555,8 +718,14 @@ func (store *Store) RequestBody(ctx context.Context, id string) (RequestBody, er
 	return body, nil
 }
 
-// gzipWriters 复用正文的 gzip 压缩器
-var gzipWriters = sync.Pool{New: func() any { return gzip.NewWriter(nil) }}
+// gzipWriters 复用正文的无状态 gzip 压缩器
+var gzipWriters = sync.Pool{New: func() any {
+	writer, err := gzip.NewWriterLevel(nil, gzip.StatelessCompression)
+	if err != nil {
+		return gzip.NewWriter(nil)
+	}
+	return writer
+}}
 
 // compress 以 gzip 压缩一段正文
 func compress(data []byte) []byte {

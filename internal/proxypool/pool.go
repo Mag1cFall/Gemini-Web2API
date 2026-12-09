@@ -2,14 +2,26 @@ package proxypool
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"net/url"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
 
 // Direct 是账号固定代理中表示直连的值
 const Direct = "direct"
+
+// IDPrefix 是代理池条目唯一标识的前缀
+const IDPrefix = "pool:"
+
+// proxyID 返回代理原始 URL 的稳定唯一标识，不含密码，同主机同用户名不同密码的条目标识不同
+func proxyID(rawURL string) string {
+	sum := sha256.Sum256([]byte(rawURL))
+	return IDPrefix + hex.EncodeToString(sum[:8])
+}
 
 // checkTimeout 是检测单个代理的最长时间
 const checkTimeout = 20 * time.Second
@@ -25,10 +37,12 @@ type Pool struct {
 
 // proxyState 是代理池中一个代理的检测结果
 type proxyState struct {
+	id      string
 	url     string
 	healthy bool
 	checked time.Time
 	latency time.Duration
+	exitIP  string
 	err     string
 	// blockedUntil 是出口被人机验证页拦截后停用到的时间
 	blockedUntil time.Time
@@ -41,10 +55,12 @@ func (s *proxyState) usable() bool {
 
 // Status 是代理池中一个代理的当前状态与绑定的账号
 type Status struct {
+	ID        string    `json:"id"`
 	URL       string    `json:"url"`
 	Healthy   bool      `json:"healthy"`
 	CheckedAt time.Time `json:"checked_at,omitzero"`
 	LatencyMS int64     `json:"latency_ms"`
+	ExitIP    string    `json:"exit_ip,omitempty"`
 	Error     string    `json:"error,omitempty"`
 	// BlockedUntil 是出口被人机验证页拦截后停用到的时间，没有停用时省略
 	BlockedUntil time.Time `json:"blocked_until,omitzero"`
@@ -70,7 +86,7 @@ func (p *Pool) SetProxies(urls []string) {
 	for _, value := range urls {
 		state := previous[value]
 		if state == nil {
-			state = &proxyState{url: value, healthy: true}
+			state = &proxyState{id: proxyID(value), url: value, healthy: true}
 		}
 		if !p.contains(state) {
 			p.proxies = append(p.proxies, state)
@@ -268,8 +284,9 @@ func (p *Pool) Check(ctx context.Context, probe func(context.Context, string) (t
 	}
 	p.mu.Unlock()
 	type result struct {
-		latency time.Duration
-		err     error
+		latency  time.Duration
+		err      error
+		canceled bool
 	}
 	results := make([]result, len(targets))
 	var wait sync.WaitGroup
@@ -280,7 +297,7 @@ func (p *Pool) Check(ctx context.Context, probe func(context.Context, string) (t
 			checkContext, cancel := context.WithTimeout(ctx, checkTimeout)
 			defer cancel()
 			latency, err := probe(checkContext, state.url)
-			results[index] = result{latency, err}
+			results[index] = result{latency: latency, err: err, canceled: err != nil && ctx.Err() != nil}
 		}()
 	}
 	wait.Wait()
@@ -289,10 +306,13 @@ func (p *Pool) Check(ctx context.Context, probe func(context.Context, string) (t
 	defer p.mu.Unlock()
 	now = time.Now()
 	for index, state := range targets {
+		if results[index].canceled {
+			continue
+		}
 		state.checked, state.latency, state.err = now, results[index].latency, ""
 		state.healthy = results[index].err == nil
 		if !state.healthy {
-			state.latency, state.err = 0, WithLoopbackHint(state.url, results[index].err).Error()
+			state.latency, state.exitIP, state.err = 0, "", WithLoopbackHint(state.url, results[index].err).Error()
 		}
 	}
 	if !p.anyHealthy() {
@@ -306,6 +326,100 @@ func (p *Pool) Check(ctx context.Context, probe func(context.Context, string) (t
 	}
 	sort.Strings(moved)
 	return moved
+}
+
+// Resolve 按代理池条目的唯一标识返回真实代理地址
+func (p *Pool) Resolve(id string) (string, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, state := range p.proxies {
+		if state.id == id {
+			return state.url, true
+		}
+	}
+	return "", false
+}
+
+// IDFor 返回池内与原始代理地址匹配的条目唯一标识，不在池中时返回空字符串
+func (p *Pool) IDFor(rawURL string) string {
+	if rawURL == "" {
+		return ""
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, state := range p.proxies {
+		if state.url == rawURL {
+			return state.id
+		}
+	}
+	return ""
+}
+
+// CheckOne 以 probe 单独检测目标代理（优先按唯一标识匹配，兼容原地址或脱敏地址）并更新其状态与出口 IP，返回更新后的状态、需改绑的账号与是否命中代理池
+func (p *Pool) CheckOne(ctx context.Context, target string, probe func(context.Context, string) (time.Duration, string, error)) (Status, []string, bool) {
+	p.mu.Lock()
+	var matched *proxyState
+	for _, state := range p.proxies {
+		if state.id == target {
+			matched = state
+			break
+		}
+	}
+	if matched == nil && !strings.HasPrefix(target, IDPrefix) {
+		for _, state := range p.proxies {
+			if state.url == target || Redact(state.url) == target {
+				matched = state
+				break
+			}
+		}
+	}
+	if matched == nil {
+		p.mu.Unlock()
+		return Status{}, nil, false
+	}
+	rawURL := matched.url
+	p.mu.Unlock()
+
+	checkContext, cancel := context.WithTimeout(ctx, checkTimeout)
+	defer cancel()
+	latency, exitIP, err := probe(checkContext, rawURL)
+	canceled := err != nil && ctx.Err() != nil
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !canceled {
+		matched.checked, matched.latency, matched.exitIP, matched.err = time.Now(), latency, exitIP, ""
+		matched.healthy = err == nil
+		if matched.healthy {
+			matched.blockedUntil = time.Time{}
+		} else {
+			matched.latency, matched.exitIP, matched.err = 0, "", WithLoopbackHint(matched.url, err).Error()
+		}
+	}
+	var moved []string
+	if p.anyHealthy() && !matched.usable() {
+		for id, state := range p.bindings {
+			if state == matched {
+				moved = append(moved, id)
+			}
+		}
+		sort.Strings(moved)
+	}
+	ids := []string{}
+	for id, state := range p.bindings {
+		if state == matched {
+			ids = append(ids, id)
+		}
+	}
+	sort.Strings(ids)
+	status := Status{
+		ID: matched.id, URL: Redact(matched.url), Healthy: matched.healthy, CheckedAt: matched.checked,
+		LatencyMS: matched.latency.Milliseconds(), ExitIP: matched.exitIP, Error: matched.err, Accounts: ids,
+	}
+	if time.Now().Before(matched.blockedUntil) {
+		status.BlockedUntil = matched.blockedUntil
+	}
+	return status, moved, true
 }
 
 // Block 在 until 之前不使用该代理，返回绑定在它上面且有其他可用代理可改绑的账号
@@ -344,8 +458,8 @@ func (p *Pool) Status() []Status {
 		ids := append([]string{}, accounts[state]...)
 		sort.Strings(ids)
 		result = append(result, Status{
-			URL: Redact(state.url), Healthy: state.healthy, CheckedAt: state.checked,
-			LatencyMS: state.latency.Milliseconds(), Error: state.err, Accounts: ids,
+			ID: state.id, URL: Redact(state.url), Healthy: state.healthy, CheckedAt: state.checked,
+			LatencyMS: state.latency.Milliseconds(), ExitIP: state.exitIP, Error: state.err, Accounts: ids,
 		})
 		if time.Now().Before(state.blockedUntil) {
 			result[len(result)-1].BlockedUntil = state.blockedUntil

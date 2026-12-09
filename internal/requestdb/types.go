@@ -15,7 +15,7 @@ import (
 var ErrRequestBodyNotFound = errors.New("请求正文不存在")
 
 // UsageDimensions 是用量可筛选与分组的维度，维度名同时是请求与汇总表的列名
-var UsageDimensions = []string{"model", "account", "protocol", "state"}
+var UsageDimensions = []string{"model", "account", "api_key", "protocol", "state"}
 
 // UsageFilters 按维度限定参与统计的请求，同一维度内多个取值为或关系
 type UsageFilters map[string][]string
@@ -111,6 +111,7 @@ type UsageReport struct {
 	Groups                 map[string][]UsageGroup `json:"groups"`
 	Pairs                  []UsagePair             `json:"pairs"`
 	Options                map[string][]string     `json:"options"`
+	APIKeyLabels           map[string]string       `json:"api_key_labels,omitempty"`
 }
 
 // UsageRecordQuery 选择请求记录的时间范围、筛选、状态码、关键字与分页位置
@@ -160,6 +161,8 @@ type UsageRecord struct {
 	ProviderModel   string            `json:"provider_model"`
 	Thinking        string            `json:"thinking"`
 	Account         string            `json:"account"`
+	APIKey          string            `json:"api_key"`
+	APIKeyLabel     string            `json:"api_key_label,omitempty"`
 	Status          int               `json:"status"`
 	State           string            `json:"state"`
 	DurationMS      int64             `json:"duration_ms"`
@@ -171,6 +174,7 @@ type UsageRecord struct {
 	TotalTokens     int64             `json:"total_tokens"`
 	ToolCalls       int               `json:"tool_calls"`
 	Error           string            `json:"error"`
+	FailureSource   string            `json:"failure_source,omitempty"`
 	Attempts        []logging.Attempt `json:"attempts"`
 	HasBody         bool              `json:"has_body"`
 }

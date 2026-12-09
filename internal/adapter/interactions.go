@@ -89,6 +89,9 @@ type interactionContent struct {
 	IsError    bool                 `json:"is_error"`
 	Resolution json.RawMessage      `json:"resolution"`
 	Processing json.RawMessage      `json:"processing"`
+	// AddedTools 与 RemovedTools 是 system_input 步骤对之后各轮工具集的增删
+	AddedTools   []interactionTool `json:"added_tools"`
+	RemovedTools []interactionTool `json:"removed_tools"`
 }
 
 // interactionContentTypes 是可直接作为 input 的内容块类型
@@ -150,7 +153,9 @@ func InteractionsHandler(pool *balancer.AccountPool, store *requestdb.Store) gin
 			writeGeminiError(c, http.StatusBadRequest, "INVALID_ARGUMENT", err.Error())
 			return
 		}
-		generate, fields, err := request.geminiRequest(contents)
+		toolRequest := request
+		toolRequest.Tools = interactionTools(request.Tools, history)
+		generate, fields, err := toolRequest.geminiRequest(contents)
 		if err != nil {
 			writeGeminiError(c, http.StatusBadRequest, "INVALID_ARGUMENT", err.Error())
 			return
@@ -385,6 +390,30 @@ func interactionChain(ctx context.Context, store *requestdb.Store, id string) ([
 	return steps, nil
 }
 
+// interactionTools 返回顶层工具集依次经历史中各 system_input 步骤增删后的工具集：同一步骤先删去 removed_tools，再加入 added_tools，同一工具被替换
+func interactionTools(tools []interactionTool, steps []json.RawMessage) []interactionTool {
+	current := slices.Clone(tools)
+	for _, raw := range steps {
+		var step interactionContent
+		if json.Unmarshal(raw, &step) != nil || step.Type != "system_input" {
+			continue
+		}
+		for _, removed := range append(slices.Clone(step.RemovedTools), step.AddedTools...) {
+			current = slices.DeleteFunc(current, func(tool interactionTool) bool { return sameInteractionTool(tool, removed) })
+		}
+		current = append(current, step.AddedTools...)
+	}
+	return current
+}
+
+// sameInteractionTool 判断两个工具是否为同一工具：函数工具按函数名，内置工具按类型
+func sameInteractionTool(a, b interactionTool) bool {
+	if a.Type == "function" || b.Type == "function" {
+		return a.Type == b.Type && a.Name == b.Name
+	}
+	return a.Type == b.Type
+}
+
 // interactionContents 把步骤转为 Gemini contents，相邻同角色的内容合并，返回 Gemini Web 不使用的字段
 func interactionContents(steps []json.RawMessage) ([]GeminiContent, []string, error) {
 	var contents []GeminiContent
@@ -417,6 +446,15 @@ func interactionContents(steps []json.RawMessage) ([]GeminiContent, []string, er
 				}
 				unsupported = append(unsupported, fields...)
 				add(role, part)
+			}
+		case "system_input":
+			for _, content := range step.Content {
+				part, fields, err := content.part()
+				if err != nil {
+					return nil, nil, err
+				}
+				unsupported = append(unsupported, fields...)
+				add("system", part)
 			}
 		case "thought":
 		case "function_call":

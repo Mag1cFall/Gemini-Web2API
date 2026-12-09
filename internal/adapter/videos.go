@@ -79,11 +79,12 @@ func runVideoJob(c *gin.Context, pool *balancer.AccountPool, store *requestdb.St
 	startBackgroundJob(c, store, job.id, "videos", job.model, 1, 0, func(ctx context.Context, _ *gin.Context) (func(), error) {
 		update("in_progress", nil)
 		result := generateVideo(ctx, pool, store, job)
-		status := "completed"
 		if result.err != nil {
-			status = "failed"
+			return nil, result.err
 		}
-		return func() { update(status, &result) }, result.err
+		return func() { update("completed", &result) }, nil
+	}, func(_ context.Context, _ *gin.Context, err error) func() {
+		return func() { update("failed", &videoResult{err: err}) }
 	})
 }
 
@@ -317,7 +318,7 @@ func VideoCreateHandler(pool *balancer.AccountPool, store *requestdb.Store) gin.
 			writeOpenAIError(c, http.StatusNotFound, "model_not_found", unavailableCapability("video generation on the ready accounts"))
 			return
 		}
-		if err := modelKnown(pool, request.Model); err != nil {
+		if err := modelKnown(c.Request.Context(), pool, request.Model); err != nil {
 			writeOpenAIError(c, upstreamStatus(err), openAIUpstreamCode(err), err.Error())
 			return
 		}

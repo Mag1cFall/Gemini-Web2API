@@ -28,6 +28,9 @@ export const settingsMessages = defineMessages({
     poolHealthy: '可用',
     poolUnhealthy: '不可用',
     poolUnchecked: '未检测',
+    poolExitIP: '出口 IP',
+    poolCheckOne: '测活',
+    poolActions: '操作',
     nonstreamKeepalive: '非流式保活',
     nonstreamKeepaliveHint:
       '非流式请求等待结果期间定时写出换行，经反向代理的长请求不被断开；10 秒后的错误以响应正文返回',
@@ -153,6 +156,26 @@ export const settingsMessages = defineMessages({
     generateKey: '生成随机 key',
     cancel: '取消',
     dragToReorder: '按住拖动调整顺序',
+    maxAccountSwitches: '非额度失败换号上限',
+    maxAccountSwitchesHint:
+      '单次请求遇到非额度失败时最多换号重试的次数，留空表示每个可用账号各试一次，0 表示不换号',
+    maxAccountSwitchesPlaceholder: '留空不限',
+    errorMaxAccountSwitches: '填写不小于 0 的整数，或留空',
+    errorNonNegativeInt: '填写不小于 0 的整数',
+    errorPositiveInt: '填写大于 0 的整数',
+    maxQuotaSwitches: '额度用尽换号上限',
+    maxQuotaSwitchesHint:
+      '同一请求内因额度用尽（429）切换账号的次数上限；不限时依次尝试全部账号，0 表示不换号，超出后返回最后一次上游错误',
+    quotaSwitchesOff: '不限',
+    customOption: '自定义',
+    unitTimes: '次',
+    accountSwitchInterval: '最短换号间隔',
+    accountSwitchIntervalHint:
+      '同一请求内前一个账号失败后，换到下一个账号前从上次失败起等待的最短秒数；关闭时不等待，同号重新生成不等待',
+    firstEventTimeout: '单次尝试首事件超时',
+    firstEventTimeoutHint:
+      '每次尝试从取得账号起等待首个上游事件的最长时间，到时取消本次尝试并换号，计入非额度失败换号上限、不冷却账号，排除后台请求',
+    firstEventTimeoutHedgeWarn: '首事件超时不大于备用请求等待时，备用请求来不及发起就会先换号',
   },
   'zh-TW': {
     title: '設定',
@@ -180,6 +203,9 @@ export const settingsMessages = defineMessages({
     poolHealthy: '可用',
     poolUnhealthy: '無法使用',
     poolUnchecked: '未檢測',
+    poolExitIP: '對外 IP',
+    poolCheckOne: '測活',
+    poolActions: '操作',
     nonstreamKeepalive: '非串流保活',
     nonstreamKeepaliveHint:
       '非串流請求等待結果期間定時寫出換行，經反向代理的長請求不被中斷；10 秒後的錯誤以回應內文傳回',
@@ -305,6 +331,26 @@ export const settingsMessages = defineMessages({
     generateKey: '產生隨機 key',
     cancel: '取消',
     dragToReorder: '按住拖曳調整順序',
+    maxAccountSwitches: '非額度失敗換號上限',
+    maxAccountSwitchesHint:
+      '單次請求遇到非額度失敗時最多換號重試的次數，留空表示每個可用帳號各試一次，0 表示不換號',
+    maxAccountSwitchesPlaceholder: '留空不限',
+    errorMaxAccountSwitches: '請填寫不小於 0 的整數，或留空',
+    errorNonNegativeInt: '請填寫不小於 0 的整數',
+    errorPositiveInt: '請填寫大於 0 的整數',
+    maxQuotaSwitches: '額度用盡換號上限',
+    maxQuotaSwitchesHint:
+      '同一請求內因額度用盡（429）切換帳號的次數上限；不限時依序嘗試全部帳號，0 表示不換號，超出後傳回最後一次上游錯誤',
+    quotaSwitchesOff: '不限',
+    customOption: '自訂',
+    unitTimes: '次',
+    accountSwitchInterval: '最短換號間隔',
+    accountSwitchIntervalHint:
+      '同一請求內前一個帳號失敗後，換到下一個帳號前自上次失敗起等待的最短秒數；關閉時不等待，同號重新產生不等待',
+    firstEventTimeout: '單次嘗試首事件逾時',
+    firstEventTimeoutHint:
+      '每次嘗試自取得帳號起等待第一個上游事件的最長時間，逾時後取消本次嘗試並換號，計入非額度失敗換號上限、不冷卻帳號，排除背景請求',
+    firstEventTimeoutHedgeWarn: '首事件逾時不大於備用請求等待時，備用請求來不及發起就會先換號',
   },
   en: {
     title: 'Settings',
@@ -332,6 +378,9 @@ export const settingsMessages = defineMessages({
     poolHealthy: 'Available',
     poolUnhealthy: 'Unavailable',
     poolUnchecked: 'Not checked',
+    poolExitIP: 'Exit IP',
+    poolCheckOne: 'Test',
+    poolActions: 'Actions',
     nonstreamKeepalive: 'Non-streaming keepalive',
     nonstreamKeepaliveHint:
       'Write a newline periodically while a non-streaming request waits, so reverse proxies keep long requests open; errors after 10 seconds are returned in the response body',
@@ -469,6 +518,27 @@ export const settingsMessages = defineMessages({
     generateKey: 'Generate a random key',
     cancel: 'Cancel',
     dragToReorder: 'Drag to reorder',
+    maxAccountSwitches: 'Max non-quota switches',
+    maxAccountSwitchesHint:
+      'Maximum account switches on non-quota failures per request; leave blank to try every available account once, or 0 to disable switching',
+    maxAccountSwitchesPlaceholder: 'Blank for all',
+    errorMaxAccountSwitches: 'Enter an integer 0 or greater, or leave blank',
+    errorNonNegativeInt: 'Enter an integer 0 or greater',
+    errorPositiveInt: 'Enter an integer greater than 0',
+    maxQuotaSwitches: 'Max quota switches',
+    maxQuotaSwitchesHint:
+      'Maximum account switches on quota exhaustion (429) per request; Unlimited tries all remaining accounts, 0 disables quota switching, and exceeding returns the last upstream error',
+    quotaSwitchesOff: 'Unlimited',
+    customOption: 'Custom',
+    unitTimes: 'times',
+    accountSwitchInterval: 'Minimum switch interval',
+    accountSwitchIntervalHint:
+      'Minimum seconds to wait after a failed attempt before switching to the next account within one request; off disables waiting, and same-account retries do not wait',
+    firstEventTimeout: 'First-event timeout',
+    firstEventTimeoutHint:
+      'Longest time a single attempt waits for its first upstream event after acquiring an account before cancelling and switching; counts toward max non-quota switches without cooling the account, and excludes background requests',
+    firstEventTimeoutHedgeWarn:
+      'When timeout is not greater than the backup request wait, switching happens before a backup request can start',
   },
   ja: {
     title: '設定',
@@ -496,6 +566,9 @@ export const settingsMessages = defineMessages({
     poolHealthy: '利用可能',
     poolUnhealthy: '利用不可',
     poolUnchecked: '未確認',
+    poolExitIP: '出口 IP',
+    poolCheckOne: '確認',
+    poolActions: '操作',
     nonstreamKeepalive: '非ストリーミングのキープアライブ',
     nonstreamKeepaliveHint:
       '非ストリーミングのリクエストが結果を待つ間、定期的に改行を送信し、リバースプロキシで長いリクエストが切断されないようにします。10 秒以降のエラーはレスポンス本文で返します',
@@ -631,6 +704,27 @@ export const settingsMessages = defineMessages({
     generateKey: 'ランダムなキーを生成',
     cancel: 'キャンセル',
     dragToReorder: 'ドラッグして並べ替え',
+    maxAccountSwitches: '非クォータ失敗時の切替上限',
+    maxAccountSwitchesHint:
+      'クォータ以外の失敗で1リクエストあたりにアカウントを切り替える最大回数。空欄で利用可能な全アカウントを1回ずつ試行、0で切替なし',
+    maxAccountSwitchesPlaceholder: '空欄で無制限',
+    errorMaxAccountSwitches: '0 以上の整数を入力するか空欄にしてください',
+    errorNonNegativeInt: '0 以上の整数を入力してください',
+    errorPositiveInt: '1 以上の整数を入力してください',
+    maxQuotaSwitches: 'クォータ超過時の切替上限',
+    maxQuotaSwitchesHint:
+      'クォータ超過（429）で 1 リクエストあたりにアカウントを切り替える最大回数。無制限は残りの全アカウントを試行、0 は切替なし、超過時は最後の上流エラーを返します',
+    quotaSwitchesOff: '無制限',
+    customOption: 'カスタム',
+    unitTimes: '回',
+    accountSwitchInterval: '最短切替間隔',
+    accountSwitchIntervalHint:
+      '同じリクエスト内で前のアカウントが失敗した後、次のアカウントへ切り替えるまでに前回の失敗から待つ最短秒数。オフでは待機せず、同一アカウントの再生成でも待機しません',
+    firstEventTimeout: '最初のイベントのタイムアウト',
+    firstEventTimeoutHint:
+      '各試行でアカウント取得から最初のイベントを待つ最長時間。超過すると試行を中止して別アカウントに切り替え、非クォータ失敗の切替上限に含め、アカウントはクールダウンしません（バックグラウンドは除外）',
+    firstEventTimeoutHedgeWarn:
+      'タイムアウトが予備リクエストの待ち時間以下の場合、予備リクエストより先に切替が発生します',
   },
   ko: {
     title: '설정',
@@ -658,6 +752,9 @@ export const settingsMessages = defineMessages({
     poolHealthy: '사용 가능',
     poolUnhealthy: '사용 불가',
     poolUnchecked: '확인 전',
+    poolExitIP: '출구 IP',
+    poolCheckOne: '테스트',
+    poolActions: '작업',
     nonstreamKeepalive: '비스트리밍 연결 유지',
     nonstreamKeepaliveHint:
       '비스트리밍 요청이 결과를 기다리는 동안 주기적으로 줄바꿈을 보내 리버스 프록시가 긴 요청을 끊지 않게 합니다. 10초 이후의 오류는 응답 본문으로 반환됩니다',
@@ -790,6 +887,27 @@ export const settingsMessages = defineMessages({
     generateKey: '무작위 키 생성',
     cancel: '취소',
     dragToReorder: '드래그해 순서 변경',
+    maxAccountSwitches: '비할당량 실패 전환 상한',
+    maxAccountSwitchesHint:
+      '할당량 외 실패 시 요청당 계정 전환 최대 횟수. 비워 두면 사용 가능한 계정을 한 번씩 시도, 0이면 전환 안 함',
+    maxAccountSwitchesPlaceholder: '비워 두면 제한 없음',
+    errorMaxAccountSwitches: '0 이상의 정수를 입력하거나 비워 두세요',
+    errorNonNegativeInt: '0 이상의 정수를 입력하세요',
+    errorPositiveInt: '1 이상의 정수를 입력하세요',
+    maxQuotaSwitches: '할당량 초과 전환 상한',
+    maxQuotaSwitchesHint:
+      '할당량 초과(429) 시 요청당 계정 전환 최대 횟수. 제한 없음은 남은 계정을 모두 시도하고, 0은 전환하지 않으며, 초과 시 마지막 업스트림 오류를 반환합니다',
+    quotaSwitchesOff: '제한 없음',
+    customOption: '사용자 지정',
+    unitTimes: '회',
+    accountSwitchInterval: '최소 전환 간격',
+    accountSwitchIntervalHint:
+      '같은 요청에서 이전 계정이 실패한 뒤 다음 계정으로 전환하기 전 마지막 실패 시점부터 기다리는 최소 초. 끄면 기다리지 않으며 같은 계정 재생성 시에는 기다리지 않습니다',
+    firstEventTimeout: '첫 이벤트 시간 제한',
+    firstEventTimeoutHint:
+      '각 시도에서 계정을 받은 뒤 첫 업스트림 이벤트를 기다리는 최대 시간. 초과하면 시도를 취소하고 다른 계정으로 전환하며 비할당량 실패 전환 상한에 포함되고 계정을 쿨다운하지 않습니다(백그라운드 제외)',
+    firstEventTimeoutHedgeWarn:
+      '시간 제한이 예비 요청 대기 시간 이하이면 예비 요청이 시작되기 전에 계정이 전환됩니다',
   },
   fr: {
     title: 'Paramètres',
@@ -818,6 +936,9 @@ export const settingsMessages = defineMessages({
     poolHealthy: 'Disponible',
     poolUnhealthy: 'Indisponible',
     poolUnchecked: 'Non vérifié',
+    poolExitIP: 'IP de sortie',
+    poolCheckOne: 'Tester',
+    poolActions: 'Actions',
     nonstreamKeepalive: 'Maintien de connexion hors streaming',
     nonstreamKeepaliveHint:
       'Envoie périodiquement un saut de ligne pendant qu’une requête sans streaming attend son résultat, afin que les proxys inverses ne coupent pas les longues requêtes ; les erreurs après 10 secondes sont renvoyées dans le corps de la réponse',
@@ -958,6 +1079,27 @@ export const settingsMessages = defineMessages({
     generateKey: 'Générer une clé aléatoire',
     cancel: 'Annuler',
     dragToReorder: 'Faire glisser pour réordonner',
+    maxAccountSwitches: 'Changements max hors quota',
+    maxAccountSwitchesHint:
+      'Nombre maximal de changements de compte en cas d’erreur hors quota par requête ; laisser vide pour essayer chaque compte disponible une fois, 0 pour désactiver',
+    maxAccountSwitchesPlaceholder: 'Vide = illimité',
+    errorMaxAccountSwitches: 'Saisissez un entier supérieur ou égal à 0, ou laissez vide',
+    errorNonNegativeInt: 'Saisissez un entier supérieur ou égal à 0',
+    errorPositiveInt: 'Saisissez un entier supérieur à 0',
+    maxQuotaSwitches: 'Changements max sur quota',
+    maxQuotaSwitchesHint:
+      'Nombre maximal de changements de compte lors d’un épuisement de quota (429) par requête ; Illimité essaie tous les comptes restants, 0 désactive le changement, au-delà la dernière erreur amont est renvoyée',
+    quotaSwitchesOff: 'Illimité',
+    customOption: 'Personnalisé',
+    unitTimes: 'fois',
+    accountSwitchInterval: 'Intervalle minimal de changement',
+    accountSwitchIntervalHint:
+      'Nombre minimal de secondes à attendre depuis l’échec précédent avant de passer au compte suivant dans une même requête ; désactivé sans attente, sans effet pour une régénération sur le même compte',
+    firstEventTimeout: 'Délai du premier événement',
+    firstEventTimeoutHint:
+      'Durée maximale d’attente du premier événement amont par tentative après attribution d’un compte avant annulation et changement de compte ; compte dans la limite hors quota sans mettre le compte en pause (requêtes en arrière-plan exclues)',
+    firstEventTimeoutHedgeWarn:
+      'Si ce délai ne dépasse pas l’attente de la requête de secours, le changement aura lieu avant son lancement',
   },
   de: {
     title: 'Einstellungen',
@@ -985,6 +1127,9 @@ export const settingsMessages = defineMessages({
     poolHealthy: 'Verfügbar',
     poolUnhealthy: 'Nicht verfügbar',
     poolUnchecked: 'Nicht geprüft',
+    poolExitIP: 'Ausgangs-IP',
+    poolCheckOne: 'Prüfen',
+    poolActions: 'Aktionen',
     nonstreamKeepalive: 'Keepalive ohne Streaming',
     nonstreamKeepaliveHint:
       'Sendet regelmäßig einen Zeilenumbruch, während eine Anfrage ohne Streaming auf ihr Ergebnis wartet, damit Reverse-Proxys lange Anfragen nicht trennen; Fehler nach 10 Sekunden stehen im Antworttext',
@@ -1123,5 +1268,26 @@ export const settingsMessages = defineMessages({
     generateKey: 'Zufälligen Schlüssel erzeugen',
     cancel: 'Abbrechen',
     dragToReorder: 'Zum Umsortieren ziehen',
+    maxAccountSwitches: 'Max. Kontowechsel ohne Kontingent',
+    maxAccountSwitchesHint:
+      'Maximale Kontowechsel pro Anfrage bei Fehlern außerhalb des Kontingents; leer lassen, um jedes verfügbare Konto einmal zu testen, 0 zum Deaktivieren',
+    maxAccountSwitchesPlaceholder: 'Leer = unbegrenzt',
+    errorMaxAccountSwitches: 'Ganze Zahl ab 0 eingeben oder leer lassen',
+    errorNonNegativeInt: 'Ganze Zahl ab 0 eingeben',
+    errorPositiveInt: 'Ganze Zahl größer als 0 eingeben',
+    maxQuotaSwitches: 'Max. Kontowechsel bei Kontingent',
+    maxQuotaSwitchesHint:
+      'Maximale Kontowechsel pro Anfrage bei erschöpftem Kontingent (429); Unbegrenzt probiert alle übrigen Konten, 0 deaktiviert den Wechsel, darüber wird der letzte Upstream-Fehler zurückgegeben',
+    quotaSwitchesOff: 'Unbegrenzt',
+    customOption: 'Benutzerdefiniert',
+    unitTimes: 'Mal',
+    accountSwitchInterval: 'Mindestabstand beim Wechsel',
+    accountSwitchIntervalHint:
+      'Mindestwartezeit in Sekunden ab dem vorherigen Fehlschlag vor dem Wechsel zum nächsten Konto innerhalb einer Anfrage; Aus ohne Wartezeit, bei erneutem Versuch auf demselben Konto keine Wartezeit',
+    firstEventTimeout: 'Timeout bis zum ersten Ereignis',
+    firstEventTimeoutHint:
+      'Höchstdauer je Versuch ab Kontozuweisung bis zum ersten Upstream-Ereignis vor Abbruch und Kontowechsel; zählt zur Grenze ohne Kontingent, sperrt das Konto nicht und schließt Hintergrundanfragen aus',
+    firstEventTimeoutHedgeWarn:
+      'Ist das Timeout nicht größer als die Wartezeit der Ersatzanfrage, wird gewechselt, bevor sie starten kann',
   },
 })

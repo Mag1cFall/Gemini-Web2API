@@ -152,7 +152,7 @@ func toolResultContent(ctx context.Context, raw json.RawMessage, client *gemini.
 	return string(raw), nil, nil
 }
 
-var markdownImagePattern = regexp.MustCompile(`!\[[^\r\n]*\]\((data:image/[A-Za-z0-9.+-]+;base64,[A-Za-z0-9+/_=-]+)\)`)
+var markdownImagePattern = regexp.MustCompile(`!\[[^\r\n]*\]\((data:image/[A-Za-z0-9.+-]+(?:;[A-Za-z0-9=._-]+)*;base64,[A-Za-z0-9+/_=-]+)\)`)
 
 func decodeMarkdownImages(ctx context.Context, text string, client *gemini.Client) (string, []gemini.FileData, error) {
 	matches := markdownImagePattern.FindAllStringSubmatchIndex(text, -1)
@@ -221,7 +221,7 @@ func decodeImagePart(ctx context.Context, part map[string]json.RawMessage, clien
 		if !ok {
 			return "", nil, fmt.Errorf("图片 data URL 缺少数据")
 		}
-		source.MediaType = strings.TrimSuffix(mime, ";base64")
+		source.MediaType, _, _ = strings.Cut(mime, ";")
 		source.Data = data
 	}
 	if mimeType, data, ok := splitDataURL(source.Data); ok {
@@ -235,7 +235,7 @@ func decodeImagePart(ctx context.Context, part map[string]json.RawMessage, clien
 	if err != nil {
 		return "", nil, fmt.Errorf("图片 base64 解码失败: %w", err)
 	}
-	filename := fmt.Sprintf("image_%d%s", time.Now().UnixNano(), mimeTypeToExt(source.MediaType))
+	filename := fmt.Sprintf("image_%d%s", time.Now().UnixNano(), mimeTypeToExt(cmp.Or(source.MediaType, http.DetectContentType(data))))
 	return "[Image]", &gemini.FileData{Data: data, FileName: filename, MimeType: source.MediaType}, nil
 }
 
@@ -295,7 +295,7 @@ func decodeFilePart(ctx context.Context, part map[string]json.RawMessage, client
 			return "", nil, fmt.Errorf("下载远程文件失败: %w", err)
 		}
 		if filename == "" {
-			filename = fmt.Sprintf("file_%d%s", time.Now().UnixNano(), mimeTypeToExt(source.MediaType))
+			filename = fmt.Sprintf("file_%d%s", time.Now().UnixNano(), mimeTypeToExt(cmp.Or(source.MediaType, http.DetectContentType(data))))
 		}
 		return "[File]", &gemini.FileData{Data: data, FileName: filename, MimeType: source.MediaType}, nil
 	}
@@ -313,7 +313,7 @@ func decodeFilePart(ctx context.Context, part map[string]json.RawMessage, client
 		if !ok {
 			return "", nil, fmt.Errorf("文件 data URL 缺少数据")
 		}
-		source.MediaType = strings.TrimSuffix(metadata, ";base64")
+		source.MediaType, _, _ = strings.Cut(metadata, ";")
 		source.Data = data
 	}
 	data, err := decodeBase64(source.Data)
@@ -321,7 +321,7 @@ func decodeFilePart(ctx context.Context, part map[string]json.RawMessage, client
 		return "", nil, fmt.Errorf("文件 base64 解码失败: %w", err)
 	}
 	if filename == "" {
-		filename = fmt.Sprintf("file_%d%s", time.Now().UnixNano(), mimeTypeToExt(source.MediaType))
+		filename = fmt.Sprintf("file_%d%s", time.Now().UnixNano(), mimeTypeToExt(cmp.Or(source.MediaType, http.DetectContentType(data))))
 	}
 	return "[File]", &gemini.FileData{Data: data, FileName: filename, MimeType: source.MediaType}, nil
 }

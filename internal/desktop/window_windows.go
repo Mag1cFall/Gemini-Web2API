@@ -5,6 +5,7 @@ package desktop
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -38,16 +39,24 @@ type windowInit struct {
 
 // windowCommand 是主进程发往窗口子进程的控制指令
 type windowCommand struct {
-	Cmd string `json:"cmd"`
+	Cmd  string `json:"cmd"`
+	Path string `json:"path,omitempty"`
 }
 
 // windowEvent 是窗口子进程经标准输出上报给主进程的事件
 type windowEvent struct {
 	Event     string           `json:"event"`
 	Value     string           `json:"value,omitempty"`
+	Error     string           `json:"error,omitempty"`
 	Bounds    application.Rect `json:"bounds,omitempty"`
 	Maxed     bool             `json:"maxed,omitempty"`
 	Minimised bool             `json:"minimised,omitempty"`
+}
+
+// pickResult 是窗口子进程返回的目录选择结果
+type pickResult struct {
+	path string
+	err  string
 }
 
 // windowHost 管理 Windows 上的独立窗口子进程与关联的作业对象
@@ -59,14 +68,62 @@ type windowHost struct {
 
 // windowProcess 是运行中的独立窗口子进程及其标准输入控制通道
 type windowProcess struct {
-	cmd      *exec.Cmd
-	pid      int
-	showCh   chan struct{}
-	quitCh   chan struct{}
-	quitOnce sync.Once
-	done     chan struct{}
-	closing  atomic.Bool
-	quitting atomic.Bool
+	cmd        *exec.Cmd
+	pid        int
+	showCh     chan struct{}
+	pickCh     chan string
+	pickMu     sync.Mutex
+	pickWaiter chan pickResult
+	quitCh     chan struct{}
+	quitOnce   sync.Once
+	done       chan struct{}
+	closing    atomic.Bool
+	quitting   atomic.Bool
+	diagMu     sync.Mutex
+	exitReason string
+	stderrTail []string
+}
+
+// setExitReason 记录子进程上报的首个退出原因
+func (p *windowProcess) setExitReason(reason string) {
+	if reason == "" {
+		return
+	}
+	p.diagMu.Lock()
+	if p.exitReason == "" {
+		p.exitReason = reason
+	}
+	p.diagMu.Unlock()
+}
+
+// reason 返回子进程上报的退出原因
+func (p *windowProcess) reason() string {
+	p.diagMu.Lock()
+	defer p.diagMu.Unlock()
+	return p.exitReason
+}
+
+// addStderr 保留最近若干行非正常启停的子进程标准错误供异常退出时记入日志
+func (p *windowProcess) addStderr(line string) {
+	if isBenignWindowStderr(line) {
+		return
+	}
+	const maxLines = 6
+	p.diagMu.Lock()
+	if len(p.stderrTail) >= maxLines {
+		copy(p.stderrTail, p.stderrTail[1:])
+		p.stderrTail[maxLines-1] = strings.TrimSpace(line)
+	} else {
+		p.stderrTail = append(p.stderrTail, strings.TrimSpace(line))
+	}
+	p.diagMu.Unlock()
+}
+
+// stderrSummary 返回合并后的子进程诊断输出摘要
+func (p *windowProcess) stderrSummary() string {
+	p.diagMu.Lock()
+	defer p.diagMu.Unlock()
+	return strings.Join(p.stderrTail, " | ")
 }
 
 // requestShow 非阻塞请求窗口子进程显示并聚焦
@@ -102,6 +159,11 @@ func (s *shell) showWindow() {
 		select {
 		case <-child.done:
 		case <-time.After(5 * time.Second):
+			child.requestQuit()
+			if child.cmd.Process != nil {
+				_ = child.cmd.Process.Kill()
+			}
+			<-child.done
 		}
 		s.mu.Lock()
 		child = s.windows.child
@@ -141,7 +203,7 @@ func (s *shell) startWindowLocked() {
 	}
 
 	cmd := exec.Command(exe, "--"+WindowFlag)
-	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_NO_WINDOW}
+	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_NO_WINDOW | windows.CREATE_NEW_PROCESS_GROUP}
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		logging.Error(logging.SourceService, "创建桌面窗口输入管道失败", "错误", err)
@@ -156,17 +218,22 @@ func (s *shell) startWindowLocked() {
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
 		_ = stdin.Close()
+		_ = stdout.Close()
 		logging.Error(logging.SourceService, "创建桌面窗口错误管道失败", "错误", err)
 		return
 	}
 	if err := cmd.Start(); err != nil {
 		_ = stdin.Close()
+		_ = stdout.Close()
+		_ = stderr.Close()
 		logging.Error(logging.SourceService, "启动桌面窗口进程失败", "错误", err)
 		return
 	}
 	s.windows.assignJob(cmd.Process.Pid)
 	if _, err := stdin.Write(append(initLine, '\n')); err != nil {
 		_ = stdin.Close()
+		_ = stdout.Close()
+		_ = stderr.Close()
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
 		logging.Error(logging.SourceService, "发送桌面窗口配置失败", "错误", err)
@@ -178,6 +245,7 @@ func (s *shell) startWindowLocked() {
 		cmd:    cmd,
 		pid:    cmd.Process.Pid,
 		showCh: make(chan struct{}, 1),
+		pickCh: make(chan string, 1),
 		quitCh: make(chan struct{}),
 		done:   make(chan struct{}),
 	}
@@ -186,7 +254,7 @@ func (s *shell) startWindowLocked() {
 	s.mu.Unlock()
 
 	stopWrite := make(chan struct{})
-	go writeWindowCommands(stdin, child.showCh, child.quitCh, stopWrite)
+	go writeWindowCommands(stdin, child.showCh, child.pickCh, child.quitCh, stopWrite)
 
 	var loggedErr atomic.Bool
 	var pipes sync.WaitGroup
@@ -197,7 +265,7 @@ func (s *shell) startWindowLocked() {
 	}()
 	go func() {
 		defer pipes.Done()
-		readWindowStderr(stderr, &loggedErr)
+		readWindowStderr(stderr, child, &loggedErr)
 	}()
 	go func() {
 		pipes.Wait()
@@ -208,15 +276,13 @@ func (s *shell) startWindowLocked() {
 			s.windows.child = nil
 		}
 		s.mu.Unlock()
-		if waitErr != nil && !child.quitting.Load() && !loggedErr.Load() {
-			logging.Error(logging.SourceService, "桌面窗口异常退出", "错误", waitErr)
-		}
+		logWindowExit(waitErr, child.closing.Load(), child.quitting.Load(), loggedErr.Load(), child.reason(), child.stderrSummary())
 		close(child.done)
 	}()
 }
 
 // writeWindowCommands 串行把控制指令写入窗口子进程的标准输入并在退出时关闭写端
-func writeWindowCommands(stdin io.WriteCloser, showCh <-chan struct{}, quitCh, stopCh <-chan struct{}) {
+func writeWindowCommands(stdin io.WriteCloser, showCh <-chan struct{}, pickCh <-chan string, quitCh, stopCh <-chan struct{}) {
 	defer stdin.Close()
 	showLine := []byte(`{"cmd":"show"}` + "\n")
 	quitLine := []byte(`{"cmd":"quit"}` + "\n")
@@ -229,6 +295,14 @@ func writeWindowCommands(stdin io.WriteCloser, showCh <-chan struct{}, quitCh, s
 			return
 		case <-showCh:
 			if _, err := stdin.Write(showLine); err != nil {
+				return
+			}
+		case start := <-pickCh:
+			line, err := json.Marshal(windowCommand{Cmd: "pick", Path: start})
+			if err != nil {
+				continue
+			}
+			if _, err := stdin.Write(append(line, '\n')); err != nil {
 				return
 			}
 		}
@@ -252,17 +326,30 @@ func (s *shell) readWindowEvents(stdout io.Reader, child *windowProcess, loggedE
 		case "closing":
 			s.recordWindowState(ev.Bounds, ev.Maxed, ev.Minimised)
 			child.closing.Store(true)
+		case "exit":
+			child.setExitReason(ev.Value)
 		case "error":
 			loggedErr.Store(true)
 			logging.Error(logging.SourceService, "桌面窗口错误", "错误", ev.Value)
 		case "warn":
 			logging.Warn(logging.SourceService, "桌面窗口警告", "内容", ev.Value)
+		case "picked":
+			child.pickMu.Lock()
+			waiter := child.pickWaiter
+			child.pickWaiter = nil
+			child.pickMu.Unlock()
+			if waiter != nil {
+				waiter <- pickResult{path: ev.Value, err: ev.Error}
+			}
 		}
+	}
+	if err := scanner.Err(); err != nil {
+		logging.Warn(logging.SourceService, "读取桌面窗口事件流出错", "错误", err)
 	}
 }
 
-// readWindowStderr 把窗口子进程的标准错误转写到父进程标准错误，并提取 [WebView2 Error] 记入服务日志
-func readWindowStderr(stderr io.Reader, loggedErr *atomic.Bool) {
+// readWindowStderr 把窗口子进程的标准错误转写到父进程标准错误，提取 [WebView2 Error] 记入服务日志并缓存其余诊断行
+func readWindowStderr(stderr io.Reader, child *windowProcess, loggedErr *atomic.Bool) {
 	scanner := bufio.NewScanner(stderr)
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	for scanner.Scan() {
@@ -271,7 +358,12 @@ func readWindowStderr(stderr io.Reader, loggedErr *atomic.Bool) {
 		if _, text, ok := strings.Cut(line, "[WebView2 Error] "); ok {
 			loggedErr.Store(true)
 			logging.Error(logging.SourceService, "桌面窗口错误", "错误", strings.TrimSpace(text))
+			continue
 		}
+		child.addStderr(line)
+	}
+	if err := scanner.Err(); err != nil {
+		logging.Warn(logging.SourceService, "读取桌面窗口错误流出错", "错误", err)
 	}
 }
 
@@ -301,6 +393,43 @@ func (s *shell) handleWindowAction(string) {}
 
 // setBusy 在 Windows 上由窗口子进程本地维护，主进程不直接持有窗口
 func (s *shell) setBusy(bool) {}
+
+// pickPath 在 Windows 上优先交由当前窗口子进程打开依附于主窗口的系统目录选择对话框，无窗口时由主进程直接打开
+func (s *shell) pickPath(start string) (string, error) {
+	s.pickMu.Lock()
+	defer s.pickMu.Unlock()
+	s.mu.Lock()
+	child := s.windows.child
+	s.mu.Unlock()
+	if child == nil || child.closing.Load() || child.quitting.Load() {
+		dialog := s.app.Dialog.OpenFile().
+			CanChooseDirectories(true).
+			CanChooseFiles(false).
+			CanCreateDirectories(true)
+		if start != "" {
+			dialog.SetDirectory(start)
+		}
+		return dialog.PromptForSingleSelection()
+	}
+	res := make(chan pickResult, 1)
+	child.pickMu.Lock()
+	child.pickWaiter = res
+	child.pickMu.Unlock()
+	select {
+	case child.pickCh <- start:
+	case <-child.done:
+		return "", nil
+	}
+	select {
+	case result := <-res:
+		if result.err != "" {
+			return "", errors.New(result.err)
+		}
+		return result.path, nil
+	case <-child.done:
+		return "", nil
+	}
+}
 
 // assignJob 把窗口子进程加入带 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE 的作业对象，确保主进程异常终止时不残留孤儿窗口进程
 func (h *windowHost) assignJob(pid int) {
@@ -333,19 +462,9 @@ func allowSetForegroundWindow(pid int) {
 	_, _, _ = procAllowSetForegroundWindow.Call(uintptr(uint32(pid)))
 }
 
-// RunWindow 作为 Windows 独立窗口子进程运行：从标准输入首行读取配置并创建 WebviewWindow，关闭窗口或父进程退出时结束本进程
+// RunWindow 作为 Windows 独立窗口子进程运行：从标准输入首行读取配置并创建 WebviewWindow，关闭窗口或父进程退出时上报退出原因并结束本进程
 func RunWindow() error {
 	log.SetOutput(os.Stderr)
-	scanner := bufio.NewScanner(os.Stdin)
-	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-	if !scanner.Scan() {
-		return nil
-	}
-	var initCfg windowInit
-	if err := json.Unmarshal(scanner.Bytes(), &initCfg); err != nil {
-		return nil
-	}
-
 	var outMu sync.Mutex
 	send := func(ev windowEvent) {
 		data, err := json.Marshal(ev)
@@ -356,22 +475,40 @@ func RunWindow() error {
 		_, _ = os.Stdout.Write(append(data, '\n'))
 		outMu.Unlock()
 	}
+	var exitOnce sync.Once
+	sendExit := func(reason string) {
+		exitOnce.Do(func() { send(windowEvent{Event: "exit", Value: reason}) })
+	}
+
+	scanner := bufio.NewScanner(os.Stdin)
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	if !scanner.Scan() {
+		sendExit("stdin_eof_init")
+		return nil
+	}
+	var initCfg windowInit
+	if err := json.Unmarshal(scanner.Bytes(), &initCfg); err != nil {
+		sendExit("invalid_init")
+		return nil
+	}
 
 	var (
-		mu          sync.Mutex
-		window      *application.WebviewWindow
-		started     bool
-		pendingShow bool
-		busy        bool
-		closing     bool
-		forceQuit   bool
-		exiting     bool
+		mu           sync.Mutex
+		window       *application.WebviewWindow
+		webviewReady bool
+		pendingShow  bool
+		busy         bool
+		closing      bool
+		forceQuit    bool
+		quitReason   string
+		exiting      bool
 	)
 
 	app := application.New(application.Options{
-		Name:    initCfg.Title,
-		Icon:    icon,
-		Windows: windowWindowsOptions(initCfg.DataDir),
+		Name:                        initCfg.Title,
+		Icon:                        icon,
+		DisableDefaultSignalHandler: true,
+		Windows:                     windowWindowsOptions(initCfg.DataDir),
 		RawMessageHandler: func(_ application.Window, message string, _ *application.OriginInfo) {
 			if action, ok := strings.CutPrefix(message, windowPrefix); ok && windowActions[action] != nil {
 				mu.Lock()
@@ -403,10 +540,47 @@ func RunWindow() error {
 	window = w
 	mu.Unlock()
 
+	markWebviewReady := func(*application.WindowEvent) {
+		mu.Lock()
+		if webviewReady {
+			mu.Unlock()
+			return
+		}
+		webviewReady = true
+		showNow := pendingShow && !exiting
+		pendingShow = false
+		target := window
+		mu.Unlock()
+		if showNow && target != nil {
+			go func() {
+				target.Show()
+				target.UnMinimise()
+				target.Focus()
+			}()
+		}
+	}
+	w.OnWindowEvent(events.Windows.WindowShow, markWebviewReady)
+	w.OnWindowEvent(events.Windows.WebViewNavigationCompleted, markWebviewReady)
+
+	scheduleAppQuit := func() {
+		go func() {
+			time.Sleep(100 * time.Millisecond)
+			go func() {
+				time.Sleep(2500 * time.Millisecond)
+				os.Exit(0)
+			}()
+			app.Quit()
+		}()
+	}
+
 	w.RegisterHook(events.Common.WindowClosing, func(event *application.WindowEvent) {
 		maxed, minimised, bounds := w.IsMaximised(), w.IsMinimised(), w.Bounds()
 		mu.Lock()
 		keep := !forceQuit && busy
+		reason := "window_closed"
+		if forceQuit && quitReason != "" {
+			reason = quitReason
+		}
 		if keep {
 			closing = true
 		} else {
@@ -420,32 +594,37 @@ func RunWindow() error {
 			return
 		}
 		send(windowEvent{Event: "closing", Bounds: bounds, Maxed: maxed, Minimised: minimised})
+		sendExit(reason)
+		scheduleAppQuit()
 	})
 
-	app.Event.OnApplicationEvent(events.Common.ApplicationStarted, func(*application.ApplicationEvent) {
+	quitApp := func(reason string) {
 		mu.Lock()
-		started = true
-		showNow := pendingShow && !exiting
-		pendingShow = false
+		if exiting {
+			mu.Unlock()
+			return
+		}
+		forceQuit = true
+		quitReason = reason
+		ready := webviewReady
 		target := window
 		mu.Unlock()
-		if showNow && target != nil {
-			go func() {
-				target.Show()
-				target.UnMinimise()
-				target.Focus()
-			}()
-		}
-	})
-
-	quitApp := func() {
-		mu.Lock()
-		forceQuit = true
-		ready := started
-		mu.Unlock()
 		if !ready {
+			sendExit(reason + "_before_ready")
 			os.Exit(0)
 		}
+		if target != nil {
+			maxed, minimised, bounds := target.IsMaximised(), target.IsMinimised(), target.Bounds()
+			send(windowEvent{Event: "state", Bounds: bounds, Maxed: maxed, Minimised: minimised})
+			sendExit(reason)
+			go func() {
+				time.Sleep(2500 * time.Millisecond)
+				os.Exit(0)
+			}()
+			target.Close()
+			return
+		}
+		sendExit(reason)
 		go func() {
 			time.Sleep(2500 * time.Millisecond)
 			os.Exit(0)
@@ -463,7 +642,7 @@ func RunWindow() error {
 			case "show":
 				mu.Lock()
 				gone := exiting
-				ready := started
+				ready := webviewReady
 				if !gone {
 					closing = false
 					if !ready {
@@ -477,13 +656,47 @@ func RunWindow() error {
 					target.UnMinimise()
 					target.Focus()
 				}
+			case "pick":
+				path := cmd.Path
+				mu.Lock()
+				target := window
+				gone := exiting
+				mu.Unlock()
+				if gone {
+					send(windowEvent{Event: "picked"})
+					continue
+				}
+				go func() {
+					dialog := app.Dialog.OpenFile().
+						CanChooseDirectories(true).
+						CanChooseFiles(false).
+						CanCreateDirectories(true)
+					if path != "" {
+						dialog.SetDirectory(path)
+					}
+					if target != nil {
+						dialog.AttachToWindow(target)
+					}
+					picked, err := dialog.PromptForSingleSelection()
+					if err != nil {
+						send(windowEvent{Event: "picked", Error: err.Error()})
+						return
+					}
+					send(windowEvent{Event: "picked", Value: picked})
+				}()
 			case "quit":
-				quitApp()
+				quitApp("parent_quit")
 				return
 			}
 		}
-		quitApp()
+		quitApp("stdin_eof")
 	}()
 
-	return app.Run()
+	err := app.Run()
+	if err != nil {
+		send(windowEvent{Event: "error", Value: err.Error()})
+		return err
+	}
+	sendExit("run_return")
+	return nil
 }

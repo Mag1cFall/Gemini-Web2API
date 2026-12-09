@@ -10,12 +10,14 @@ import (
 	"github.com/Mag1cFall/Gemini-Web2API/internal/auth"
 )
 
-// parseCookies 解析 Cookie Header、浏览器扩展导出的 JSON、Netscape cookies.txt 或开发者工具 Cookie 表格，只保留 google.com 及其子域的 Cookie
+// parseCookies 解析 Cookie Header、开发者工具 Copy as cURL 的命令、浏览器扩展导出的 JSON、Netscape cookies.txt 或开发者工具 Cookie 表格，只保留 google.com 及其子域的 Cookie
 func parseCookies(input string) ([]auth.StateCookie, error) {
 	text := strings.TrimSpace(strings.TrimPrefix(input, string(rune(0xFEFF))))
 	var cookies []auth.StateCookie
 	var err error
 	switch {
+	case isCurlCommand(text):
+		cookies, err = parseCookieHeader(curlCookie(text))
 	case strings.HasPrefix(text, "[") || strings.HasPrefix(text, "{"):
 		cookies, err = parseCookieJSON(text)
 	case strings.Contains(text, "\t"):
@@ -36,6 +38,20 @@ func parseCookies(input string) ([]auth.StateCookie, error) {
 		}
 	}
 	return cookies, nil
+}
+
+// HasDeviceBoundCookie 报告 Cookie 文本中是否包含设备绑定会话标记 __Secure-1PSIDRTS
+func HasDeviceBoundCookie(input string) bool {
+	cookies, err := parseCookies(input)
+	if err != nil {
+		return false
+	}
+	for _, cookie := range cookies {
+		if cookie.Name == "__Secure-1PSIDRTS" {
+			return true
+		}
+	}
+	return false
 }
 
 // parseCookieHeader 解析 Cookie Header，分号与换行都分隔 Cookie，跳过空项与空值项；OSID、__Secure-OSID 与 __Host- 前缀的 Cookie 归 gemini.google.com，其余归 .google.com

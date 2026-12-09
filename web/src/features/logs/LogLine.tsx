@@ -1,4 +1,4 @@
-import { memo } from 'react'
+import { memo, type MouseEvent, useRef, useState } from 'react'
 
 import type { LogRow } from '@/features/logs/filter'
 import { timeFormat } from '@/features/logs/format'
@@ -35,31 +35,62 @@ function LogTime({ time, dated }: { time: string; dated: boolean }) {
   )
 }
 
-// LogLine 渲染一行日志或请求卡片，行的最新事件、事件数与筛选的账号不变时不重新渲染；dated 为真时时间带上日期
+// LogLine 渲染一行日志或请求卡片，请求卡片整行可点击展开，拖选文字与点击详情正文不触发切换；dated 为真时时间带上日期
 export const LogLine = memo(
   function LogLine({
     row,
     account,
     dated = false,
+    onExpand,
   }: {
     row: LogRow
     account: string
     dated?: boolean
+    onExpand?: (element: HTMLElement) => void
   }) {
     const level = row.entry.level
+    const isCard = row.entry.request !== undefined
+    const [open, setOpen] = useState(false)
+    const [rendered, setRendered] = useState(false)
+    const rowRef = useRef<HTMLDivElement>(null)
+    const toggle = () => {
+      const next = !open
+      setOpen(next)
+      if (next) {
+        setRendered(true)
+        if (rowRef.current) onExpand?.(rowRef.current)
+      }
+    }
+    const onClick = (event: MouseEvent<HTMLDivElement>) => {
+      if (!isCard) return
+      if (window.getSelection()?.toString()) return
+      const target = event.target as HTMLElement | null
+      if (target?.closest('a, button, input, select, textarea, [data-card-body]')) return
+      toggle()
+    }
     return (
+      // eslint-disable-next-line jsx-a11y/click-events-have-key-events, jsx-a11y/no-static-element-interactions
       <div
+        ref={rowRef}
+        onClick={isCard ? onClick : undefined}
         className={
           'grid grid-cols-[auto_auto_minmax(0,1fr)] items-baseline gap-x-4 border-b border-l-2 border-b-border py-2 pr-5 pl-[18px] text-base select-text ' +
-          levelClass[level]
+          levelClass[level] +
+          (isCard ? ' cursor-pointer hover:bg-hover/40' : '')
         }
       >
         <LogTime time={row.events[0]?.time ?? row.entry.time} dated={dated} />
         <span className={'w-[44px] font-mono text-sm font-semibold ' + levelText[level]}>
           {level}
         </span>
-        {row.entry.request ? (
-          <RequestLogCard row={row} account={account} />
+        {isCard ? (
+          <RequestLogCard
+            row={row}
+            account={account}
+            open={open}
+            rendered={rendered}
+            onToggle={toggle}
+          />
         ) : (
           <LogMessage
             source={row.entry.source}
@@ -74,5 +105,6 @@ export const LogLine = memo(
     prev.row.entry === next.row.entry &&
     prev.row.events.length === next.row.events.length &&
     prev.account === next.account &&
-    prev.dated === next.dated,
+    prev.dated === next.dated &&
+    prev.onExpand === next.onExpand,
 )

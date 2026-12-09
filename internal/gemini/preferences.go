@@ -19,7 +19,7 @@ var preferenceFields = []int{
 	133, 136, 137, 138, 139, 140, 141, 145, 146, 147, 148, 152, 154, 155, 158, 160, 161, 162, 163, 165, 166, 171, 174, 175,
 	176, 177, 178, 179, 180, 181, 182, 183, 184, 185, 187, 188, 189, 191, 192, 193, 194, 195, 197, 198, 199, 200, 201, 202,
 	203, 204, 205, 206, 207, 210, 211, 215, 217, 221, 222, 223, 228, 232, 233, 234, 235, 236, 238, 239, 244, 245, 247, 248,
-	249, 250, 251, 252, 254, 255, 259, 260, 261, 265, 266, 270, 272, 280, 287, 291, 293, 296, 297, 301,
+	249, 250, 251, 252, 254, 255, 256, 257, 259, 260, 261, 265, 266, 270, 272, 280, 287, 291, 293, 296, 297, 301, 312, 315, 316, 317, 318, 319, 320,
 }
 
 const (
@@ -85,11 +85,16 @@ func (p Preferences) Bool(number int) bool {
 
 // fetchPreferences 以官网首页的字段列表读取账号偏好
 func (c *Client) fetchPreferences(ctx context.Context, bootstrap Bootstrap) (Preferences, error) {
+	return c.fetchPreferencesWithID(ctx, bootstrap, 0)
+}
+
+// fetchPreferencesWithID 同 fetchPreferences，使用预先分配的 _reqid
+func (c *Client) fetchPreferencesWithID(ctx context.Context, bootstrap Bootstrap, reqID int64) (Preferences, error) {
 	request, err := json.Marshal([]any{nil, preferenceFields})
 	if err != nil {
 		return nil, err
 	}
-	payload, err := c.batchExecute(ctx, bootstrap, batchRequest{rpcID: preferencesRPC, payload: string(request), sourcePath: "/app", language: bootstrap.Language, extension: "[]"})
+	payload, err := c.batchExecute(ctx, bootstrap, batchRequest{rpcID: preferencesRPC, payload: string(request), sourcePath: "/app", language: bootstrap.Language, extension: "[]", reqID: reqID})
 	if err != nil {
 		return nil, err
 	}

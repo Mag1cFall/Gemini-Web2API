@@ -1,7 +1,7 @@
 import type { Attempt, FinishedState, RequestProtocol } from '@/features/requests/types'
 
 // UsageDimension 是用量可筛选与堆叠的维度
-export type UsageDimension = 'model' | 'account' | 'protocol' | 'state'
+export type UsageDimension = 'model' | 'account' | 'api_key' | 'protocol' | 'state'
 
 // UsageGroupDimension 是用量分项的维度，比筛选维度多出 HTTP 状态码
 export type UsageGroupDimension = UsageDimension | 'status'
@@ -84,6 +84,7 @@ export interface UsageReport {
   groups: Record<UsageGroupDimension, UsageGroup[]>
   pairs: UsagePair[]
   options: Record<UsageDimension, string[] | null>
+  api_key_labels?: Record<string, string>
 }
 
 // UsageRecord 对应 internal/requestdb 的 UsageRecord，是一条已结束请求的账本记录，time 为完成时间
@@ -97,6 +98,8 @@ export interface UsageRecord {
   provider_model: string
   thinking: string
   account: string
+  api_key: string
+  api_key_label?: string
   status: number
   state: FinishedState
   duration_ms: number

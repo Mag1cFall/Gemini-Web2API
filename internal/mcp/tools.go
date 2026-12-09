@@ -106,10 +106,13 @@ var toolList = []tool{
 	},
 	{
 		name: "start_deep_research", title: "Start Deep Research", selectsModel: true, feature: gemini.FeatureDeepResearch,
-		description: "Start a Gemini Deep Research report. It browses many sources and takes several minutes or longer; poll get_deep_research with the returned id.",
-		properties:  gin.H{"query": gin.H{"type": "string", "description": "The research topic or question."}},
-		required:    []string{"query"},
-		call:        startResearch,
+		description: "Start a Gemini Deep Research report. It browses many sources and takes several minutes or longer; poll get_deep_research with the returned id, or pass a progressToken to wait for the report with progress notifications.",
+		properties: gin.H{
+			"query":            gin.H{"type": "string", "description": "The research topic or question."},
+			"reasoning_effort": gin.H{"type": "string", "enum": []string{"low", "medium", "high"}, "description": "Thinking intensity for the research model."},
+		},
+		required: []string{"query"},
+		call:     startResearch,
 	},
 	{
 		name: "get_deep_research", title: "Get Deep Research", readOnly: true,
@@ -142,7 +145,7 @@ func (s *server) tools() []gin.H {
 		if item.selectsModel {
 			var models []string
 			for _, model := range catalog {
-				if model.Feature == item.feature && model.AliasOf == "" && model.Gem == "" {
+				if model.Feature == item.feature && model.AliasOf == "" && model.Gem == "" && !(item.feature == gemini.FeatureVideo && model.FormatOption != 0) {
 					models = append(models, model.ID)
 				}
 			}
@@ -167,7 +170,7 @@ func (s *server) model(args arguments, feature gemini.Feature) (string, error) {
 		return model, nil
 	}
 	for _, model := range adapter.Catalog(s.pool) {
-		if model.Feature == feature && model.AliasOf == "" && (feature != 0 || model.Default) {
+		if model.Feature == feature && model.FormatOption == 0 && model.AliasOf == "" && (feature != 0 || model.Default) {
 			return model.ID, nil
 		}
 	}
@@ -289,6 +292,7 @@ func imagePart(value string) (gin.H, error) {
 		if !found || !isBase64 {
 			return nil, fmt.Errorf("image URL must be a base64 data: URL or an http(s) URL")
 		}
+		mimeType, _, _ = strings.Cut(mimeType, ";")
 		return gin.H{"inlineData": gin.H{"mimeType": mimeType, "data": data}}, nil
 	}
 	parsed, err := url.Parse(value)
@@ -422,8 +426,12 @@ func startResearch(s *server, c *gin.Context, args arguments) gin.H {
 	if err != nil {
 		return toolError("%v", err)
 	}
+	body := gin.H{"model": model, "input": query, "background": true, "store": true}
+	if effort := args.str("reasoning_effort"); effort != "" {
+		body["reasoning"] = gin.H{"effort": effort}
+	}
 	var research map[string]any
-	if err := s.call(c, http.MethodPost, "/v1/responses", gin.H{"model": model, "input": query, "background": true, "store": true}, &research); err != nil {
+	if err := s.call(c, http.MethodPost, "/v1/responses", body, &research); err != nil {
 		return toolError("Deep Research failed to start: %v", err)
 	}
 	return researchResult(research)

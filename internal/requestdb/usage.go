@@ -28,6 +28,7 @@ type entry struct {
 	model           string
 	account         string
 	protocol        string
+	apiKey          string
 	state           string
 	status          int
 	requests        int64
@@ -48,7 +49,7 @@ type entry struct {
 func rowEntry(info *logging.RequestInfo) *entry {
 	at, usage := finishedAt(info).UnixMilli(), usageOf(info)
 	value := &entry{
-		time: at, model: info.Model, account: info.Account, protocol: info.Protocol, state: info.State, status: info.Status,
+		time: at, model: info.Model, account: info.Account, protocol: info.Protocol, apiKey: info.APIKey, state: info.State, status: info.Status,
 		requests: 1, inputTokens: int64(usage.InputTokens), reasoningTokens: int64(usage.ReasoningTokens),
 		replyTokens: int64(usage.ReplyTokens), totalTokens: int64(usage.TotalTokens), durationMS: info.DurationMS,
 		queueMS: info.QueueMS, duration: single(info.DurationMS), lastTime: at,
@@ -89,6 +90,8 @@ func (value *entry) dimension(name string) string {
 		return value.model
 	case "account":
 		return value.account
+	case "api_key":
+		return value.apiKey
 	case "protocol":
 		return value.protocol
 	case "state":
@@ -304,7 +307,7 @@ func (store *Store) scan(ctx context.Context, part segment, filters UsageFilters
 	table, column := part.source.table()
 	value := &entry{}
 	if part.source != fromRequests {
-		rows, err := store.reads.QueryContext(ctx, `SELECT start, model, account, protocol, state, status, requests,
+		rows, err := store.reads.QueryContext(ctx, `SELECT start, model, account, protocol, api_key, state, status, requests,
  input_tokens, reasoning_tokens, reply_tokens, total_tokens, duration_ms, first_event_ms, first_events, queue_ms,
  duration_hist, first_event_hist, last_time FROM `+table+` WHERE `+column+` >= ? AND `+column+` < ?`+clause, args...)
 		if err != nil {
@@ -312,7 +315,7 @@ func (store *Store) scan(ctx context.Context, part segment, filters UsageFilters
 		}
 		var durations, firstEvents []byte
 		for rows.Next() {
-			if err := rows.Scan(&value.time, &value.model, &value.account, &value.protocol, &value.state,
+			if err := rows.Scan(&value.time, &value.model, &value.account, &value.protocol, &value.apiKey, &value.state,
 				&value.status, &value.requests, &value.inputTokens, &value.reasoningTokens, &value.replyTokens, &value.totalTokens,
 				&value.durationMS, &value.firstEventMS, &value.firstEvents, &value.queueMS, &durations, &firstEvents,
 				&value.lastTime); err != nil {
@@ -328,7 +331,7 @@ func (store *Store) scan(ctx context.Context, part segment, filters UsageFilters
 		}
 		return errors.Join(rows.Err(), rows.Close())
 	}
-	rows, err := store.reads.QueryContext(ctx, `SELECT time, model, account, protocol, state, status,
+	rows, err := store.reads.QueryContext(ctx, `SELECT time, model, account, protocol, api_key, state, status,
  duration_ms, first_event_ms, queue_ms, input_tokens, reasoning_tokens, reply_tokens, total_tokens
  FROM requests WHERE time >= ? AND time < ?`+clause, args...)
 	if err != nil {
@@ -337,7 +340,7 @@ func (store *Store) scan(ctx context.Context, part segment, filters UsageFilters
 	var duration, firstEvent [1]bucketCount
 	value.requests = 1
 	for rows.Next() {
-		if err := rows.Scan(&value.time, &value.model, &value.account, &value.protocol, &value.state, &value.status,
+		if err := rows.Scan(&value.time, &value.model, &value.account, &value.protocol, &value.apiKey, &value.state, &value.status,
 			&value.durationMS, &value.firstEventMS, &value.queueMS, &value.inputTokens, &value.reasoningTokens, &value.replyTokens,
 			&value.totalTokens); err != nil {
 			return errors.Join(err, rows.Close())
@@ -505,6 +508,11 @@ func (store *Store) Usage(ctx context.Context, query UsageQuery) (UsageReport, e
 		at := time.UnixMilli(latest.Int64).UTC()
 		report.LatestAt = &at
 	}
+	if labels, err := store.apiKeyLabels(ctx); err != nil {
+		return UsageReport{}, err
+	} else if len(labels) > 0 {
+		report.APIKeyLabels = labels
+	}
 	if clause, _ := filterSQL(query.Filters); clause != "" {
 		options, err := store.options(ctx, segments)
 		if err != nil {
@@ -518,6 +526,23 @@ func (store *Store) Usage(ctx context.Context, query UsageQuery) (UsageReport, e
 		report.Options[dimension] = optionValues(groups[dimension])
 	}
 	return report, nil
+}
+
+// apiKeyLabels 读取账本中已记录的 API key 不可逆标识到显示掩码的映射
+func (store *Store) apiKeyLabels(ctx context.Context) (map[string]string, error) {
+	rows, err := store.reads.QueryContext(ctx, `SELECT id, mask FROM api_keys`)
+	if err != nil {
+		return nil, err
+	}
+	labels := map[string]string{}
+	for rows.Next() {
+		var id, mask string
+		if err := rows.Scan(&id, &mask); err != nil {
+			return nil, errors.Join(err, rows.Close())
+		}
+		labels[id] = mask
+	}
+	return labels, errors.Join(rows.Err(), rows.Close())
 }
 
 // rankGroups 按请求数降序、取值升序排列维度分项

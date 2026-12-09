@@ -21,7 +21,7 @@ import (
 const modelRecoveryWindow = time.Minute
 
 // errCatalogNotReady 是没有任何账号已就绪或已读取模型目录时的错误
-var errCatalogNotReady = &gemini.ProtocolError{HTTPStatus: http.StatusServiceUnavailable, Message: "账号与访客会话的模型目录尚未就绪，请稍后重试"}
+var errCatalogNotReady = &gemini.ProtocolError{HTTPStatus: http.StatusServiceUnavailable, Message: "No model catalog is ready yet: accounts and the guest session are still loading"}
 
 // hiddenModelError 在模型被设置在公开 API 中关闭时返回 403 错误，未关闭时返回 nil
 func hiddenModelError(pool *balancer.AccountPool, modelName string) error {
@@ -48,31 +48,44 @@ func hiddenModelError(pool *balancer.AccountPool, modelName string) error {
 	return nil
 }
 
-// modelKnown 判断模型能否识别：已在设置中关闭的模型为 403；没有任何模型目录时为 503；已读取的目录都没有该模型时，有账号尚未读取目录为 503 并写明其状态，只有更高订阅层级才有该模型时为 403，否则为 404
-func modelKnown(pool *balancer.AccountPool, modelName string) error {
+// modelKnown 判断模型能否识别：已在设置中关闭的模型为 403；请求账号范围与模型绑定无交集时为 403；没有任何模型目录时为 503；已读取的目录都没有该模型时，有账号尚未读取目录为 503 并写明其状态，只有更高订阅层级才有该模型时为 403，否则为 404
+func modelKnown(ctx context.Context, pool *balancer.AccountPool, modelName string) error {
 	if err := hiddenModelError(pool, modelName); err != nil {
 		return err
 	}
-	availability := pool.ModelAvailability(context.Background(), config.MapModel(modelName))
+	availability := pool.ModelAvailability(ctx, config.MapModel(modelName))
 	if availability.Known {
 		return nil
+	}
+	if !availability.Catalog && availability.Scoped == 0 {
+		keyScope := pool.ModelAvailability(ctx, "")
+		if keyScope.Scoped > 0 {
+			return &gemini.ProtocolError{HTTPStatus: http.StatusForbidden, Message: fmt.Sprintf("模型 %q 绑定的账号不在当前请求的可用账号范围内", modelName)}
+		}
+		if len(keyScope.Pending) > 0 {
+			keyScope.Known = false
+			return catalogError(modelName, keyScope, "")
+		}
+		return errCatalogNotReady
 	}
 	if !availability.Catalog || len(availability.Pending) > 0 {
 		return catalogError(modelName, availability, "")
 	}
-	if err := tierError(pool, modelName); err != nil {
+	if err := tierError(ctx, pool, modelName); err != nil {
 		return err
 	}
-	return &gemini.ProtocolError{HTTPStatus: http.StatusNotFound, Message: modelNotFoundMessage(pool, modelName)}
+	return &gemini.ProtocolError{HTTPStatus: http.StatusNotFound, Message: modelNotFoundMessage(ctx, pool, modelName)}
 }
 
-// tierError 返回模型只在更高订阅层级可用时的 403 错误：某账号目录中该模型为上锁的升级项，或它只出现在其他层级账号最近一次读取的目录中；都不是时返回 nil
-func tierError(pool *balancer.AccountPool, modelName string) error {
+// tierError 返回模型只在更高订阅层级可用时的 403 错误：请求范围内账号目录中该模型为上锁的升级项，或它只出现在请求范围外其他层级账号最近一次读取的目录中；都不是时返回 nil
+func tierError(ctx context.Context, pool *balancer.AccountPool, modelName string) error {
 	id := gemini.CanonicalModelID(config.MapModel(modelName))
 	catalogs := gemini.AccountCatalogs()
 	counts := make(map[string]int)
-	for _, account := range pool.Status().Accounts {
-		if catalog, ok := catalogs[account.AccountID]; ok {
+	scoped := make(map[string]bool)
+	for _, account := range pool.CatalogAccountsFor(ctx) {
+		scoped[account.ID] = true
+		if catalog, ok := catalogs[account.ID]; ok {
 			counts[cmp.Or(catalog.Tier, "guest")]++
 		}
 	}
@@ -85,7 +98,12 @@ func tierError(pool *balancer.AccountPool, modelName string) error {
 	for _, account := range slices.Sorted(maps.Keys(catalogs)) {
 		catalog := catalogs[account]
 		tier := cmp.Or(catalog.Tier, "guest")
-		locked = locked || slices.Contains(catalog.Locked, id)
+		if scoped[account] {
+			locked = locked || slices.Contains(catalog.Locked, id)
+		}
+		if _, sameTier := counts[tier]; sameTier {
+			continue
+		}
 		if slices.ContainsFunc(catalog.Entries, func(entry gemini.CatalogEntry) bool { return entry.ID == id }) && !slices.Contains(required, tier) {
 			required = append(required, tier)
 		}
@@ -107,27 +125,38 @@ func catalogError(modelName string, availability balancer.ModelAvailability, not
 	case !availability.Catalog:
 		return errCatalogNotReady
 	case len(availability.Pending) > 0:
-		return &gemini.ProtocolError{HTTPStatus: http.StatusServiceUnavailable, Message: fmt.Sprintf("模型 %q 不在已读取的模型目录中，尚未读取模型目录的账号：%s", modelName, strings.Join(availability.Pending, "；"))}
+		return &gemini.ProtocolError{HTTPStatus: http.StatusServiceUnavailable, Message: fmt.Sprintf("Model %q is not in the model catalogs read so far; %s not loaded the catalog yet (%s)", modelName, accountCount(len(availability.Pending), "has", "have"), strings.Join(slices.Compact(slices.Sorted(slices.Values(availability.PendingStates))), ", "))}
 	}
 	return &gemini.ProtocolError{HTTPStatus: http.StatusNotFound, Message: notFound}
 }
 
-// cooldownError 是支持该模型的账号全部冷却时的 429 错误
-func cooldownError(modelName string, wait time.Duration, reasons []string) error {
-	message := fmt.Sprintf("模型 %q 的账号都在冷却，%s 后恢复", modelName, wait.Round(time.Second))
-	if len(reasons) > 0 {
-		message += "：" + strings.Join(reasons, "；")
+// accountCount 返回“n account(s) <动词>”的英文短语，single 与 plural 为单复数动词
+func accountCount(n int, single string, plural string) string {
+	if n == 1 {
+		return "1 account " + single
 	}
-	return &gemini.ProtocolError{HTTPStatus: http.StatusTooManyRequests, Message: message}
+	return fmt.Sprintf("%d accounts %s", n, plural)
 }
 
-// noAccountError 返回没有账号可用时的错误：全部冷却时为带恢复时间的 429，否则为可重试的 503
-func noAccountError(ctx context.Context, pool *balancer.AccountPool, modelName string) error {
-	recoverAt := pool.RetryAfter(ctx, modelName)
-	if recoverAt.IsZero() {
-		return &gemini.ProtocolError{HTTPStatus: http.StatusServiceUnavailable, Message: "没有可用账号", Retryable: true}
+// withCauses 在 message 末尾以括号列出公开原因
+func withCauses(message string, causes []string) string {
+	if len(causes) == 0 {
+		return message
 	}
-	return cooldownError(modelName, time.Until(recoverAt), pool.ModelAvailability(ctx, modelName).Reasons)
+	return message + " (" + strings.Join(causes, "; ") + ")"
+}
+
+// cooldownError 是支持该模型的账号全部冷却时的 429 错误，恢复时间只由 Retry-After 与消息末尾的重试秒数给出
+func cooldownError(modelName string, causes []string) error {
+	return &gemini.ProtocolError{HTTPStatus: http.StatusTooManyRequests, Message: withCauses(fmt.Sprintf("Rate limit exceeded: every Gemini Web account that serves model %q is cooling down", modelName), causes)}
+}
+
+// noAccountError 返回没有账号可用时的错误：全部冷却时为 429，否则为可重试的 503
+func noAccountError(ctx context.Context, pool *balancer.AccountPool, modelName string) error {
+	if pool.RetryAfter(ctx, modelName).IsZero() {
+		return &gemini.ProtocolError{HTTPStatus: http.StatusServiceUnavailable, Message: "No Gemini Web account is available", Retryable: true}
+	}
+	return cooldownError(modelName, pool.ModelAvailability(ctx, modelName).Causes)
 }
 
 // awaitModel 判断模型能否调度：已在设置中关闭或识别失败按 modelKnown，支持该模型的账号都未就绪时为 503 并列出原因，全部冷却时最早恢复的账号在 modelRecoveryWindow 内恢复则等待，否则为 429
@@ -143,18 +172,18 @@ func awaitModel(c *gin.Context, pool *balancer.AccountPool, modelName string) er
 		case availability.Ready:
 			return nil
 		case !availability.Catalog || !availability.Known:
-			if err := modelKnown(pool, modelName); err != nil {
+			if err := modelKnown(c.Request.Context(), pool, modelName); err != nil {
 				return err
 			}
 			return catalogError(modelName, availability, fmt.Sprintf("模型 %q 不在当前 API key 绑定账号的模型目录中", modelName))
 		}
 		recoverAt := pool.RetryAfter(c.Request.Context(), modelID)
 		if recoverAt.IsZero() {
-			return &gemini.ProtocolError{HTTPStatus: http.StatusServiceUnavailable, Message: fmt.Sprintf("模型 %q 暂无可用账号：%s", modelName, strings.Join(availability.Reasons, "；"))}
+			return &gemini.ProtocolError{HTTPStatus: http.StatusServiceUnavailable, Message: withCauses(fmt.Sprintf("No Gemini Web account can serve model %q right now", modelName), availability.Causes)}
 		}
 		wait := time.Until(recoverAt)
 		if wait > modelRecoveryWindow {
-			return cooldownError(modelName, wait, availability.Reasons)
+			return cooldownError(modelName, availability.Causes)
 		}
 		timer := time.NewTimer(wait)
 		select {

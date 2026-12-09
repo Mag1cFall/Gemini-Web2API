@@ -22,14 +22,14 @@ const PredefinedGemsSelector = "predefined-gems"
 
 // Defaults 是 .env 全部配置项的默认值写法，与默认值相同的项不写入 .env
 var Defaults = map[string]string{
-	"LISTEN_ADDR": "127.0.0.1:8007", "GEMINI_AUTH_STATES": "auth", "PROXY_API_KEY": "", "PROXY": "",
+	"LISTEN_ADDR": "127.0.0.1:8007", "OPEN_UI": "", "GEMINI_AUTH_STATES": "auth", "PROXY_API_KEY": "", "PROXY": "",
 	"ACCOUNT_COOLDOWN": "2m", "SESSION_TTL": "30m", "INIT_TIMEOUT": "20s", "MODEL_MAPPING": "", "HIDDEN_MODELS": "gemini-canvas,gemini-guided-learning," + PredefinedGemsSelector,
 	"GEMINI_SAVE_HISTORY": "false", "GEMINI_CONTINUE_SESSION": "false",
 	"LOG_LEVEL": "info", "LOG_FORMAT": "text", "REQUEST_BODY_LOG": "false", "LOG_FILE": "true", "LOG_MAX_TOTAL_MB": "500",
 	"PER_ACCOUNT_CONCURRENCY": "1", "ROUTING_STRATEGY": "round-robin", "ADMIN_AUTH_ENABLED": "false", "ADMIN_USERNAME": "admin",
-	"ADMIN_PASSWORD": "", "API_KEY_ACCOUNTS": "", "FIRST_EVENT_HEDGE": "auto", "FIRST_EVENT_HEDGE_MODELS": "gemini-4-carbon",
+	"ADMIN_PASSWORD": "", "API_KEY_ACCOUNTS": "", "FIRST_EVENT_HEDGE": "off", "FIRST_EVENT_HEDGE_MODELS": "gemini-4-carbon", "FIRST_EVENT_TIMEOUT": "off",
 	"NONSTREAM_KEEPALIVE": "true", "FAKE_STREAM": "false",
-	"ACCOUNT_ORDER": "", "MODEL_ACCOUNTS": "",
+	"ACCOUNT_ORDER": "", "MODEL_ACCOUNTS": "", "MAX_ACCOUNT_SWITCHES": "", "MAX_QUOTA_SWITCHES": "off", "ACCOUNT_SWITCH_INTERVAL": "off",
 }
 
 // InvalidValue 是加载时取值无效、改用默认值的配置项，含 API key 的 API_KEY_ACCOUNTS 不记 Value
@@ -41,7 +41,9 @@ type InvalidValue struct {
 
 // Config 保存服务启动所需的全部配置
 type Config struct {
-	ListenAddress   string
+	ListenAddress string
+	// OpenUI 控制命令行版启动后是否用系统浏览器打开管理页，nil 表示沿用默认（无启动参数时打开）
+	OpenUI          *bool
 	AuthStatePaths  []string
 	ProxyAPIKey     string
 	ProxyURL        string
@@ -82,6 +84,14 @@ type Config struct {
 	FirstEventHedge string
 	// FirstEventHedgeModels 是发起首事件备用请求的模型 ID
 	FirstEventHedgeModels []string
+	// FirstEventTimeout 是单次尝试等待首个上游事件的最长时间：off 或正整数秒
+	FirstEventTimeout string
+	// MaxAccountSwitches 是非额度失败时一个请求最多换账号的次数，-1 表示每个可用账号各试一次
+	MaxAccountSwitches int
+	// MaxQuotaSwitches 是额度用尽时一个请求最多换账号的次数：off 表示不限，0 表示不换号，正整数为上限
+	MaxQuotaSwitches string
+	// AccountSwitchInterval 是同一请求内换号前的最短等待间隔：off 或正整数秒
+	AccountSwitchInterval string
 	// Invalid 是加载时取值无效、改用默认值启动的配置项
 	Invalid []InvalidValue
 	// Locked 是由进程环境变量（env）或启动参数（flag）决定、设置页不能修改的配置项
@@ -133,10 +143,18 @@ func Load() Config {
 		return normalized
 	}
 	cfg.ListenAddress = value("LISTEN_ADDR")
+	if rawOpenUI := value("OPEN_UI"); rawOpenUI != "" {
+		parsed, _ := strconv.ParseBool(rawOpenUI)
+		cfg.OpenUI = &parsed
+	}
 	cfg.LogLevel = value("LOG_LEVEL")
 	cfg.LogFormat = value("LOG_FORMAT")
 	cfg.RoutingStrategy = value("ROUTING_STRATEGY")
 	cfg.FirstEventHedge = value("FIRST_EVENT_HEDGE")
+	cfg.FirstEventTimeout = value("FIRST_EVENT_TIMEOUT")
+	cfg.MaxAccountSwitches = ParseAccountSwitches(value("MAX_ACCOUNT_SWITCHES"))
+	cfg.MaxQuotaSwitches = value("MAX_QUOTA_SWITCHES")
+	cfg.AccountSwitchInterval = value("ACCOUNT_SWITCH_INTERVAL")
 	for key, target := range map[string]*bool{
 		"GEMINI_SAVE_HISTORY": &cfg.SaveHistory, "GEMINI_CONTINUE_SESSION": &cfg.ContinueSession, "REQUEST_BODY_LOG": &cfg.RequestBodyLog,
 		"ADMIN_AUTH_ENABLED": &cfg.AdminAuthEnabled, "LOG_FILE": &cfg.LogFile,
@@ -284,6 +302,14 @@ func Validate(key string, value string) (string, error) {
 		if _, _, err := net.SplitHostPort(value); err != nil {
 			return "", errors.New("必须是 主机:端口")
 		}
+	case "OPEN_UI":
+		if value != "" {
+			parsed, err := strconv.ParseBool(value)
+			if err != nil {
+				return "", errors.New("必须是 true 或 false")
+			}
+			return strconv.FormatBool(parsed), nil
+		}
 	case "GEMINI_SAVE_HISTORY", "GEMINI_CONTINUE_SESSION", "REQUEST_BODY_LOG", "ADMIN_AUTH_ENABLED", "LOG_FILE", "NONSTREAM_KEEPALIVE", "FAKE_STREAM":
 		if _, err := strconv.ParseBool(value); err != nil {
 			return "", errors.New("必须是 true 或 false")
@@ -315,13 +341,64 @@ func Validate(key string, value string) (string, error) {
 		if value != "round-robin" && value != "fill-first" {
 			return "", errors.New("取 round-robin 或 fill-first")
 		}
+	case "MAX_ACCOUNT_SWITCHES":
+		if number, err := strconv.Atoi(value); value != "" && (err != nil || number < 0) {
+			return "", errors.New("必须是不小于 0 的整数，留空时每个可用账号各试一次")
+		}
+	case "MAX_QUOTA_SWITCHES":
+		value = strings.ToLower(value)
+		if number, err := strconv.Atoi(value); value != "off" && (err != nil || number < 0) {
+			return "", errors.New("取 off、0 或正整数")
+		}
 	case "FIRST_EVENT_HEDGE":
 		value = strings.ToLower(value)
 		if seconds, err := strconv.Atoi(value); value != "off" && value != "auto" && (err != nil || seconds < 1) {
 			return "", errors.New("取 off、auto 或正整数秒")
 		}
+	case "FIRST_EVENT_TIMEOUT", "ACCOUNT_SWITCH_INTERVAL":
+		value = strings.ToLower(value)
+		if seconds, err := strconv.Atoi(value); value != "off" && (err != nil || seconds < 1) {
+			return "", errors.New("取 off 或正整数秒")
+		}
 	}
 	return value, nil
+}
+
+// ParseOptionalSeconds 把 off 或正整数秒配置项转为时长，off 或空值为 0
+func ParseOptionalSeconds(value string) time.Duration {
+	if seconds, err := strconv.Atoi(strings.TrimSpace(value)); err == nil && seconds > 0 {
+		return time.Duration(seconds) * time.Second
+	}
+	return 0
+}
+
+// ParseQuotaSwitches 把 MAX_QUOTA_SWITCHES 的规范写法转为次数，off 或空值为 -1
+func ParseQuotaSwitches(value string) int {
+	if value == "" || strings.EqualFold(strings.TrimSpace(value), "off") {
+		return -1
+	}
+	number, err := strconv.Atoi(strings.TrimSpace(value))
+	if err != nil || number < 0 {
+		return -1
+	}
+	return number
+}
+
+// ParseAccountSwitches 把 MAX_ACCOUNT_SWITCHES 的规范写法转为次数，空值为 -1
+func ParseAccountSwitches(value string) int {
+	if value == "" {
+		return -1
+	}
+	number, _ := strconv.Atoi(value)
+	return number
+}
+
+// FormatAccountSwitches 把换号次数写成 MAX_ACCOUNT_SWITCHES 的规范写法，-1 为空值
+func FormatAccountSwitches(limit int) string {
+	if limit < 0 {
+		return ""
+	}
+	return strconv.Itoa(limit)
 }
 
 // FormatModelMapping 按别名排序输出 MODEL_MAPPING 格式的映射

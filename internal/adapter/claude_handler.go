@@ -358,7 +358,7 @@ func ClaudeCountTokensHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 			return
 		}
 		bindScope(c, pool, request.Model)
-		if err := modelKnown(pool, request.Model); err != nil {
+		if err := modelKnown(c.Request.Context(), pool, request.Model); err != nil {
 			writeClaudeError(c, upstreamStatus(err), claudeUpstreamType(err), err.Error())
 			return
 		}
