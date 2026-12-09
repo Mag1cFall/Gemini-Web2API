@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/wailsapp/wails/v3/pkg/application"
 	"github.com/wailsapp/wails/v3/pkg/events"
@@ -30,10 +31,14 @@ type Options struct {
 	Title string
 	// DataDir 是 WebView 数据目录
 	DataDir string
+	// StatePath 是窗口位置、大小与最大化状态的持久化文件，为空时不落盘
+	StatePath string
 	// Hidden 为 true 时启动后只显示托盘
 	Hidden bool
 	// Serve 在取得单实例锁后运行服务，直到 ctx 取消；开始监听后以管理端地址调用 ready
 	Serve func(ctx context.Context, ready func(url string)) error
+	// AccountCounts 返回当前就绪账号数与总账号数，供托盘提示展示，为 nil 时不展示计数
+	AccountCounts func() (ready, total int)
 }
 
 // HiddenFlag 是开机启动附带的启动参数名，cmd 解析到它时设置 Options.Hidden
@@ -109,7 +114,9 @@ type shell struct {
 	webview bool
 	tray    *tray
 	// opening 串行化主窗口的创建与关闭
-	opening      sync.Mutex
+	opening sync.Mutex
+	// pickMu 串行化系统目录选择对话框，避免重复弹出多个原生窗口
+	pickMu       sync.Mutex
 	mu           sync.Mutex
 	bounds       application.Rect
 	maxed        bool
@@ -127,6 +134,10 @@ func Run(options Options) error {
 		return err
 	}
 	s := &shell{options: options, dataDir: dataDir, page: &url.URL{}, webview: true}
+	if state, ok := loadWindowState(options.StatePath); ok {
+		s.bounds = application.Rect{X: state.X, Y: state.Y, Width: state.Width, Height: state.Height}
+		s.maxed = state.Maxed
+	}
 	activeShell.Store(s)
 	defer activeShell.CompareAndSwap(s, nil)
 	s.app = application.New(application.Options{
@@ -202,6 +213,9 @@ func (s *shell) serve(ready func(address string) error) error {
 		if err := ready(address); err != nil {
 			return err
 		}
+		if s.options.AccountCounts != nil {
+			go s.watchTrayCounts(ctx)
+		}
 	case <-finished:
 	}
 	s.app.Event.OnApplicationEvent(events.Common.ApplicationStarted, func(*application.ApplicationEvent) {
@@ -224,6 +238,25 @@ func (s *shell) serve(ready func(address string) error) error {
 	cancel()
 	<-finished
 	return errors.Join(err, served)
+}
+
+// watchTrayCounts 定时读取账号池的就绪与总账号数并更新托盘提示，直到 ctx 取消
+func (s *shell) watchTrayCounts(ctx context.Context) {
+	update := func() {
+		ready, total := s.options.AccountCounts()
+		s.tray.setCounts(ready, total)
+	}
+	update()
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			update()
+		}
+	}
 }
 
 // quit 先关闭独立窗口子进程再退出桌面应用，供托盘菜单“退出”调用
@@ -282,14 +315,23 @@ func (s *shell) show() {
 	s.showWindow()
 }
 
-// recordWindowState 记下窗口关闭或隐藏前的位置、大小与最大化状态，最小化或最大化时不覆盖正常尺寸
+// recordWindowState 记下窗口关闭或隐藏前的位置、大小与最大化状态并持久化，最小化或最大化时不覆盖正常尺寸
 func (s *shell) recordWindowState(bounds application.Rect, maxed, minimised bool) {
 	s.mu.Lock()
 	s.maxed = maxed
 	if !maxed && !minimised && bounds.Width > 0 && bounds.Height > 0 {
 		s.bounds = bounds
 	}
+	state := windowState{
+		X:      s.bounds.X,
+		Y:      s.bounds.Y,
+		Width:  s.bounds.Width,
+		Height: s.bounds.Height,
+		Maxed:  s.maxed,
+	}
+	statePath := s.options.StatePath
 	s.mu.Unlock()
+	_ = saveWindowState(statePath, state)
 }
 
 // currentPage 返回管理端首页地址的快照，供托盘动作在任意 goroutine 安全读取
@@ -300,9 +342,12 @@ func (s *shell) currentPage() *url.URL {
 	return page
 }
 
-// windowWindowsOptions 返回承载 WebView2 的窗口进程的 Windows 配置
+// windowWindowsOptions 返回承载 WebView2 的窗口进程的 Windows 配置，禁用关窗自动 PostQuitMessage 以在窗口销毁后再退出
 func windowWindowsOptions(dataDir string) application.WindowsOptions {
-	return application.WindowsOptions{WebviewUserDataPath: dataDir}
+	return application.WindowsOptions{
+		WebviewUserDataPath:           dataDir,
+		DisableQuitOnLastWindowClosed: true,
+	}
 }
 
 // newWebviewWindow 按给定标题、地址、几何与最大化状态创建管理端窗口并注册页面脚本与最大化通知
@@ -314,8 +359,8 @@ func newWebviewWindow(app *application.App, title, targetURL string, bounds appl
 		Mac:              application.MacWindow{TitleBar: application.MacTitleBarHiddenInset, InvisibleTitleBarHeight: 48},
 		Width:            1280,
 		Height:           800,
-		MinWidth:         960,
-		MinHeight:        600,
+		MinWidth:         minWindowWidth,
+		MinHeight:        minWindowHeight,
 		BackgroundColour: application.NewRGB(0xf0, 0xf5, 0xf8),
 		Linux:            application.LinuxWindow{WebviewGpuPolicy: application.WebviewGpuPolicyNever},
 		// WebView2CompositionHosting 让页面报告的标题栏与窗口按钮参与 Windows 命中测试，悬停最大化按钮时系统显示贴靠布局
@@ -396,6 +441,15 @@ func openBrowser(app *application.App, target string) {
 	if err := app.Browser.OpenURL(link.String()); err != nil {
 		showError(app, err)
 	}
+}
+
+// PickPath 弹出系统目录选择对话框，用户取消时返回空字符串，仅桌面壳运行时可用
+func PickPath(start string) (string, error) {
+	s := activeShell.Load()
+	if s == nil {
+		return "", errors.New("桌面窗口未运行")
+	}
+	return s.pickPath(start)
 }
 
 // showError 用原生对话框按界面语言显示错误，关闭对话框后返回

@@ -20,7 +20,7 @@ import { useMessages } from '@/lib/i18n'
 import { useNow } from '@/lib/time'
 
 // tabs 是分项排行的维度
-const tabs: UsageGroupDimension[] = ['account', 'model', 'protocol', 'state', 'status']
+const tabs: UsageGroupDimension[] = ['account', 'model', 'api_key', 'protocol', 'state', 'status']
 
 // isTab 判断本地保存的排行维度是否有效
 function isTab(value: unknown): value is UsageGroupDimension {
@@ -55,17 +55,21 @@ function sortValue(label: string, stats: UsageStats, column: SortKey): number | 
 // RankingTable 是按维度分项的用量排行，账号与模型行可展开组合明细，行尾按钮把取值加入筛选
 export function RankingTable({
   report,
+  showApiKey,
   onFilter,
   onStatus,
 }: {
   report: UsageReport
+  showApiKey: boolean
   onFilter: (dimension: UsageDimension, value: string) => void
   onStatus: (status: string) => void
 }) {
   const m = useMessages(usageMessages)
   const f = useUsageFormat()
   const now = useNow(30_000)
-  const [tab, setTab] = usePreference<UsageGroupDimension>('rankingTab', 'account', isTab)
+  const [storedTab, setTab] = usePreference<UsageGroupDimension>('rankingTab', 'account', isTab)
+  const visibleTabs = showApiKey ? tabs : tabs.filter((item) => item !== 'api_key')
+  const tab: UsageGroupDimension = !showApiKey && storedTab === 'api_key' ? 'account' : storedTab
   const [sort, setSort] = useState<{ key: SortKey; descending: boolean }>({
     key: 'requests',
     descending: true,
@@ -83,8 +87,8 @@ export function RankingTable({
   ]
   const total = Math.max(report.totals.requests, 1)
   const rows = [...report.groups[tab]].sort((a, b) => {
-    const left = sortValue(f.label(tab, a.key), a, sort.key)
-    const right = sortValue(f.label(tab, b.key), b, sort.key)
+    const left = sortValue(f.label(tab, a.key, report.api_key_labels), a, sort.key)
+    const right = sortValue(f.label(tab, b.key, report.api_key_labels), b, sort.key)
     const order = left < right ? -1 : left > right ? 1 : 0
     return sort.descending ? -order : order
   })
@@ -143,7 +147,7 @@ export function RankingTable({
         <div className="flex flex-wrap items-center gap-3 border-b border-border px-5 py-3">
           <h2 className="mr-auto text-md font-semibold">{m.ranking}</h2>
           <TabsList aria-label={m.ranking}>
-            {tabs.map((item) => (
+            {visibleTabs.map((item) => (
               <TabsTrigger key={item} value={item} className="h-control-sm text-sm">
                 {f.dimensionLabels[item]}
                 <span className="font-normal text-foreground-muted tabular-nums">
@@ -201,32 +205,52 @@ export function RankingTable({
             </thead>
             <tbody>
               {rows.map((row) => {
-                const label = f.label(tab, row.key)
+                const label = f.label(tab, row.key, report.api_key_labels)
                 const breakdown = children(row.key)
                 const open = expanded.includes(row.key)
+                const expandable = breakdown.length > 0
+                const toggleRow = () => {
+                  setExpanded(
+                    open ? expanded.filter((item) => item !== row.key) : [...expanded, row.key],
+                  )
+                }
                 return [
-                  <tr key={row.key} className="hover:bg-hover">
+                  <tr
+                    key={row.key}
+                    className={'hover:bg-hover ' + (expandable ? 'cursor-pointer' : '')}
+                    onClick={
+                      expandable
+                        ? (event) => {
+                            if (window.getSelection()?.toString()) return
+                            if (
+                              event.target instanceof Element &&
+                              event.target.closest('button, a, input, [role="button"]')
+                            ) {
+                              return
+                            }
+                            toggleRow()
+                          }
+                        : undefined
+                    }
+                  >
                     <Td className="max-w-[288px]">
                       <div className="flex items-center gap-1">
-                        {breakdown.length > 0 ? (
+                        {expandable ? (
                           <Button
                             variant="ghost"
                             size="icon"
                             aria-expanded={open}
                             aria-label={open ? m.hideBreakdown : m.showBreakdown}
                             className="size-6 shrink-0"
-                            onClick={() => {
-                              setExpanded(
-                                open
-                                  ? expanded.filter((item) => item !== row.key)
-                                  : [...expanded, row.key],
-                              )
-                            }}
+                            onClick={toggleRow}
                           >
                             <ChevronRight
                               size={14}
                               aria-hidden
-                              className={open ? 'rotate-90' : ''}
+                              className={
+                                'transition-transform duration-(--duration-base) ' +
+                                (open ? 'rotate-90' : '')
+                              }
                             />
                           </Button>
                         ) : (

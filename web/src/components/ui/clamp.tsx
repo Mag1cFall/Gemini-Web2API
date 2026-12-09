@@ -16,8 +16,16 @@ const clampMessages = defineMessages({
 // clampListLimit 是折叠列表收起时列出的项数
 const clampListLimit = 3
 
-// ClampText 默认只显示前三行的高度，超出时在下方给出展开与收起，收起时随宽度变化重新判断是否超出
-export function ClampText({ className, children }: { className?: string; children: ReactNode }) {
+// ClampText 默认只显示前三行的高度，可通过 lines 限制为两行，超出时在下方给出展开与收起，收起时随宽度变化重新判断是否超出
+export function ClampText({
+  className,
+  lines = 3,
+  children,
+}: {
+  className?: string
+  lines?: 2 | 3
+  children: ReactNode
+}) {
   const m = useMessages(clampMessages)
   const text = useRef<HTMLDivElement>(null)
   const [open, setOpen] = useState(false)
@@ -35,9 +43,10 @@ export function ClampText({ className, children }: { className?: string; childre
       observer.disconnect()
     }
   }, [children, open])
+  const limit = lines === 2 ? 'max-h-[2lh] overflow-hidden ' : 'max-h-[3lh] overflow-hidden '
   return (
     <div className="min-w-0">
-      <div ref={text} className={(open ? '' : 'max-h-[3lh] overflow-hidden ') + (className ?? '')}>
+      <div ref={text} className={(open ? '' : limit) + (className ?? '')}>
         {children}
       </div>
       {(overflow || open) && (

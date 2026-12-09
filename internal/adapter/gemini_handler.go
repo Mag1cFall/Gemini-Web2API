@@ -151,7 +151,7 @@ func GeminiRouterHandler(pool *balancer.AccountPool, store *requestdb.Store) gin
 			request.Contents = []GeminiContent{{Role: "user", Parts: request.SystemInstruction.Parts}}
 			request.SystemInstruction = nil
 		}
-		if err := modelKnown(pool, model); err != nil {
+		if err := modelKnown(c.Request.Context(), pool, model); err != nil {
 			writeGeminiError(c, upstreamStatus(err), geminiUpstreamStatus(err), err.Error())
 			return
 		}
@@ -1115,6 +1115,7 @@ func mimeTypeToExt(mimeType string) string {
 	}
 }
 
+// splitDataURL 拆出 base64 data URL 的 MIME 类型与数据，MIME 不含 charset 等参数
 func splitDataURL(value string) (string, string, bool) {
 	if !strings.HasPrefix(value, "data:") {
 		return "", "", false
@@ -1127,5 +1128,6 @@ func splitDataURL(value string) (string, string, bool) {
 	if mimeType == metadata {
 		return "", "", false
 	}
+	mimeType, _, _ = strings.Cut(mimeType, ";")
 	return mimeType, data, true
 }

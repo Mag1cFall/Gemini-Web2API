@@ -1,7 +1,7 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import { Trash } from 'lucide-react'
-import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react'
+import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useSearchParams } from 'react-router'
 
 import { logsKey } from '@/app/events'
@@ -56,19 +56,45 @@ function LiveLogs({ toolbar }: { toolbar: ReactNode }) {
   )
   const [autoScroll, setAutoScroll] = useState(true)
   const output = useRef<HTMLDivElement>(null)
+  const lastScrollTop = useRef(0)
+  const suppressScrollUntil = useRef(0)
   const virtualizer = useVirtualizer({
     count: filtered.length,
     getScrollElement: () => output.current,
     estimateSize: () => 41,
+    initialOffset: () => (autoScroll ? filtered.length * 41 : 0),
     getItemKey: (index) => filtered[index]?.key ?? index,
-    overscan: 12,
+    overscan: 8,
   })
   const totalSize = virtualizer.getTotalSize()
 
   useEffect(() => {
     const node = output.current
-    if (autoScroll && node) node.scrollTop = node.scrollHeight
+    if (!autoScroll || !node) return
+    suppressScrollUntil.current = Date.now() + 120
+    node.scrollTop = node.scrollHeight
+    lastScrollTop.current = node.scrollTop
   }, [autoScroll, filtered.length, totalSize])
+
+  // handleCardExpand 在展开卡片后若详情超出视口底部，则平滑滚入视野且不关闭自动滚动
+  const handleCardExpand = useCallback((cardEl: HTMLElement) => {
+    const reveal = () => {
+      const container = output.current
+      if (!container || !cardEl.isConnected) return
+      const cRect = container.getBoundingClientRect()
+      const eRect = cardEl.getBoundingClientRect()
+      if (eRect.bottom > cRect.bottom) {
+        const maxDown = Math.max(0, eRect.top - cRect.top)
+        const delta = Math.min(eRect.bottom - cRect.bottom + 8, maxDown)
+        if (delta > 0) {
+          suppressScrollUntil.current = Date.now() + 400
+          container.scrollBy({ top: delta, behavior: 'smooth' })
+        }
+      }
+    }
+    requestAnimationFrame(reveal)
+    setTimeout(reveal, 220)
+  }, [])
 
   // clear 立即隐藏当前全部日志并提示可撤销，提示关闭前没有撤销时清空服务端中点击时最新一条及以前的日志
   const clear = () => {
@@ -109,12 +135,16 @@ function LiveLogs({ toolbar }: { toolbar: ReactNode }) {
     patchSearchParams(setParams, next)
   }
 
-  // followScroll 在日志区离开末尾时停止跟随，回到末尾时恢复跟随
+  // followScroll 仅在用户向上滚离末尾时停止跟随，卡片展开增高不关闭自动滚动；回到末尾时恢复跟随
   const followScroll = () => {
     const node = output.current
     if (!node) return
-    const distance = node.scrollHeight - node.scrollTop - node.clientHeight
-    if (autoScroll && distance > 40) setAutoScroll(false)
+    const top = node.scrollTop
+    const scrolledUp = top < lastScrollTop.current - 1
+    lastScrollTop.current = top
+    if (Date.now() < suppressScrollUntil.current) return
+    const distance = node.scrollHeight - top - node.clientHeight
+    if (autoScroll && scrolledUp && distance > 40) setAutoScroll(false)
     else if (!autoScroll && distance <= 10) setAutoScroll(true)
   }
 
@@ -194,6 +224,8 @@ function LiveLogs({ toolbar }: { toolbar: ReactNode }) {
             <div className="relative w-full" style={{ height: totalSize }}>
               {virtualizer.getVirtualItems().map((item) => {
                 const row = filtered[item.index]
+                const dpr = window.devicePixelRatio || 1
+                const top = Math.round(item.start * dpr) / dpr
                 return (
                   row && (
                     <div
@@ -201,9 +233,9 @@ function LiveLogs({ toolbar }: { toolbar: ReactNode }) {
                       data-index={item.index}
                       ref={virtualizer.measureElement}
                       className="absolute top-0 left-0 w-full"
-                      style={{ transform: `translateY(${String(item.start)}px)` }}
+                      style={{ transform: `translateY(${String(top)}px)` }}
                     >
-                      <LogLine row={row} account={filter.source} />
+                      <LogLine row={row} account={filter.source} onExpand={handleCardExpand} />
                     </div>
                   )
                 )

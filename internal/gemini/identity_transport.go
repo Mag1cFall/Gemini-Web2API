@@ -4,8 +4,10 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	fhttp "github.com/Mag1cFall/fhttp"
@@ -40,11 +42,45 @@ func chromeStreamPriority(priority string) http2.PriorityParam {
 	return http2.PriorityParam{Exclusive: true, Weight: chromeWeights[urgency]}
 }
 
+// atomicCookieJar 将可替换的 CookieJar 封装为并发安全的固定指针，避免续签替换时与并发请求读写 http.Client.Jar 竞争
+type atomicCookieJar struct {
+	current atomic.Pointer[http.CookieJar]
+}
+
+func newAtomicCookieJar(jar http.CookieJar) *atomicCookieJar {
+	wrapped := &atomicCookieJar{}
+	wrapped.swap(jar)
+	return wrapped
+}
+
+func (a *atomicCookieJar) swap(jar http.CookieJar) {
+	if jar == nil {
+		a.current.Store(nil)
+		return
+	}
+	a.current.Store(&jar)
+}
+
+func (a *atomicCookieJar) SetCookies(u *url.URL, cookies []*http.Cookie) {
+	if current := a.current.Load(); current != nil {
+		(*current).SetCookies(u, cookies)
+	}
+}
+
+func (a *atomicCookieJar) Cookies(u *url.URL) []*http.Cookie {
+	if current := a.current.Load(); current != nil {
+		return (*current).Cookies(u)
+	}
+	return nil
+}
+
 // chromeClient 是按 Chrome 网络栈发出请求的客户端：https 请求经 client 的 Chrome HTTP/2 连接池，明文 http 请求与 Chrome 一样以 HTTP/1.1 经内嵌的 tls-client 客户端发出，两者共用 Cookie jar 与代理拨号器，请求连续 idle 没有收发数据时取消
 type chromeClient struct {
 	tls_client.HttpClient
-	client http.Client
-	idle   time.Duration
+	jar            *atomicCookieJar
+	client         http.Client
+	noCookieClient http.Client
+	idle           time.Duration
 }
 
 func (c *chromeClient) Do(req *http.Request) (*http.Response, error) {
@@ -54,12 +90,25 @@ func (c *chromeClient) Do(req *http.Request) (*http.Response, error) {
 	return doIdle(c.client.Do, req, c.idle)
 }
 
+// DoNoCookie 按与账号相同的 Chrome HTTP/2 传输与代理发出请求，不附带 Cookie jar
+func (c *chromeClient) DoNoCookie(req *http.Request) (*http.Response, error) {
+	if req.URL.Scheme == "http" {
+		return doIdle(c.HttpClient.Do, req, c.idle)
+	}
+	return doIdle(c.noCookieClient.Do, req, c.idle)
+}
+
 func (c *chromeClient) CloseIdleConnections() {
 	c.client.CloseIdleConnections()
+	c.noCookieClient.CloseIdleConnections()
 	c.HttpClient.CloseIdleConnections()
 }
 
 func (c *chromeClient) SetCookieJar(jar http.CookieJar) {
+	if c.jar != nil {
+		c.jar.swap(jar)
+		return
+	}
 	c.HttpClient.SetCookieJar(jar)
 	c.client.Jar = jar
 }

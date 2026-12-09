@@ -47,7 +47,7 @@ type server struct {
 	version string
 }
 
-// Handler 返回 /mcp 的处理函数：POST 接收 JSON-RPC 消息或批量消息并以 application/json 应答，只有通知与响应时返回 202，GET 与 DELETE 返回 405（不提供服务端推送流与会话）
+// Handler 返回 /mcp 的处理函数：POST 接收 JSON-RPC 消息或批量消息并以 application/json 应答，带 progressToken 的 Deep Research 工具调用以 text/event-stream 应答并推送进度，只有通知与响应时返回 202，GET 与 DELETE 返回 405（不提供独立的服务端推送流与会话）
 func Handler(api http.Handler, pool *balancer.AccountPool, version string) gin.HandlerFunc {
 	s := &server{api: api, pool: pool, version: version}
 	return func(c *gin.Context) {
@@ -84,6 +84,9 @@ func Handler(api http.Handler, pool *balancer.AccountPool, version string) gin.H
 		var message request
 		if err := json.Unmarshal(body, &message); err != nil {
 			c.JSON(http.StatusBadRequest, response{JSONRPC: "2.0", Error: &rpcError{Code: -32700, Message: "invalid JSON-RPC message"}})
+			return
+		}
+		if s.streamResearch(c, &message) {
 			return
 		}
 		reply := s.dispatch(c, &message)

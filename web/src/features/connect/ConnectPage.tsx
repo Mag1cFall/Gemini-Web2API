@@ -7,8 +7,8 @@ import magpieIcon from '@lobehub/icons-static-svg/icons/magpie.svg'
 import openClawIcon from '@lobehub/icons-static-svg/icons/openclaw-color.svg'
 import opencodeIcon from '@lobehub/icons-static-svg/icons/opencode.svg'
 import sillyTavernIcon from '@lobehub/icons-static-svg/icons/sillytavern.svg'
-import { ChevronDown, CircleAlert, CircleCheck, Terminal } from 'lucide-react'
-import { useState } from 'react'
+import { Bot, ChevronDown, CircleAlert, CircleCheck, ExternalLink, Terminal } from 'lucide-react'
+import { useEffect, useRef, useState } from 'react'
 import { Link, useSearchParams } from 'react-router'
 
 import { appMessages } from '@/app/messages'
@@ -35,12 +35,17 @@ import {
   useRoutes,
 } from '@/features/connect/routes'
 import {
+  agentPrompt,
   agyConfig,
   agyEnv,
+  ccSwitchClaude,
+  ccSwitchCodex,
+  ccSwitchOpenClaw,
+  ccSwitchOpenCode,
   cherryHost,
-  cherryTypes,
   claudeEnv,
   claudeSettings,
+  type ClaudeTiers,
   type ClientProtocol,
   clientProtocolNames,
   codexConfig,
@@ -51,7 +56,9 @@ import {
   dshEnv,
   dshPatch,
   dshProtocols,
+  homeFile,
   magpieImport,
+  magpieLink,
   ompEnv,
   ompModels,
   openclawConfig,
@@ -64,7 +71,12 @@ import {
 import { useModels } from '@/features/models/queries'
 import type { Model } from '@/features/models/types'
 import { parseError } from '@/features/playground/protocols'
-import { maskKey, modelsForKey, parseAccountBindings } from '@/features/settings/apiKeys'
+import {
+  maskKey,
+  modelsForKey,
+  parseAccountBindings,
+  splitApiKeys,
+} from '@/features/settings/apiKeys'
 import { useConfig } from '@/features/settings/queries'
 import { appURL, serviceURL } from '@/lib/api'
 import { localizeError } from '@/lib/errorMessages'
@@ -86,11 +98,12 @@ const clients = [
   'cherry-studio',
   'sillytavern',
   'curl',
+  'agent',
 ] as const
 type Client = (typeof clients)[number]
 
-// clientNames 是客户端的显示名
-const clientNames: Record<Client, string> = {
+// clientNames 是客户端的固定显示名（AI Agent 随界面语言翻译）
+const clientNames: Record<Exclude<Client, 'agent'>, string> = {
   'claude-code': 'Claude Code',
   codex: 'Codex',
   opencode: 'OpenCode',
@@ -116,11 +129,13 @@ const clientProtocols: Partial<Record<Client, ClientProtocol[]>> = {
   pi: everyProtocol,
   dsh: dshProtocols,
   'cherry-studio': ['chat', 'responses', 'gemini', 'anthropic'],
+  sillytavern: ['gemini', 'chat'],
 }
 
 // ClientIcon 是客户端标签前的图标，单色图标以遮罩跟随文字颜色
 function ClientIcon({ client }: { client: Client }) {
   if (client === 'curl') return <Terminal size={16} aria-hidden />
+  if (client === 'agent') return <Bot size={16} aria-hidden />
   if (
     client === 'opencode' ||
     client === 'sillytavern' ||
@@ -288,12 +303,14 @@ function ModelSelect({
   value,
   models,
   onChange,
+  fullWidth = false,
 }: {
   id: string
   label: string
   value: string
   models: Model[]
   onChange: (value: string) => void
+  fullWidth?: boolean
 }) {
   return (
     <div className="flex min-w-0 flex-col gap-1">
@@ -306,7 +323,7 @@ function ModelSelect({
         value={value}
         onValueChange={onChange}
         options={models.map((model) => ({ value: model.id, label: model.id }))}
-        className="w-full font-mono sm:w-[256px]"
+        className={fullWidth ? 'w-full font-mono' : 'w-full font-mono sm:w-[256px]'}
       />
     </div>
   )
@@ -327,30 +344,40 @@ function ConnectionTest({ apiKey, models }: { apiKey: string; models: Model[] })
   const [chosen, setChosen] = useState<string>()
   const [testing, setTesting] = useState(false)
   const [results, setResults] = useState<TestResult[]>([])
+  const controllerRef = useRef<AbortController | null>(null)
+  useEffect(
+    () => () => {
+      controllerRef.current?.abort()
+    },
+    [],
+  )
   const model =
     models.find((item) => item.id === chosen) ?? models.find((item) => item.default) ?? models[0]
 
-  // probe 发送一个测试请求并记录结果，read 读取成功响应的说明；连接失败或返回错误时记录原因并返回 false
+  // probe 发送一个测试请求并记录结果，read 读取成功响应的说明；取消时静默结束，连接失败或返回错误时记录原因并返回 false
   const probe = async (
     request: string,
     path: string,
     init: RequestInit,
     read: (response: Response) => Promise<string>,
+    signal: AbortSignal,
   ) => {
     const started = performance.now()
     const finish = (ok: boolean, detail: string) => {
+      if (signal.aborted) return false
       const elapsed = Math.round(performance.now() - started)
       setResults((current) => [...current, { request, ok, detail, elapsed }])
       return ok
     }
     try {
-      const response = await fetch(appURL(path), init)
+      const response = await fetch(appURL(path), { ...init, signal })
       if (!response.ok) {
         const reason = parseError(await response.text()).slice(0, 200)
         return finish(false, `${String(response.status)} ${reason}`.trim())
       }
       return finish(true, await read(response))
     } catch (error) {
+      if (signal.aborted) return false
       return finish(
         false,
         error instanceof TypeError ? localizeError('network', error.message) : String(error),
@@ -358,16 +385,26 @@ function ConnectionTest({ apiKey, models }: { apiKey: string; models: Model[] })
     }
   }
 
-  // run 依次发送两个测试请求，模型列表读取失败时不再发送对话请求
+  // run 依次发送两个测试请求，模型列表读取失败或被用户取消时停止
   const run = async () => {
+    controllerRef.current?.abort()
+    const controller = new AbortController()
+    controllerRef.current = controller
+    const { signal } = controller
     setTesting(true)
     setResults([])
     const headers = { Authorization: 'Bearer ' + apiKey, 'Content-Type': 'application/json' }
-    const listed = await probe('GET /v1/models', '/v1/models', { headers }, async (response) => {
-      const body = (await response.json()) as { data: unknown[] }
-      return fill(m.testModels, { count: body.data.length })
-    })
-    if (listed && model) {
+    const listed = await probe(
+      'GET /v1/models',
+      '/v1/models',
+      { headers },
+      async (response) => {
+        const body = (await response.json()) as { data: unknown[] }
+        return fill(m.testModels, { count: body.data.length })
+      },
+      signal,
+    )
+    if (listed && model && !signal.aborted) {
       await probe(
         'POST /v1/chat/completions',
         '/v1/chat/completions',
@@ -386,8 +423,18 @@ function ConnectionTest({ apiKey, models }: { apiKey: string; models: Model[] })
           const text = body.choices[0]?.message.content?.trim() ?? ''
           return text ? fill(m.testReply, { text: text.slice(0, 200) }) : m.testEmptyReply
         },
+        signal,
       )
     }
+    if (controllerRef.current === controller) {
+      controllerRef.current = null
+      setTesting(false)
+    }
+  }
+
+  const cancel = () => {
+    controllerRef.current?.abort()
+    controllerRef.current = null
     setTesting(false)
   }
 
@@ -421,6 +468,11 @@ function ConnectionTest({ apiKey, models }: { apiKey: string; models: Model[] })
         >
           {m.testRun}
         </Button>
+        {testing && (
+          <Button variant="secondary" onClick={cancel}>
+            {m.testCancel}
+          </Button>
+        )}
       </div>
       {results.length > 0 && (
         <ul
@@ -467,8 +519,15 @@ function ClientConfigs() {
   const client = clients.find((item) => item === params.get('client')) ?? 'claude-code'
   const catalog = useModels()
   const config = useConfig()
-  const keys = (config.data?.proxy_api_key ?? '').split(',').filter(Boolean)
-  const [choice, setChoice] = useState<{ model?: string; small?: string; key?: string }>({})
+  const keys = splitApiKeys(config.data?.proxy_api_key ?? '')
+  const [choice, setChoice] = useState<{
+    model?: string
+    fable?: string
+    opus?: string
+    sonnet?: string
+    haiku?: string
+    key?: string
+  }>({})
   const key = choice.key ?? keys[0] ?? 'gemini-web2api'
   const models = modelsForKey(
     (catalog.data?.models ?? []).filter((model) => !model.tool && !model.hidden),
@@ -487,22 +546,47 @@ function ClientConfigs() {
   const pick = (chosen: string | undefined, preset: string) =>
     (chosen && models.some((item) => item.id === chosen) ? chosen : preset) || fallback
   const model = pick(choice.model, defaultModel)
+  const tiers: ClaudeTiers = {
+    fable: pick(choice.fable, model),
+    opus: pick(choice.opus, model),
+    sonnet: pick(choice.sonnet, model),
+    haiku: pick(choice.haiku, smallDefault),
+  }
   const input: SnippetInput = {
     origin,
     key,
     model,
-    smallModel: pick(choice.small, smallDefault),
+    smallModel: tiers.haiku,
+    tiers,
     models: models.map((item) => ({ id: item.id, name: item.display_name || item.id })),
   }
-  const block = (title: string, code: string) => (
-    <CodeBlock
-      title={title}
-      code={code}
-      copyLabel={m.copy + ' ' + title}
-      copiedLabel={m.copied}
-      onCopied={markEndpointCopied}
-    />
+  const deepLink = (label: string, href: string) => (
+    <div className="flex flex-wrap gap-2">
+      <Button variant="outline" size="sm" asChild>
+        <a href={href} onClick={markEndpointCopied}>
+          <ExternalLink size={14} aria-hidden />
+          {label}
+        </a>
+      </Button>
+    </div>
   )
+  const hasKey = keys.length > 0
+  const maskedKey = hasKey ? maskKey(key) : key
+  const displayInput: SnippetInput = hasKey ? { ...input, key: maskedKey } : input
+  const block = (title: string, render: (source: SnippetInput) => string) => {
+    const code = render(input)
+    const display = hasKey ? render(displayInput) : undefined
+    return (
+      <CodeBlock
+        title={title}
+        code={code}
+        {...(display !== undefined && display !== code ? { display } : {})}
+        copyLabel={m.copy + ' ' + title}
+        copiedLabel={m.copied}
+        onCopied={markEndpointCopied}
+      />
+    )
+  }
   const protocolSelect = choices && (
     <div className="flex min-w-0 flex-col gap-1">
       <label htmlFor={'client-protocol-' + client} className="text-xs text-foreground-muted">
@@ -591,15 +675,15 @@ function ClientConfigs() {
       )}
     </>
   )
-  const fields = (rows: (readonly [string, string])[]) => (
+  const fields = (rows: (readonly [string, string, (string | undefined)?])[]) => (
     <dl className="overflow-hidden rounded-md border border-border">
-      {rows.map(([label, value]) => (
+      {rows.map(([label, value, display]) => (
         <div
           key={label}
           className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-1 border-t border-border py-2 pr-2 pl-4 first:border-t-0 sm:grid-cols-[200px_minmax(0,1fr)_auto]"
         >
           <dt className="text-sm text-foreground-muted max-sm:col-span-2">{label}</dt>
-          <dd className="min-w-0 font-mono text-sm break-all">{value}</dd>
+          <dd className="min-w-0 font-mono text-sm break-all">{display ?? value}</dd>
           <CopyButton
             value={value}
             label={m.copy + ' ' + label}
@@ -624,6 +708,267 @@ function ClientConfigs() {
     )
   }
   const terminal = shell === 'windows' ? 'PowerShell' : 'bash / zsh'
+  const renderTabBody = () => {
+    switch (client) {
+      case 'claude-code':
+        return (
+          <>
+            <div className="flex flex-wrap items-start gap-4">
+              {modelSelect}
+              {keySelect}
+              {shellSelect}
+            </div>
+            {models.length > 0 && (
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                {(['fable', 'opus', 'sonnet', 'haiku'] as const).map((tier) => (
+                  <ModelSelect
+                    key={tier}
+                    id={'client-tier-' + tier}
+                    label={tier.slice(0, 1).toUpperCase() + tier.slice(1)}
+                    value={tiers[tier]}
+                    models={models}
+                    fullWidth
+                    onChange={(next) => {
+                      setChoice((current) => ({ ...current, [tier]: next }))
+                    }}
+                  />
+                ))}
+              </div>
+            )}
+            {notes}
+            {deepLink(m.importCCSwitch, ccSwitchClaude(input))}
+            {step(m.claudeEnv)}
+            {block(terminal, (source) => claudeEnv(source, shell))}
+            {step(m.claudeSettings)}
+            {block(homeFile(shell, '.claude/settings.json'), claudeSettings)}
+          </>
+        )
+      case 'codex':
+        return (
+          <>
+            <div className="flex flex-wrap items-start gap-4">
+              {modelSelect}
+              {keySelect}
+              {shellSelect}
+            </div>
+            {notes}
+            {deepLink(m.importCCSwitch, ccSwitchCodex(input))}
+            {step(m.codexConfig)}
+            {block(homeFile(shell, '.codex/config.toml'), codexConfig)}
+            {step(m.codexEnv)}
+            {block(terminal, (source) => codexEnv(source, shell))}
+          </>
+        )
+      case 'opencode':
+        return (
+          <>
+            <div className="flex flex-wrap items-start gap-4">
+              {protocolSelect}
+              {modelSelect}
+              {keySelect}
+            </div>
+            {notes}
+            {deepLink(m.importCCSwitch, ccSwitchOpenCode(input, protocol))}
+            {step(m.opencodeConfig)}
+            {block(homeFile(shell, '.config/opencode/opencode.json'), (source) =>
+              opencodeConfig(source, protocol),
+            )}
+          </>
+        )
+      case 'openclaw':
+        return (
+          <>
+            <div className="flex flex-wrap items-start gap-4">
+              {protocolSelect}
+              {modelSelect}
+              {keySelect}
+            </div>
+            {notes}
+            {deepLink(m.importCCSwitch, ccSwitchOpenClaw(input, protocol))}
+            {step(m.openclawConfig)}
+            {block(homeFile(shell, '.openclaw/openclaw.json'), (source) =>
+              openclawConfig(source, protocol),
+            )}
+          </>
+        )
+      case 'omp':
+        return (
+          <>
+            <div className="flex flex-wrap items-start gap-4">
+              {protocolSelect}
+              {modelSelect}
+              {keySelect}
+              {shellSelect}
+            </div>
+            {notes}
+            {step(m.ompModels)}
+            {block(homeFile(shell, '.omp/agent/models.yml'), (source) =>
+              ompModels(source, protocol),
+            )}
+            {step(m.ompRun)}
+            {block(terminal, (source) => ompEnv(source, shell))}
+          </>
+        )
+      case 'pi':
+        return (
+          <>
+            <div className="flex flex-wrap items-start gap-4">
+              {protocolSelect}
+              {modelSelect}
+              {keySelect}
+              {shellSelect}
+            </div>
+            {notes}
+            {step(m.piConfig)}
+            {block(homeFile(shell, '.pi/agent/models.json'), (source) =>
+              piConfig(source, protocol),
+            )}
+            {step(m.piRun)}
+            {block(terminal, (source) => piEnv(source, shell))}
+          </>
+        )
+      case 'dsh':
+        return (
+          <>
+            <div className="flex flex-wrap items-start gap-4">
+              {protocolSelect}
+              {modelSelect}
+              {keySelect}
+              {shellSelect}
+            </div>
+            {notes}
+            {step(m.dshPatch)}
+            {block(homeFile(shell, '.dsh/cordis.patch.yml'), (source) =>
+              dshPatch(source, protocol),
+            )}
+            {step(m.dshRun)}
+            {block(terminal, (source) => dshEnv(source, shell))}
+          </>
+        )
+      case 'agy':
+        return (
+          <>
+            <div className="flex flex-wrap items-start gap-4">
+              {keySelect}
+              {shellSelect}
+            </div>
+            {notes}
+            {step(m.agyConfig)}
+            {block(homeFile(shell, '.gemini/antigravity-cli/settings.json'), () => agyConfig())}
+            {step(m.agyRun)}
+            {block(terminal, (source) => agyEnv(source, shell))}
+          </>
+        )
+      case 'magpie':
+        return (
+          <>
+            {keySelect && <div className="flex flex-wrap items-start gap-4">{keySelect}</div>}
+            {notes}
+            {deepLink(m.importMagpie, magpieLink(input))}
+            {step(m.magpieImport)}
+            {block(m.shell, magpieImport)}
+            {step(m.magpieManual)}
+            {fields([
+              ['Name', 'Gemini-Web2API'],
+              [m.openai + ' base URL', origin + '/v1'],
+              ['OpenAI Responses base URL', origin + '/v1'],
+              [m.anthropic + ' base URL', origin],
+              [m.gemini + ' base URL', origin + '/v1beta'],
+              ['API key', key, hasKey ? maskedKey : undefined],
+            ])}
+          </>
+        )
+      case 'cherry-studio':
+        return (
+          <>
+            <div className="flex flex-wrap items-start gap-4">
+              {protocolSelect}
+              {keySelect}
+            </div>
+            {notes}
+            {step(m.cherrySteps)}
+            {fields([
+              [m.cherryName, 'Gemini-Web2API'],
+              [
+                m.cherryEndpoint,
+                {
+                  chat: m.cherryEndpointChat,
+                  responses: m.cherryEndpointResponses,
+                  anthropic: m.cherryEndpointAnthropic,
+                  gemini: m.cherryEndpointGemini,
+                }[protocol],
+              ],
+              [m.cherryKey, key, hasKey ? maskedKey : undefined],
+              [
+                protocol === 'anthropic' ? m.cherryAnthropicHost : m.cherryHost,
+                cherryHost(origin, protocol),
+              ],
+            ])}
+          </>
+        )
+      case 'sillytavern':
+        return (
+          <>
+            <div className="flex flex-wrap items-start gap-4">
+              {protocolSelect}
+              {modelSelect}
+              {keySelect}
+            </div>
+            {notes}
+            {protocol === 'gemini' ? (
+              <>
+                {step(m.tavernGeminiSteps)}
+                {fields([
+                  [m.tavernApi, m.tavernApiValue],
+                  [m.tavernSource, 'Google AI Studio'],
+                  [m.tavernProxyUrl, origin],
+                  [m.tavernProxyPassword, key, hasKey ? maskedKey : undefined],
+                ])}
+                {step(m.tavernModelStep)}
+                {fields([[m.tavernModelName, model]])}
+              </>
+            ) : (
+              <>
+                {step(m.tavernSteps)}
+                {fields([
+                  [m.tavernApi, m.tavernApiValue],
+                  [m.tavernSource, m.tavernSourceValue],
+                  [m.tavernUrl, origin + '/v1'],
+                  [m.tavernKey, key, hasKey ? maskedKey : undefined],
+                  [m.tavernModel, model],
+                ])}
+              </>
+            )}
+          </>
+        )
+      case 'curl':
+        return (
+          <>
+            <div className="flex flex-wrap items-start gap-4">
+              {modelSelect}
+              {keySelect}
+            </div>
+            {notes}
+            {step(m.curlHint)}
+            {block(m.curlOpenai, curlOpenai)}
+            {block(m.curlAnthropic, curlAnthropic)}
+            {block(m.curlGemini, curlGemini)}
+          </>
+        )
+      case 'agent':
+        return (
+          <>
+            <div className="flex flex-wrap items-start gap-4">
+              {modelSelect}
+              {keySelect}
+            </div>
+            {notes}
+            {step(m.agentHint)}
+            {block(m.agentPrompt, agentPrompt)}
+          </>
+        )
+    }
+  }
   return (
     <>
       <Tabs
@@ -648,167 +993,12 @@ function ClientConfigs() {
           {clients.map((item) => (
             <TabsTrigger key={item} value={item} className="gap-2 max-sm:justify-start">
               <ClientIcon client={item} />
-              {clientNames[item]}
+              {item === 'agent' ? m.agentTab : clientNames[item]}
             </TabsTrigger>
           ))}
         </TabsList>
-        <TabsContent value="claude-code" className="flex flex-col gap-4">
-          <div className="flex flex-wrap items-start gap-4">
-            {modelSelect}
-            {models.length > 0 && (
-              <ModelSelect
-                id="client-small-model"
-                label={m.smallModel}
-                value={input.smallModel}
-                models={models}
-                onChange={(next) => {
-                  setChoice((current) => ({ ...current, small: next }))
-                }}
-              />
-            )}
-            {keySelect}
-            {shellSelect}
-          </div>
-          {notes}
-          {step(m.claudeEnv)}
-          {block(terminal, claudeEnv(input, shell))}
-          {step(m.claudeSettings)}
-          {block('~/.claude/settings.json', claudeSettings(input))}
-        </TabsContent>
-        <TabsContent value="codex" className="flex flex-col gap-4">
-          <div className="flex flex-wrap items-start gap-4">
-            {modelSelect}
-            {keySelect}
-            {shellSelect}
-          </div>
-          {notes}
-          {step(m.codexConfig)}
-          {block('~/.codex/config.toml', codexConfig(input))}
-          {step(m.codexEnv)}
-          {block(terminal, codexEnv(input, shell))}
-        </TabsContent>
-        <TabsContent value="opencode" className="flex flex-col gap-4">
-          <div className="flex flex-wrap items-start gap-4">
-            {protocolSelect}
-            {modelSelect}
-            {keySelect}
-          </div>
-          {notes}
-          {step(m.opencodeConfig)}
-          {block('~/.config/opencode/opencode.json', opencodeConfig(input, protocol))}
-        </TabsContent>
-        <TabsContent value="openclaw" className="flex flex-col gap-4">
-          <div className="flex flex-wrap items-start gap-4">
-            {protocolSelect}
-            {modelSelect}
-            {keySelect}
-          </div>
-          {notes}
-          {step(m.openclawConfig)}
-          {block('~/.openclaw/openclaw.json', openclawConfig(input, protocol))}
-        </TabsContent>
-        <TabsContent value="omp" className="flex flex-col gap-4">
-          <div className="flex flex-wrap items-start gap-4">
-            {protocolSelect}
-            {modelSelect}
-            {keySelect}
-            {shellSelect}
-          </div>
-          {notes}
-          {step(m.ompModels)}
-          {block('~/.omp/agent/models.yml', ompModels(input, protocol))}
-          {step(m.ompRun)}
-          {block(terminal, ompEnv(input, shell))}
-        </TabsContent>
-        <TabsContent value="pi" className="flex flex-col gap-4">
-          <div className="flex flex-wrap items-start gap-4">
-            {protocolSelect}
-            {modelSelect}
-            {keySelect}
-            {shellSelect}
-          </div>
-          {notes}
-          {step(m.piConfig)}
-          {block('~/.pi/agent/models.json', piConfig(input, protocol))}
-          {step(m.piRun)}
-          {block(terminal, piEnv(input, shell))}
-        </TabsContent>
-        <TabsContent value="dsh" className="flex flex-col gap-4">
-          <div className="flex flex-wrap items-start gap-4">
-            {protocolSelect}
-            {modelSelect}
-            {keySelect}
-            {shellSelect}
-          </div>
-          {notes}
-          {step(m.dshPatch)}
-          {block('gemini-web2api.patch.yml', dshPatch(input, protocol))}
-          {step(m.dshRun)}
-          {block(terminal, dshEnv(input, shell))}
-        </TabsContent>
-        <TabsContent value="agy" className="flex flex-col gap-4">
-          <div className="flex flex-wrap items-start gap-4">
-            {keySelect}
-            {shellSelect}
-          </div>
-          {notes}
-          {step(m.agyConfig)}
-          {block('~/.gemini/antigravity-cli/settings.json', agyConfig())}
-          {step(m.agyRun)}
-          {block(terminal, agyEnv(input, shell))}
-        </TabsContent>
-        <TabsContent value="magpie" className="flex flex-col gap-4">
-          {keySelect && <div className="flex flex-wrap items-start gap-4">{keySelect}</div>}
-          {notes}
-          {step(m.magpieImport)}
-          {block(terminal, magpieImport(input))}
-          {step(m.magpieManual)}
-          {fields([
-            ['Name', 'Gemini-Web2API'],
-            [m.openai + ' base URL', origin + '/v1'],
-            [m.anthropic + ' base URL', origin],
-            ['API key', key],
-          ])}
-        </TabsContent>
-        <TabsContent value="cherry-studio" className="flex flex-col gap-4">
-          <div className="flex flex-wrap items-start gap-4">
-            {protocolSelect}
-            {keySelect}
-          </div>
-          {notes}
-          {step(m.cherrySteps)}
-          {fields([
-            [m.cherryType, cherryTypes[protocol]],
-            [m.cherryHost, cherryHost(origin, protocol)],
-            [m.cherryKey, key],
-            [m.cherryModels, models.map((item) => item.id).join(', ') || fallback],
-          ])}
-        </TabsContent>
-        <TabsContent value="sillytavern" className="flex flex-col gap-4">
-          <div className="flex flex-wrap items-start gap-4">
-            {modelSelect}
-            {keySelect}
-          </div>
-          {notes}
-          {step(m.tavernSteps)}
-          {fields([
-            [m.tavernApi, m.tavernApiValue],
-            [m.tavernSource, m.tavernSourceValue],
-            [m.tavernUrl, origin + '/v1'],
-            [m.tavernKey, key],
-            [m.tavernModel, model],
-          ])}
-        </TabsContent>
-        <TabsContent value="curl" className="flex flex-col gap-4">
-          <div className="flex flex-wrap items-start gap-4">
-            {modelSelect}
-            {keySelect}
-          </div>
-          {notes}
-          {step(m.curlHint)}
-          {block(m.curlOpenai, curlOpenai(input))}
-          {block(m.curlAnthropic, curlAnthropic(input))}
-          {block(m.curlGemini, curlGemini(input))}
+        <TabsContent value={client} className="flex flex-col gap-4">
+          {renderTabBody()}
         </TabsContent>
       </Tabs>
       <ConnectionTest apiKey={key} models={models} />

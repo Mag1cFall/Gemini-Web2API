@@ -3,6 +3,7 @@ package logging
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -42,13 +43,14 @@ const (
 	phaseDone
 )
 
-// Usage 是一次请求的 token 用量
+// Usage 是一次请求的 token 用量，AfterFirstTokens 为首个上游分块之后到达的输出 token 数
 type Usage struct {
-	InputTokens     int `json:"input_tokens"`
-	ReasoningTokens int `json:"reasoning_tokens"`
-	ReplyTokens     int `json:"reply_tokens"`
-	OutputTokens    int `json:"output_tokens"`
-	TotalTokens     int `json:"total_tokens"`
+	InputTokens      int `json:"input_tokens"`
+	ReasoningTokens  int `json:"reasoning_tokens"`
+	ReplyTokens      int `json:"reply_tokens"`
+	OutputTokens     int `json:"output_tokens"`
+	AfterFirstTokens int `json:"after_first_tokens,omitempty"`
+	TotalTokens      int `json:"total_tokens"`
 }
 
 // Attempt 是一次未成功的上游尝试
@@ -60,39 +62,45 @@ type Attempt struct {
 	// Hedge 表示首事件超时后发起的备用请求，Superseded 表示另一方先返回首事件后被取消
 	Hedge      bool `json:"hedge,omitempty"`
 	Superseded bool `json:"superseded,omitempty"`
+	// FailureSource 记录该次尝试触发固定失败回复的命中来源
+	FailureSource string `json:"failure_source,omitempty"`
 }
 
 // RequestInfo 是请求的阶段、账号、用量与结果
 type RequestInfo struct {
-	ID             string    `json:"id"`
-	ResponseID     string    `json:"response_id,omitempty"`
-	ConversationID string    `json:"conversation_id,omitempty"`
-	State          string    `json:"state"`
-	Protocol       string    `json:"protocol,omitempty"`
-	Method         string    `json:"method"`
-	Path           string    `json:"path"`
-	ClientIP       string    `json:"client_ip,omitempty"`
-	Model          string    `json:"model,omitempty"`
-	ProviderModel  string    `json:"provider_model,omitempty"`
-	Thinking       string    `json:"thinking,omitempty"`
-	Account        string    `json:"account,omitempty"`
-	Stream         bool      `json:"stream"`
-	Status         int       `json:"status,omitempty"`
-	StartedAt      time.Time `json:"started_at"`
-	DurationMS     int64     `json:"duration_ms"`
-	QueueMS        int64     `json:"queue_ms,omitempty"`
-	FirstEventMS   int64     `json:"first_event_ms,omitempty"`
-	Stage          string    `json:"stage,omitempty"`
-	Messages       int       `json:"messages,omitempty"`
-	Media          int       `json:"media,omitempty"`
-	Tools          int       `json:"tools,omitempty"`
-	ToolCalls      int       `json:"tool_calls,omitempty"`
-	FinishReason   string    `json:"finish_reason,omitempty"`
-	Usage          *Usage    `json:"usage,omitempty"`
-	Error          string    `json:"error,omitempty"`
-	Attempts       []Attempt `json:"attempts,omitempty"`
-	UpstreamBytes  int64     `json:"upstream_bytes,omitempty"`
-	Heartbeats     int       `json:"heartbeats,omitempty"`
+	ID                  string    `json:"id"`
+	ResponseID          string    `json:"response_id,omitempty"`
+	ConversationID      string    `json:"conversation_id,omitempty"`
+	State               string    `json:"state"`
+	Protocol            string    `json:"protocol,omitempty"`
+	Method              string    `json:"method"`
+	Path                string    `json:"path"`
+	ClientIP            string    `json:"client_ip,omitempty"`
+	Model               string    `json:"model,omitempty"`
+	ProviderModel       string    `json:"provider_model,omitempty"`
+	Thinking            string    `json:"thinking,omitempty"`
+	Account             string    `json:"account,omitempty"`
+	APIKey              string    `json:"api_key,omitempty"`
+	APIKeyMask          string    `json:"api_key_mask,omitempty"`
+	Stream              bool      `json:"stream"`
+	Status              int       `json:"status,omitempty"`
+	StartedAt           time.Time `json:"started_at"`
+	DurationMS          int64     `json:"duration_ms"`
+	QueueMS             int64     `json:"queue_ms,omitempty"`
+	FirstEventMS        int64     `json:"first_event_ms,omitempty"`
+	AttemptFirstEventMS int64     `json:"attempt_first_event_ms,omitempty"`
+	Stage               string    `json:"stage,omitempty"`
+	Messages            int       `json:"messages,omitempty"`
+	Media               int       `json:"media,omitempty"`
+	Tools               int       `json:"tools,omitempty"`
+	ToolCalls           int       `json:"tool_calls,omitempty"`
+	FinishReason        string    `json:"finish_reason,omitempty"`
+	Usage               *Usage    `json:"usage,omitempty"`
+	Error               string    `json:"error,omitempty"`
+	FailureSource       string    `json:"failure_source,omitempty"`
+	Attempts            []Attempt `json:"attempts,omitempty"`
+	UpstreamBytes       int64     `json:"upstream_bytes,omitempty"`
+	Heartbeats          int       `json:"heartbeats,omitempty"`
 }
 
 // Request 跟踪一次公开 API 请求从进入服务到结束的全部阶段
@@ -119,6 +127,8 @@ type Request struct {
 	finished       bool
 	// failedUsage 是失败尝试的用量之和
 	failedUsage Usage
+	// afterFirstTokens 是最终尝试在首个上游分块之后到达的输出 token 数
+	afterFirstTokens int
 
 	// parent 是备用请求跟踪所属的原请求，owner 是备用请求胜出后接管其后续记录的原请求
 	parent *Request
@@ -158,6 +168,45 @@ func FromContext(ctx context.Context) *Request {
 // WithRequest 返回以 request 为请求跟踪的 context
 func WithRequest(ctx context.Context, request *Request) context.Context {
 	return context.WithValue(ctx, requestContextKey{}, request)
+}
+
+// APIKeyID 返回 API key 的不可逆标识，空串返回空串
+func APIKeyID(key string) string {
+	if key == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(key))
+	return hex.EncodeToString(sum[:8])
+}
+
+// MaskAPIKey 返回 API key 的显示掩码：圆点加末 4 个字符，不足 8 个字符时只取后一半，空串返回空串
+func MaskAPIKey(key string) string {
+	if key == "" {
+		return ""
+	}
+	runes := []rune(key)
+	return "••••" + string(runes[len(runes)-min(4, len(runes)/2):])
+}
+
+// SetAPIKey 记录请求所用 API key 的不可逆标识与显示掩码
+func (r *Request) SetAPIKey(id, mask string) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.info.APIKey = id
+	r.info.APIKeyMask = mask
+	r.mu.Unlock()
+}
+
+// APIKey 返回请求所用 API key 的不可逆标识与显示掩码
+func (r *Request) APIKey() (string, string) {
+	if r == nil {
+		return "", ""
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.info.APIKey, r.info.APIKeyMask
 }
 
 // Progress 以 source 输出一条带请求 ID 的进度日志
@@ -212,6 +261,7 @@ func (r *Request) AdoptHedge(hedge *Request, reason string) {
 	r.info.Account, r.info.Stage, r.info.Thinking, r.info.Media = hedge.info.Account, hedge.info.Stage, hedge.info.Thinking, hedge.info.Media
 	r.info.Heartbeats, r.info.UpstreamBytes = hedge.info.Heartbeats, r.info.UpstreamBytes+hedge.info.UpstreamBytes
 	r.info.FirstEventMS = hedge.info.FirstEventMS
+	r.info.AttemptFirstEventMS = hedge.info.AttemptFirstEventMS
 	r.attemptStarted, r.attemptBytes, r.lastRead = hedge.attemptStarted, hedge.attemptBytes, hedge.lastRead
 	r.lastEvent, r.lastEventKind = hedge.lastEvent, hedge.lastEventKind
 	r.phase, r.phaseStarted, r.stallLogged, r.stalled = hedge.phase, hedge.phaseStarted, time.Time{}, false
@@ -290,6 +340,7 @@ func (r *Request) AccountReady(account string, model string) {
 	}
 	r.attemptStarted, r.attemptBytes, r.lastRead = now, 0, time.Time{}
 	r.lastEvent, r.lastEventKind = time.Time{}, ""
+	r.info.AttemptFirstEventMS = 0
 	r.info.Heartbeats = 0
 	r.setPhaseLocked(phasePreparing, now)
 	fields := []any{"模型", model}
@@ -379,8 +430,12 @@ func (r *Request) UpstreamEvent(kind string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	now := time.Now()
+	offsetMS := max(1, now.Sub(r.started).Milliseconds())
 	if r.info.FirstEventMS == 0 {
-		r.info.FirstEventMS = max(1, now.Sub(r.started).Milliseconds())
+		r.info.FirstEventMS = offsetMS
+	}
+	if r.info.AttemptFirstEventMS == 0 {
+		r.info.AttemptFirstEventMS = offsetMS
 	}
 	switch {
 	case r.phase == phaseAwaiting || r.phase == phasePreparing:
@@ -408,23 +463,49 @@ func (r *Request) Background(kind string) {
 	r.publishLocked("INFO", r.sourceLocked(), EventRequestProgress, "转入后台生成", Fields("", kind))
 }
 
-// AttemptFailed 记录一次失败的上游尝试，retry 表示随后换账号重试
-func (r *Request) AttemptFailed(account string, status int, err error, retry bool) {
+type failureOrigin interface {
+	FailureOrigin() string
+}
+
+func errorFailureSource(err error) string {
+	var origin failureOrigin
+	if errors.As(err, &origin) {
+		return origin.FailureOrigin()
+	}
+	return ""
+}
+
+// AttemptFailed 记录一次失败的上游尝试
+func (r *Request) AttemptFailed(account string, status int, err error) {
 	if r == nil {
 		return
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	message := SanitizeError(err.Error())
+	source := errorFailureSource(err)
 	duration := time.Duration(0)
 	if !r.attemptStarted.IsZero() {
 		duration = time.Since(r.attemptStarted)
 	}
-	r.info.Attempts = append(r.info.Attempts, Attempt{Account: account, Status: status, Error: message, DurationMS: duration.Milliseconds()})
-	if retry {
-		r.setPhaseLocked(phaseQueued, time.Now())
-		r.publishLocked("WARN", account, EventRequestProgress, "账号切换", Fields("模型", r.info.Model, "状态", status, "耗时", duration, "原因", message))
+	r.info.Attempts = append(r.info.Attempts, Attempt{Account: account, Status: status, Error: message, DurationMS: duration.Milliseconds(), FailureSource: source})
+	if source != "" {
+		r.info.FailureSource = source
 	}
+}
+
+// RetryLastAttempt 在上一次失败尝试之后实际取得下一次尝试的账号时写入重试进度日志
+// 调用方保证此前已调用 AttemptFailed
+func (r *Request) RetryLastAttempt() {
+	if r = r.self(); r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	last := r.info.Attempts[len(r.info.Attempts)-1]
+	r.info.AttemptFirstEventMS = 0
+	r.setPhaseLocked(phaseQueued, time.Now())
+	r.publishLocked("WARN", last.Account, EventRequestProgress, "本次尝试失败，重试", Fields("模型", r.info.Model, "状态", last.Status, "耗时", time.Duration(last.DurationMS)*time.Millisecond, "原因", last.Error))
 }
 
 // SetUsage 记录 token 用量：最终回答的用量加上此前失败尝试的用量之和
@@ -434,7 +515,21 @@ func (r *Request) SetUsage(input int, reasoning int, reply int) {
 	}
 	r.mu.Lock()
 	usage := r.failedUsage.plus(input, reasoning, reply)
+	usage.AfterFirstTokens = r.afterFirstTokens
 	r.info.Usage = &usage
+	r.mu.Unlock()
+}
+
+// SetAfterFirstTokens 记录最终尝试在首个上游分块之后到达的输出 token 数
+func (r *Request) SetAfterFirstTokens(tokens int) {
+	if r = r.self(); r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.afterFirstTokens = max(0, tokens)
+	if r.info.Usage != nil {
+		r.info.Usage.AfterFirstTokens = r.afterFirstTokens
+	}
 	r.mu.Unlock()
 }
 
@@ -480,6 +575,16 @@ func (r *Request) SetToolCalls(count int) {
 	}
 	r.mu.Lock()
 	r.info.ToolCalls = count
+	r.mu.Unlock()
+}
+
+// SetFailureSource 记录请求的固定失败回复命中来源
+func (r *Request) SetFailureSource(source string) {
+	if r == nil || source == "" {
+		return
+	}
+	r.mu.Lock()
+	r.info.FailureSource = source
 	r.mu.Unlock()
 }
 
@@ -614,8 +719,14 @@ func finishMessage(info RequestInfo, stage string) (string, string, []Field) {
 			usage = fmt.Sprintf("输入 %d · 思考 %d · 回复 %d", info.Usage.InputTokens, info.Usage.ReasoningTokens, info.Usage.ReplyTokens)
 		}
 		fields = append(fields, "", usage)
-		if seconds := duration.Seconds(); seconds > 0 {
-			fields = append(fields, "", fmt.Sprintf("%.1f tokens/s", float64(info.Usage.OutputTokens)/seconds))
+		firstEventMS := info.AttemptFirstEventMS
+		if firstEventMS == 0 && len(info.Attempts) == 0 {
+			firstEventMS = info.FirstEventMS
+		}
+		if info.Usage.AfterFirstTokens > 0 && firstEventMS > 0 {
+			if seconds := float64(info.DurationMS-firstEventMS) / 1000; seconds > 0 {
+				fields = append(fields, "", fmt.Sprintf("%.1f tokens/s", float64(info.Usage.AfterFirstTokens)/seconds))
+			}
 		}
 	}
 	if info.Thinking != "" {

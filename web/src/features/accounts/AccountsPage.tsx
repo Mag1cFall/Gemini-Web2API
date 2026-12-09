@@ -5,6 +5,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Globe,
+  KeyRound,
   Power,
   PowerOff,
   ShieldCheck,
@@ -17,6 +18,7 @@ import { Link, useSearchParams } from 'react-router'
 import { appMessages } from '@/app/messages'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { Meter } from '@/components/ui/meter'
 import { Card, CardEmpty, CountBadge, PageHeader } from '@/components/ui/page'
 import { SearchInput } from '@/components/ui/search-input'
 import { Select } from '@/components/ui/select'
@@ -36,7 +38,12 @@ import {
   type SortKey,
   tierLabel,
 } from '@/features/accounts/list'
-import { accountsMessages, accountStateMessages } from '@/features/accounts/messages'
+import {
+  accountsMessages,
+  accountStateMessages,
+  cooldownReason,
+  cooldownReasonMessages,
+} from '@/features/accounts/messages'
 import { ProxyDialog } from '@/features/accounts/ProxyDialog'
 import { ProxyValue } from '@/features/accounts/ProxyValue'
 import {
@@ -47,11 +54,12 @@ import {
 } from '@/features/accounts/queries'
 import { SelectAllCheckbox } from '@/features/accounts/SelectAllCheckbox'
 import type { Account, AccountState } from '@/features/accounts/types'
-import { stateTone } from '@/features/accounts/usage'
+import { UpdateCookieDialog } from '@/features/accounts/UpdateCookieDialog'
+import { stateTone, windowTone } from '@/features/accounts/usage'
 import { WarmupDialog } from '@/features/accounts/WarmupDialog'
 import { formatDateTime, formatPercent } from '@/lib/format'
-import { fill, plural, serverText, useI18n, useMessages } from '@/lib/i18n'
-import { useNow } from '@/lib/time'
+import { fill, type Language, plural, serverText, useI18n, useMessages } from '@/lib/i18n'
+import { useElapsed, useNow } from '@/lib/time'
 
 // batchLimit 是批量操作同时进行的请求数
 const batchLimit = 3
@@ -66,8 +74,24 @@ interface BatchRequest {
   proxy?: string
 }
 
-// errorStates 是在行内显示失败原因的账号状态
+// errorStates 是在悬停提示中显示失败原因的账号状态
 const errorStates: ReadonlySet<AccountState> = new Set(['auth_required', 'unavailable'])
+
+// activeCooldown 返回账号级的当前生效冷却原因与恢复时间，模型级冷却由账号详情单独展示
+function activeCooldown(
+  account: Account,
+  now: Date,
+  reasons: Record<string, string>,
+  language: Language,
+) {
+  if (!account.cooldown_until) return undefined
+  const until = new Date(account.cooldown_until)
+  if (until <= now) return undefined
+  return {
+    reason: cooldownReason(reasons, account.cooldown_reason ?? ''),
+    until: formatDateTime(until, now, language),
+  }
+}
 
 // SortHeader 是可点击排序的表头，再次点击同一列时反向
 function SortHeader({
@@ -113,6 +137,7 @@ export function AccountsPage() {
   const m = useMessages(accountsMessages)
   const app = useMessages(appMessages)
   const sm = useMessages(accountStateMessages)
+  const rm = useMessages(cooldownReasonMessages)
   const { language } = useI18n()
   const now = useNow(30_000)
   const client = useQueryClient()
@@ -122,6 +147,7 @@ export function AccountsPage() {
   const query = parseAccountQuery(params)
   const [selection, setSelection] = useState<ReadonlySet<string>>(new Set())
   const [proxyOpen, setProxyOpen] = useState(false)
+  const [cookieTarget, setCookieTarget] = useState<Account | null>(null)
   const batch = useMutation({
     mutationFn: ({ action, accounts: targets, proxy = '' }: BatchRequest) => {
       const proxies = new Map(targets.map((item) => [item.account_id, item.fixed_proxy ?? '']))
@@ -181,6 +207,10 @@ export function AccountsPage() {
     )
   }
   const rows = accounts.data.accounts
+  const stateCounts = new Map<AccountState, number>()
+  for (const account of rows) {
+    stateCounts.set(account.state, (stateCounts.get(account.state) ?? 0) + 1)
+  }
   const matched = filterAccounts(rows, query)
   const pages = Math.max(1, Math.ceil(matched.length / pageSize))
   const page = Math.min(query.page, pages)
@@ -206,6 +236,14 @@ export function AccountsPage() {
   }
   const start = (action: BatchAction) => {
     batch.mutate({ action, accounts: selected })
+  }
+  const toggleAllVisible = (checked: boolean) => {
+    const next = new Set(selection)
+    for (const account of visible) {
+      if (checked) next.add(account.account_id)
+      else next.delete(account.account_id)
+    }
+    setSelection(next)
   }
   const sortProps = { sort: query.sort, desc: query.desc, onSort: sortBy }
   return (
@@ -261,8 +299,11 @@ export function AccountsPage() {
                     update({ state: value === 'all' ? '' : value })
                   }}
                   options={[
-                    { value: 'all', label: m.allStates },
-                    ...accountStates.map((state) => ({ value: state, label: sm[state] })),
+                    { value: 'all', label: m.allStates + ' ' + String(rows.length) },
+                    ...accountStates.map((state) => ({
+                      value: state,
+                      label: sm[state] + ' ' + String(stateCounts.get(state) ?? 0),
+                    })),
                   ]}
                 />
               </div>
@@ -363,124 +404,181 @@ export function AccountsPage() {
               </span>
             </CardEmpty>
           ) : (
-            <Table label={m.title}>
-              <thead>
-                <tr>
-                  <Th className="w-[40px] first:pr-0">
-                    <SelectAllCheckbox
-                      label={m.selectAll}
-                      selected={visibleSelected.length}
-                      total={visible.length}
-                      onToggle={(checked) => {
-                        const next = new Set(selection)
-                        for (const account of visible) {
-                          if (checked) next.add(account.account_id)
-                          else next.delete(account.account_id)
-                        }
-                        setSelection(next)
-                      }}
+            <div className="@container">
+              <div className="flex items-center gap-2 border-b border-border px-5 py-3 @min-[480px]:hidden">
+                <SelectAllCheckbox
+                  label={m.selectAll}
+                  selected={visibleSelected.length}
+                  total={visible.length}
+                  onToggle={toggleAllVisible}
+                />
+                <span className="text-sm text-foreground-muted">{m.selectAll}</span>
+              </div>
+              <Table label={m.title}>
+                <thead>
+                  <tr>
+                    <Th className="w-[40px] first:pr-0">
+                      <SelectAllCheckbox
+                        label={m.selectAll}
+                        selected={visibleSelected.length}
+                        total={visible.length}
+                        onToggle={toggleAllVisible}
+                      />
+                    </Th>
+                    <SortHeader column="account" label={m.account} {...sortProps} />
+                    <SortHeader column="state" label={m.state} {...sortProps} />
+                    <Th>{m.source}</Th>
+                    <SortHeader column="tier" label={m.tier} {...sortProps} />
+                    <SortHeader
+                      column="models"
+                      label={m.models}
+                      className="text-right"
+                      {...sortProps}
                     />
-                  </Th>
-                  <SortHeader column="account" label={m.account} {...sortProps} />
-                  <SortHeader column="state" label={m.state} {...sortProps} />
-                  <Th>{m.source}</Th>
-                  <SortHeader column="tier" label={m.tier} {...sortProps} />
-                  <SortHeader
-                    column="models"
-                    label={m.models}
-                    className="text-right"
-                    {...sortProps}
-                  />
-                  <SortHeader
-                    column="window5h"
-                    label={m.window5h}
-                    className="text-right"
-                    {...sortProps}
-                  />
-                  <SortHeader column="lastUsed" label={m.lastUsed} {...sortProps} />
-                  <Th>{m.proxy}</Th>
-                  <Th className="sticky right-0 bg-surface text-right shadow-[-6px_0_6px_-6px_rgb(0_0_0/0.25)]">
-                    <span className="sr-only">{m.actions}</span>
-                  </Th>
-                </tr>
-              </thead>
-              <tbody>
-                {visible.map((account) => {
-                  const label = account.email ?? account.account_id
-                  const failure =
-                    errorStates.has(account.state) && account.last_error
-                      ? serverText(account.last_error)
-                      : undefined
-                  return (
-                    <tr
-                      key={account.account_id}
-                      className={
-                        'bg-(--row) ' +
-                        (selection.has(account.account_id)
-                          ? '[--row:var(--color-primary-soft)]'
-                          : 'hover:[--row:var(--color-hover)]')
-                      }
-                    >
-                      <Td className="w-[40px] first:pr-0">
-                        <input
-                          type="checkbox"
-                          className="size-4 align-middle accent-primary"
-                          aria-label={fill(m.selectAccount, { id: label })}
-                          checked={selection.has(account.account_id)}
-                          onChange={() => {
-                            toggle(account.account_id)
-                          }}
-                        />
-                      </Td>
-                      <Td className="max-w-cell">
-                        <Tooltip overflow label={label}>
-                          <Link
-                            to={'/accounts/' + encodeURIComponent(account.account_id)}
-                            className="block truncate font-medium text-primary"
-                          >
-                            {label}
-                          </Link>
-                        </Tooltip>
-                      </Td>
-                      <Td className="max-w-cell">
-                        <span className="flex flex-wrap items-center gap-1">
-                          <Badge tone={stateTone(account.state)}>{sm[account.state]}</Badge>
-                          <AbuseBadge abuse={account.abuse} />
-                        </span>
-                        {failure && (
-                          <p className="mt-1 line-clamp-2 text-xs break-words text-error-text">
-                            {failure}
-                          </p>
-                        )}
-                      </Td>
-                      <Td>{account.source === 'chrome' ? m.sourceChrome : m.sourceCookie}</Td>
-                      <Td>{account.tier ? tierLabel(account.tier, m.tierFree) : m.none}</Td>
-                      <Td className="text-right">{account.models.length}</Td>
-                      <Td className="text-right tabular-nums">
-                        {account.usage?.current
-                          ? formatPercent(account.usage.current.used_ratio, language)
-                          : m.none}
-                      </Td>
-                      <Td className="whitespace-nowrap text-foreground-muted">
-                        {account.last_used
-                          ? formatDateTime(new Date(account.last_used), now, language)
-                          : m.never}
-                      </Td>
-                      <Td className="max-w-[104px] font-mono text-foreground-muted">
-                        <Tooltip overflow label={account.proxy}>
-                          <span className="block truncate">
-                            <ProxyValue account={account} />
+                    <SortHeader column="window5h" label={m.usageColumn} {...sortProps} />
+                    <SortHeader column="lastUsed" label={m.lastUsed} {...sortProps} />
+                    <Th>{m.proxy}</Th>
+                    <Th className="sticky right-0 bg-surface text-right shadow-[-6px_0_6px_-6px_rgb(0_0_0/0.25)]">
+                      <span className="sr-only">{m.actions}</span>
+                    </Th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {visible.map((account) => {
+                    const label = account.email ?? account.account_id
+                    const failure =
+                      errorStates.has(account.state) && account.last_error
+                        ? serverText(account.last_error)
+                        : undefined
+                    const cooldown = activeCooldown(account, now, rm, language)
+                    const statusTip =
+                      failure ??
+                      (cooldown
+                        ? fill(m.accountCooldown, { time: cooldown.until, reason: cooldown.reason })
+                        : undefined)
+                    return (
+                      <tr
+                        key={account.account_id}
+                        className={
+                          'bg-(--row) ' +
+                          (selection.has(account.account_id)
+                            ? '[--row:var(--color-primary-soft)]'
+                            : 'hover:[--row:var(--color-hover)]')
+                        }
+                      >
+                        <Td className="w-[40px] first:pr-0">
+                          <input
+                            type="checkbox"
+                            className="size-4 align-middle accent-primary"
+                            aria-label={fill(m.selectAccount, { id: label })}
+                            checked={selection.has(account.account_id)}
+                            onChange={() => {
+                              toggle(account.account_id)
+                            }}
+                          />
+                        </Td>
+                        <Td className="min-w-[160px]">
+                          <Tooltip overflow label={label}>
+                            <Link
+                              to={'/accounts/' + encodeURIComponent(account.account_id)}
+                              className="block max-w-[400px] truncate font-medium text-primary"
+                            >
+                              {label}
+                            </Link>
+                          </Tooltip>
+                        </Td>
+                        <Td className="whitespace-nowrap">
+                          <span className="inline-flex max-w-[240px] items-center gap-2">
+                            {statusTip ? (
+                              <Tooltip label={statusTip}>
+                                <span className="inline-flex min-w-0 items-center gap-2">
+                                  <Badge tone={stateTone(account.state)}>{sm[account.state]}</Badge>
+                                  {cooldown && (
+                                    <span className="min-w-0 truncate text-xs text-foreground-muted">
+                                      {[cooldown.reason, cooldown.until]
+                                        .filter(Boolean)
+                                        .join(' · ')}
+                                    </span>
+                                  )}
+                                </span>
+                              </Tooltip>
+                            ) : (
+                              <Badge tone={stateTone(account.state)}>{sm[account.state]}</Badge>
+                            )}
+                            <AbuseBadge abuse={account.abuse} />
                           </span>
-                        </Tooltip>
-                      </Td>
-                      <Td className="sticky right-0 bg-surface bg-[linear-gradient(var(--row),var(--row))] text-right whitespace-nowrap shadow-[-6px_0_6px_-6px_rgb(0_0_0/0.25)]">
-                        <RowActions account={account} onDelete={deleteAccounts} />
-                      </Td>
-                    </tr>
-                  )
-                })}
-              </tbody>
-            </Table>
+                        </Td>
+                        <Td className="whitespace-nowrap">
+                          {account.source === 'chrome' ? m.sourceChrome : m.sourceCookie}
+                        </Td>
+                        <Td className="whitespace-nowrap">
+                          {account.tier ? tierLabel(account.tier, m.tierFree) : m.none}
+                        </Td>
+                        <Td className="text-right whitespace-nowrap">{account.models.length}</Td>
+                        <Td className="whitespace-nowrap">
+                          {account.usage?.current || account.usage?.weekly ? (
+                            <div className="flex w-[112px] flex-col gap-1">
+                              {(
+                                [
+                                  [m.window5h, account.usage.current],
+                                  [m.windowWeekly, account.usage.weekly],
+                                ] as const
+                              ).map(
+                                ([name, window]) =>
+                                  window && (
+                                    <Tooltip
+                                      key={name}
+                                      label={
+                                        name +
+                                        ' · ' +
+                                        fill(m.usedPercent, {
+                                          percent: formatPercent(window.used_ratio, language),
+                                        })
+                                      }
+                                    >
+                                      <div className="flex items-center gap-2">
+                                        <Meter
+                                          value={window.used_ratio}
+                                          tone={windowTone(window.used_ratio)}
+                                          label={name}
+                                        />
+                                        <span className="w-[36px] shrink-0 text-right text-xs tabular-nums">
+                                          {formatPercent(window.used_ratio, language)}
+                                        </span>
+                                      </div>
+                                    </Tooltip>
+                                  ),
+                              )}
+                            </div>
+                          ) : (
+                            m.none
+                          )}
+                        </Td>
+                        <Td className="whitespace-nowrap text-foreground-muted">
+                          {account.last_used
+                            ? formatDateTime(new Date(account.last_used), now, language)
+                            : m.never}
+                        </Td>
+                        <Td className="max-w-[104px] font-mono text-foreground-muted">
+                          <Tooltip overflow label={account.proxy}>
+                            <span className="block truncate">
+                              <ProxyValue account={account} />
+                            </span>
+                          </Tooltip>
+                        </Td>
+                        <Td className="sticky right-0 bg-surface bg-[linear-gradient(var(--row),var(--row))] text-right whitespace-nowrap shadow-[-6px_0_6px_-6px_rgb(0_0_0/0.25)]">
+                          <RowActions
+                            account={account}
+                            onDelete={deleteAccounts}
+                            onUpdateCookie={setCookieTarget}
+                          />
+                        </Td>
+                      </tr>
+                    )
+                  })}
+                </tbody>
+              </Table>
+            </div>
           )}
           {pages > 1 && (
             <div className="flex items-center justify-end gap-2 border-t border-border px-5 py-3 text-sm text-foreground-muted">
@@ -528,17 +626,30 @@ export function AccountsPage() {
           }}
         />
       )}
+      {cookieTarget && (
+        <UpdateCookieDialog
+          key={cookieTarget.account_id}
+          account={cookieTarget}
+          onClose={() => {
+            setCookieTarget((current) =>
+              current?.account_id === cookieTarget.account_id ? null : current,
+            )
+          }}
+        />
+      )}
     </>
   )
 }
 
-// RowActions 是一行账号的启停、重新连接与删除按钮，不改变勾选
+// RowActions 是一行账号的更新 Cookie（失效时）、启停、重新连接与删除按钮，不改变勾选
 function RowActions({
   account,
   onDelete,
+  onUpdateCookie,
 }: {
   account: Account
   onDelete: (accounts: Account[]) => void
+  onUpdateCookie: (account: Account) => void
 }) {
   const m = useMessages(accountsMessages)
   const app = useMessages(appMessages)
@@ -564,8 +675,29 @@ function RowActions({
     onSettled: () => void client.invalidateQueries({ queryKey: accountsKey }),
   })
   const running = action.isPending ? action.variables : undefined
+  const elapsed = useElapsed(running === 'verify')
   return (
     <span className="inline-flex items-center gap-1">
+      {elapsed >= 1 && (
+        <span role="status" className="text-xs text-foreground-muted tabular-nums">
+          {elapsed}s
+        </span>
+      )}
+      {account.state === 'auth_required' && (
+        <Tooltip label={m.updateCookie}>
+          <Button
+            size="icon"
+            variant="ghost"
+            aria-label={m.updateCookie}
+            disabled={action.isPending}
+            onClick={() => {
+              onUpdateCookie(account)
+            }}
+          >
+            <KeyRound size={16} aria-hidden />
+          </Button>
+        </Tooltip>
+      )}
       <Tooltip label={account.enabled ? m.disable : m.enable}>
         <Button
           size="icon"

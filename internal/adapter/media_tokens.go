@@ -171,7 +171,7 @@ func opusSeconds(data []byte) (float64, bool) {
 func mp3BitRate(data []byte) int {
 	offset := 0
 	if len(data) >= 10 && string(data[:3]) == "ID3" {
-		offset = 10 + int(data[6]&0x7f)<<21 | int(data[7]&0x7f)<<14 | int(data[8]&0x7f)<<7 | int(data[9]&0x7f)
+		offset = 10 + (int(data[6]&0x7f)<<21 | int(data[7]&0x7f)<<14 | int(data[8]&0x7f)<<7 | int(data[9]&0x7f))
 	}
 	mpeg1 := []int{0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320}
 	mpeg2 := []int{0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160}

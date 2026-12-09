@@ -35,6 +35,7 @@ type temporaryChat struct {
 	variant   string
 	level     gemini.ThinkingLevel
 	touched   time.Time
+	retries   int
 }
 
 type conversationEntry struct {
@@ -212,8 +213,8 @@ func (r *conversationRegistry) takeTemporary(now time.Time, all bool) map[string
 	return taken
 }
 
-// deleteChats 按官网侧栏删除流程从各会话所属账号的网页历史中删除会话（GzXR5e、qWymEb 及关联异步任务的 Q4Gw3c）
-func deleteChats(ctx context.Context, pool *balancer.AccountPool, chats map[string]temporaryChat) {
+// deleteChats 按官网侧栏删除流程从各会话所属账号的网页历史中删除会话（GzXR5e、qWymEb 及关联异步任务的 Q4Gw3c），非退出清理遇临时错误时最多重试三次
+func deleteChats(ctx context.Context, pool *balancer.AccountPool, chats map[string]temporaryChat, retryOnFailure bool) {
 	for cid, chat := range chats {
 		client := pool.Client(chat.accountID)
 		if client == nil {
@@ -221,6 +222,15 @@ func deleteChats(ctx context.Context, pool *balancer.AccountPool, chats map[stri
 		}
 		if err := client.DeleteConversation(ctx, cid, chat.mode, chat.variant, chat.level); err != nil {
 			logging.Warn(chat.accountID, "删除网页会话失败", "会话", cid, "错误", err)
+			if retryOnFailure && ctx.Err() == nil && chat.retries < 3 {
+				conversations.mu.Lock()
+				if _, exists := conversations.temporary[cid]; !exists {
+					chat.retries++
+					chat.touched = time.Now()
+					conversations.temporary[cid] = chat
+				}
+				conversations.mu.Unlock()
+			}
 			continue
 		}
 		logging.Info(chat.accountID, "已删除网页会话", "会话", cid)
@@ -236,14 +246,14 @@ func CleanupTemporaryChats(ctx context.Context, pool *balancer.AccountPool) {
 		case <-ctx.Done():
 			return
 		case now := <-ticker.C:
-			deleteChats(ctx, pool, conversations.takeTemporary(now, false))
+			deleteChats(ctx, pool, conversations.takeTemporary(now, false), true)
 		}
 	}
 }
 
 // DeleteTemporaryChats 从网页历史删除全部临时会话，服务停止时调用
 func DeleteTemporaryChats(ctx context.Context, pool *balancer.AccountPool) {
-	deleteChats(ctx, pool, conversations.takeTemporary(time.Now(), true))
+	deleteChats(ctx, pool, conversations.takeTemporary(time.Now(), true), false)
 }
 
 // configureCooldownStore 让账号与模型冷却写入账本库，并恢复上次运行保存的未结束冷却

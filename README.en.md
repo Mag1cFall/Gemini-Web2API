@@ -4,19 +4,6 @@
 
 Convert Google Gemini Web into OpenAI, Claude, and Gemini compatible APIs.
 
-<table>
-  <tr>
-    <td width="33%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/dashboard-dark.webp"><img src="docs/images/dashboard-light.webp" alt="Overview"></picture><br><b>Overview</b><br>Status and connect</td>
-    <td width="33%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/logs-dark.webp"><img src="docs/images/logs-light.webp" alt="Logs"></picture><br><b>Logs</b><br>Requests and speed</td>
-    <td width="33%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/usage-dark.webp"><img src="docs/images/usage-light.webp" alt="Usage"></picture><br><b>Usage</b><br>Requests and cost</td>
-  </tr>
-  <tr>
-    <td width="33%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/accounts-dark.webp"><img src="docs/images/accounts-light.webp" alt="Accounts"></picture><br><b>Accounts</b><br>State and quota</td>
-    <td width="33%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/settings-dark.webp"><img src="docs/images/settings-light.webp" alt="Settings"></picture><br><b>Settings</b><br>Edit config in page</td>
-    <td width="33%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/playground-dark.webp"><img src="docs/images/playground-light.webp" alt="API playground"></picture><br><b>API playground</b><br>Send requests in four protocols</td>
-  </tr>
-</table>
-
 ## Features
 
 - **OpenAI compatible**: `/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/files`, `/v1/audio/*`, `/v1/videos`, `/v1/models`
@@ -53,7 +40,7 @@ Convert Google Gemini Web into OpenAI, Claude, and Gemini compatible APIs.
 | `gemini-video` | Video | Video generation |  |  |
 | `gemini-music` | Music | Music generation |  |  |
 | `gemini-canvas` | Canvas | Documents and code (hidden by default; toggle on Models page) |  |  |
-| `gemini-deep-research` | Deep Research | Research reports |  |  |
+| `gemini-deep-research`, `gemini-<model>-deep-research` | Deep Research | Research reports (selectable per account catalog model) |  |  |
 | `gemini-guided-learning` | Guided Learning | Guided learning (hidden by default; toggle on Models page) |  |  |
 
 - **Model catalog**: at startup the service reads each account's live Gemini Web model catalog and official tools; `/v1/models` is the runtime source of truth. IDs are derived from the model names in the website menu, the website's usage descriptions become `description`, and new models appear automatically; model IDs may carry a `models/` or `google/` prefix
@@ -64,8 +51,8 @@ Convert Google Gemini Web into OpenAI, Claude, and Gemini compatible APIs.
 - **Tool models**: tool IDs appear only for accounts that have the corresponding official tool and run on that account's official default model
 - **Images**: the image IDs work with conversational image requests and `/v1/images/*` (`n` up to 10); `size` and `imageConfig.aspectRatio` support 1:1, 9:16, 3:4, 4:3, 16:9, 2:3, 21:9, 1:8, and 8:1 (`gemini-gif` and `gemini-video-gif` snap to 16:9 or 9:16)
 - **Video**: for video IDs, `imageConfig.aspectRatio` supports landscape 16:9 and portrait 9:16
-- **Chat history**: Task, Deep Research, animated GIF, and video requests use saved chats; Deep Research, animated GIF, and video chats remain in the account history, and with `GEMINI_SAVE_HISTORY=false` (the default) a Task chat is deleted from the account together with its task record once generation has ended for over a minute without a follow-up, or when the service stops
-- **Deep Research**: the research plan and progress are returned as reasoning and the report as text, with the report's citations returned as web sources in each protocol's citation fields; a run usually takes over ten minutes, so set the client request timeout longer than that
+- **Chat history**: Task, Deep Research, animated GIF, music, and video requests use saved chats; with `GEMINI_SAVE_HISTORY=false` (the default), newly created chats from these requests are deleted from the account history once generation has ended for over a minute without a follow-up, or when the service stops (Task chats are deleted together with their task records)
+- **Deep Research**: the research plan and progress are returned as reasoning and the report as text, with the report's citations returned as web sources in each protocol's citation fields; a run usually takes over ten minutes, so set the client request timeout longer than that; `deep-research*` agents in `/v1beta/interactions` map to `gemini-deep-research` (the web interface has no separate Deep Research Max tier)
 - **Quotas**: context windows, model access, and quotas depend on the account's plan and region; account usage is shown on the admin Accounts page
 - **Token usage**: text input, visible output, and reasoning summaries are counted with a local Gemini tokenizer; the token counting endpoints estimate images, audio, video, and PDFs with the Gemini API counting rules
 
@@ -86,7 +73,7 @@ Download the `windows-amd64.zip` package from [Releases](https://github.com/Mag1
 - The console opens in a desktop window that uses the system WebView2 runtime; the app stays in the tray after the window closes, and the tray menu copies the API address and toggles launch at login
 - The window runs in its own process; if it fails and exits, the API and the tray keep running and the window can be reopened from the tray
 - Double-clicking `gemini-web2api.exe` again brings back the running window
-- Import accounts from local Chrome, cookies, or remote pairing on the console's Import account page
+- Import accounts from local Chrome, a fingerprint browser, cookies, or remote pairing on the console's Import account page
 - `.env`, `auth/`, and `data/` all live in the folder containing `gemini-web2api.exe`
 
 To run commands from cmd or PowerShell, write them as `cmd /c start /wait gemini-web2api.exe <arguments>` so the prompt returns after the program exits:
@@ -109,7 +96,7 @@ Download the desktop build for your system from [Releases](https://github.com/Ma
 - The macOS app is ad-hoc signed; if the system blocks the first launch, click Open Anyway under System Settings → Privacy & Security, or run `xattr -dr com.apple.quarantine Gemini-Web2API.app` in Terminal and open it again
 - The desktop app opens the console in a window; on macOS, closing the window leaves only the menu bar icon and hides the Dock icon, and the menu bar icon or reopening the app brings the window back; on Linux, closing the window quits the app
 - The tray and menu bar menu copies the API address and toggles launch at login, and follows the console language
-- Import accounts from local Chrome, cookies, or remote pairing on the console's Import account page
+- Import accounts from local Chrome, a fingerprint browser, cookies, or remote pairing on the console's Import account page
 - `.env`, `auth/`, and `data/` live in the data directory listed above
 
 ### Manual start
@@ -152,16 +139,22 @@ Paste the one-line value of a request's `Cookie` header:
 .\gemini-web2api.exe setup --cookie "SAPISID=...; __Secure-1PSID=..."
 ```
 
-Import Playwright `storage-state.json`, browser-exported cookie JSON, and Netscape `cookies.txt` files with `--cookie-file`, or paste them into the console's Import from cookie form:
+Import Playwright `storage-state.json`, browser-exported cookie JSON, and Netscape `cookies.txt` files with `--cookie-file`, or paste them, choose the file, or drop it onto the box in the console's Import from cookie form, which also accepts a Copy as cURL command from DevTools:
 
 ```powershell
 .\gemini-web2api.exe setup --cookie-file storage-state.json
 ```
 
-- Without `--id`, `--cookie` and `--cookie-file` name the account after the signed-in email
+Import directly from a browser running with a remote debugging port (Chromium CDP or Firefox WebDriver BiDi, such as a fingerprint browser). Only Google cookies are read; the address accepts `host:port`, `http(s)://`, or `ws(s)://`:
+
+```powershell
+.\gemini-web2api.exe setup --cdp 127.0.0.1:9222
+```
+
+- Without `--id`, `--cookie`, `--cookie-file`, and `--cdp` name the account after the signed-in email
 - A `storage-state.json` that includes `accounts.google.com` session cookies automatically obtains `gemini.google.com` `OSID` cookies during initialization
 
-When the cookies come from a browser signed in to several Google accounts, select the account with `--authuser`, the `N` in `gemini.google.com/u/N/app` (default 0). The console's cookie import lists the accounts signed in to the pasted cookies automatically:
+When the cookies come from a browser signed in to several Google accounts, select the account with `--authuser`, the `N` in `gemini.google.com/u/N/app` (default 0). The console's fingerprint browser and cookie imports list the signed-in accounts automatically:
 
 ```powershell
 .\gemini-web2api.exe setup --cookie-file cookies.txt --id account-name --authuser 1
@@ -209,6 +202,7 @@ docker compose up -d
 ## Accounts and sign-in state
 
 - **Chrome import**: setup scans local Chrome accounts and briefly starts an isolated temporary Chrome process to read the App-Bound master key; existing Chrome windows and profiles remain untouched. The import saves the OAuth renewal material and device-bound session parameters needed to renew cookies after Chrome exits, and the account renews automatically when its session expires
+- **Fingerprint browser import**: connects to a Chromium or Firefox-based browser with a remote debugging port and reads only Google cookies; works while those cookies remain valid and cannot perform OAuth renewal, so import again after they expire
 - **Cookie import**: works while those cookies remain valid and cannot perform OAuth renewal; import again after they expire
 - **Cookie rotation**: while running, the service rotates each account's sign-in cookies every 10 minutes, as the Gemini website does, and refreshes the device-bound session of Chrome-imported accounts with the local device key before its bound cookies expire. Cookies that change in a response are written back to `auth/<account>/storage-state.json` and reused after a restart
 - **Linux and macOS**: a copied `auth` directory works. Accounts whose `storage-state.json` has `wrappedBindingKey` (renewal material bound to the original device) work until their cookies expire and can be kept renewed from the original Windows device with `setup --remote`; other Chrome-imported accounts renew automatically on any system
@@ -338,7 +332,7 @@ agy
 POST   /mcp
 ```
 
-MCP clients connect to `http://127.0.0.1:8007/mcp` over Streamable HTTP with the same authentication as the API. Tools: `web_search` (answers after a Google search and lists the sources), `generate_image` (creates or edits images), `generate_music`, `create_video_task` and `get_video_status`, `start_deep_research` and `get_deep_research`; each tool's `model` argument accepts the catalog models for that feature.
+MCP clients connect to `http://127.0.0.1:8007/mcp` over Streamable HTTP with the same authentication as the API. Tools: `web_search` (answers after a Google search and lists the sources), `generate_image` (creates or edits images), `generate_music`, `create_video_task` and `get_video_status`, `start_deep_research` and `get_deep_research`; each tool's `model` argument accepts the catalog models for that feature; when called with a `progressToken`, the two Deep Research tools wait for the report and send progress notifications until it is done.
 
 ### Service status
 
@@ -356,18 +350,19 @@ The `X-Gemini-Web2API-Account: <account ID>` request header routes the request t
 
 Open `http://127.0.0.1:8007/` in a browser for the console, which uses the `/api/*` endpoints.
 
-- **Connect**: the Connect page lists the base URLs of the three protocols and ready-made configuration for Claude Code, Codex, OpenCode, OpenClaw, omp, Magpie, Cherry Studio, SillyTavern, and curl with the selected model; Connection test lists models with the selected API key and sends the shortest request to the selected model, showing the result, duration, and error reason per request
-- **Import accounts**: pasting cookies lists the accounts signed in to them; the import of the selected accounts runs in the background on the service and continues after you leave the page, which shows the progress and failure reason of each account; re-importing an account that is already imported keeps its disabled state, and keeps its fixed proxy when the proxy field is left empty
+- **Connect**: the Connect page lists the base URLs of the three protocols and ready-made configuration for Claude Code, Codex, OpenCode, OpenClaw, omp, Magpie, Cherry Studio, SillyTavern, and curl with the selected model, plus setup instructions you can paste into an AI agent such as Claude Code or Codex; Connection test lists models with the selected API key and sends the shortest request to the selected model, showing the result, duration, and error reason per request
+- **Import accounts**: imports from local Chrome, a fingerprint browser running with a remote debugging port (auto-scans local ports or accepts a manual address, supports Chromium CDP and Firefox WebDriver BiDi, and reads only Google cookies), pasted cookies, or remote pairing; fingerprint browser and cookie imports list the signed-in accounts automatically; the import of the selected accounts runs in the background on the service and continues after you leave the page, which shows the progress and failure reason of each account; re-importing an account that is already imported keeps its disabled state, and keeps its fixed proxy when the proxy field is left empty
 - **Warm up**: Warm up on the All accounts page sends one minimal generation request for each selected account and model and lists the result, duration, and failure reason per row; the requests appear in the request records; disabled accounts can be warmed up too and stay disabled afterwards
 - **Listen port**: when the configured port falls inside a range reserved by Windows (Hyper-V, WSL2, Docker), the service listens on the next available port and the console shows the actual address at the top
 - **Remote access**: only local connections are accepted by default; with `ADMIN_AUTH_ENABLED=true`, `ADMIN_PASSWORD`, and `LISTEN_ADDR` on an externally reachable address, other devices can sign in; after 5 consecutive failed sign-ins from one client, sign-in from that client returns 429 with `Retry-After` for 60 seconds
-- **Reverse proxy**: the proxy must pass the browser's original `Host` header to the service and forward the client address in `X-Forwarded-For`; the client address forwarded by a reverse proxy on the same machine is used for the local-access check, sign-in rate limiting, and request records. The service also works under a subpath: open the console at that subpath and add the same prefix to client base URLs. nginx example:
+- **Reverse proxy**: the proxy must pass the browser's original `Host` header to the service and forward the client address in `X-Forwarded-For`; the client address forwarded by a reverse proxy on the same machine is used for the local-access check, sign-in rate limiting, and request records. The service also works under a subpath: open the console at that subpath and add the same prefix to client base URLs; when the proxy declares the subpath in `X-Forwarded-Prefix`, file URIs, video download URLs, and upload URLs carry that prefix. nginx example:
 
   ```nginx
   location /gemini/ {
       proxy_pass http://127.0.0.1:8007/;
       proxy_set_header Host $http_host;
       proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+      proxy_set_header X-Forwarded-Prefix /gemini;
       proxy_buffering off;
   }
   ```
@@ -378,7 +373,7 @@ Open `http://127.0.0.1:8007/` in a browser for the console, which uses the `/api
   - Invalid values in `.env` run with the default and are listed at the top of the settings page
   - Settings set by process environment variables or `--auth` and `--listen` show their source and are read-only
 - **Online update**:
-  - The About page shows the latest GitHub release and its notes; after confirmation the command-line and desktop builds download the package for the current platform, verify its SHA-256, replace the executable, and restart into the new version, showing download progress meanwhile; the new version deletes the replaced files when it starts
+  - The About page shows the latest GitHub release and its notes; after confirmation the command-line and desktop builds download the package for the current platform, replace the executable, and restart into the new version, showing download progress meanwhile; the new version deletes the replaced files when it starts
   - Downloads go through the first proxy in `PROXY`, or the system proxy when it is unset
   - Docker deployments update with the image
 
@@ -408,6 +403,7 @@ Use `http://127.0.0.1:8007/v1` as the OpenAI SDK base URL. Claude and Google Gen
 | `FAKE_STREAM` | Collect the complete result before sending a streaming response | `false` |
 | `GEMINI_AUTH_STATES` | Auth file or directory, comma-separated | `auth` |
 | `LISTEN_ADDR` | Service listener | `127.0.0.1:8007` |
+| `OPEN_UI` | Open the console in the browser after CLI startup (`true` or `false`; explicit `--open-ui` takes precedence) | unset (opens when started without arguments) |
 | `PROXY_API_KEY` | Local 2API access keys, comma-separated | empty |
 | `PROXY` | Proxy pool, comma-separated | empty |
 | `MODEL_MAPPING` | External model name to current model ID mapping | empty |
@@ -428,18 +424,38 @@ Use `http://127.0.0.1:8007/v1` as the OpenAI SDK base URL. Claude and Google Gen
 | `API_KEY_ACCOUNTS` | Accounts each API key may use, as `key:account\|account` items separated by commas | empty |
 | `ACCOUNT_ORDER` | Account IDs that `fill-first` uses in turn among accounts with the same context window, separated by commas | empty |
 | `MODEL_ACCOUNTS` | Accounts each model may use, as `model-id:account\|account` items separated by commas | empty |
-| `FIRST_EVENT_HEDGE` | First-output backup request: `auto`, a wait in seconds, or `off` | `auto` |
+| `FIRST_EVENT_HEDGE` | First-output backup request: `auto`, a wait in seconds, or `off` | `off` |
 | `FIRST_EVENT_HEDGE_MODELS` | Model IDs that send first-output backup requests, separated by commas | `gemini-4-carbon` |
+| `FIRST_EVENT_TIMEOUT` | Longest time a single attempt waits for its first upstream event after acquiring an account before cancelling and switching: `off` or positive integer seconds | `off` |
+| `MAX_ACCOUNT_SWITCHES` | How many times one request may switch accounts after a non-quota error such as a 5xx or a dropped stream; `0` keeps the first account | empty (each available account is tried once) |
+| `MAX_QUOTA_SWITCHES` | Maximum account switches on quota exhaustion or rate limits (429) within one request: `off` for unlimited, `0` to disable switching, or a positive integer | `off` |
+| `ACCOUNT_SWITCH_INTERVAL` | Minimum wait in seconds from a failed attempt before switching to the next account within one request: `off` or positive integer seconds | `off` |
 
 - `MODEL_MAPPING` takes comma-separated `alias:model-id` pairs
 - Accounts that fail startup initialization retry at the `ACCOUNT_COOLDOWN` interval
 - With `ROUTING_STRATEGY=round-robin`, requests rotate across accounts starting from a random position; with `fill-first`, the first idle account is preferred: accounts with the largest context window come first, accounts with the same window follow the `ACCOUNT_ORDER` order, and unlisted accounts follow in import order
 - Keys missing from `API_KEY_ACCOUNTS` can use every account; listed keys use only their accounts and never the guest session
 - Models missing from `MODEL_ACCOUNTS` can use every account; listed models pick only from their accounts, together with `API_KEY_ACCOUNTS`. The model details on the console's Models page can also set these accounts
+- `MAX_ACCOUNT_SWITCHES` does not count usage limits or rate limits (controlled separately by `MAX_QUOTA_SWITCHES`, unlimited by default); once the switches are used up, dropped streams and 5xx errors before the first output are still regenerated on the same account up to 3 times
+- `ACCOUNT_SWITCH_INTERVAL` applies only before switching to a different account, stops immediately if the client disconnects, and does not wait before same-account regeneration
 - `FIRST_EVENT_HEDGE` sends the same request from another idle account when the original has not returned its first event for a while and uses whichever answers first; `auto` uses the p95 first-event wait of each model over the last 24 hours
+- `FIRST_EVENT_TIMEOUT` times each attempt independently from acquiring an account until the first content event; when exceeded it cancels the attempt and switches accounts without cooling the account, counts toward `MAX_ACCOUNT_SWITCHES`, returns 504 when no switches remain, and excludes `background: true` requests; when combined with `FIRST_EVENT_HEDGE`, primary and backup attempts time independently and the timeout should exceed the hedge delay
 
-The `--auth` and `--listen` flags override auth paths and the listener address; `--open-ui` controls whether the console opens in the browser after startup, and defaults to on when the program starts without arguments.
+The `--auth` and `--listen` flags override auth paths and the listener address; `--open-ui` takes precedence over `OPEN_UI` to control whether the console opens in the browser after startup, and when neither is set it defaults to on when the program starts without arguments.
 
 ## Documentation
 
-Development guidance is in [docs/development.md](docs/development.md); authentication, payload, and streaming details are in [docs/protocol.md](docs/protocol.md); capturing and realigning after website changes are in [docs/upstream.md](docs/upstream.md); logs and the request ledger are described in [docs/logging.md](docs/logging.md).
+- [Development and contribution](docs/development.md)
+- [Gemini Web protocol reference](docs/protocol.md)
+- [Capturing and realigning with the website](docs/upstream.md)
+- [Runtime logs and request ledger](docs/logging.md)
+
+## 📈 Star History
+
+<a href="https://star-history.com/#Mag1cFall/Gemini-Web2API&Date">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=Mag1cFall/Gemini-Web2API&type=Date&theme=dark" />
+    <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=Mag1cFall/Gemini-Web2API&type=Date" />
+    <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=Mag1cFall/Gemini-Web2API&type=Date" />
+  </picture>
+</a>

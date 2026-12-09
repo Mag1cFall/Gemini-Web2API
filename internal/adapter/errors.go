@@ -182,7 +182,7 @@ func openAIErrorType(status int) string {
 func writeOpenAIError(c *gin.Context, status int, code string, message string) {
 	message = publicMessage(c, message)
 	logging.FromContext(c.Request.Context()).Fail(status, message)
-	c.JSON(status, gin.H{"error": openAIErrorObject(status, code, retryMessage(message, setRetryAfter(c, status)))})
+	c.JSON(status, gin.H{"error": openAIErrorObject(status, code, retryMessage(publicErrorText(status, message), setRetryAfter(c, status)))})
 }
 
 // openAIError 是 OpenAI 错误对象，字段按官方顺序
@@ -203,14 +203,14 @@ func writeClaudeError(c *gin.Context, status int, errorType string, message stri
 	logging.FromContext(c.Request.Context()).Fail(status, message)
 	c.JSON(status, fieldorder.Official("anthropic", gin.H{
 		"type":  "error",
-		"error": gin.H{"type": errorType, "message": retryMessage(message, setRetryAfter(c, status))},
+		"error": gin.H{"type": errorType, "message": retryMessage(publicErrorText(status, message), setRetryAfter(c, status))},
 	}))
 }
 
 func writeGeminiError(c *gin.Context, status int, statusName string, message string) {
 	message = publicMessage(c, message)
 	logging.FromContext(c.Request.Context()).Fail(status, message)
-	c.JSON(status, fieldorder.Official("gemini", gin.H{"error": geminiErrorObject(status, statusName, message, setRetryAfter(c, status))}))
+	c.JSON(status, fieldorder.Official("gemini", gin.H{"error": geminiErrorObject(status, statusName, publicErrorText(status, message), setRetryAfter(c, status))}))
 }
 
 // geminiErrorObject 返回 Gemini 错误对象，seconds 大于 0 时 details 带该时长的 google.rpc.RetryInfo
@@ -322,11 +322,16 @@ func serverErrorPrefix(status int) string {
 	return ""
 }
 
+// publicErrorText 为 5xx 公开错误文本加上官方 API 英文开头
+func publicErrorText(status int, message string) string {
+	return serverErrorPrefix(status) + message
+}
+
 // streamFailure 记录流式响应头发出后的失败并返回去掉上游 URL、查询串与账号 ID 的错误，5xx 错误以官方 API 的英文说明开头，429、503 错误在末尾写明重试秒数
 func streamFailure(c *gin.Context, err error) error {
 	status := upstreamStatus(err)
 	logging.FromContext(c.Request.Context()).Fail(status, err.Error())
-	return errors.New(retryMessage(serverErrorPrefix(status)+publicMessage(c, err.Error()), retryAfterFor(c, status)))
+	return errors.New(retryMessage(publicErrorText(status, publicMessage(c, err.Error())), retryAfterFor(c, status)))
 }
 
 // unavailableCapability 返回 Gemini Web 不提供某项能力的说明

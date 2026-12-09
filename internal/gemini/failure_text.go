@@ -10,15 +10,19 @@ import (
 // ErrUpstreamFailureText 表示 Gemini Web 用固定失败文字代替回答
 var ErrUpstreamFailureText = errors.New("官网返回了固定的失败回复")
 
-// upstreamFailureTexts 为 Gemini Web 以正文形式返回的已知固定失败文字
+// upstreamFailureTexts 为 Gemini Web 以正文形式返回的已知固定失败文字，规范化空白与弯引号后比较
 var upstreamFailureTexts = []string{
 	"Sorry, something went wrong. Please try your request again.",
 	"Something went wrong. Please try again.",
-	"Something went wrong.",
+	"Something went wrong. Please try again later.",
 	"I encountered an error doing what you asked. Could you try again?",
 	"I seem to be encountering an error. Can I try something else for you?",
 	"I'm having a hard time fulfilling your request. Can I help you with something else instead?",
 	"Normally I can help with things like this, but I don't seem to have access to that content. You can try again or ask me for something else.",
+	"Our servers are at capacity. Please try again later.",
+	"Our servers are currently overloaded. Please try again later.",
+	"我们的服务器已达负载上限。请稍后再试。",
+	"我們的伺服器已達負載上限。請稍後再試。",
 	"请恕我爱莫能助，我只是一个语言模型，不能理解或回复你的这个问题。",
 	"身为一个语言模型，我没办法提供这方面的帮助。",
 	"我只会生成文本，你提出的问题超出了我的程序逻辑范畴。",
@@ -30,11 +34,20 @@ var upstreamFailureTexts = []string{
 	"我只是一个文本 AI，在这方面没法帮到你。",
 	"由于程序代码的局限，我没法办到。",
 	"我只是一个语言模型，无法提供这方面的帮助。",
-	"我只是文字型 AI，這件事無法幫忙。",
-	"我只是個語言模型，無法了解此內容，所以無法幫助你。",
 	"我是語言模型，這件事恐怕幫不上忙。",
+	"我是語言模型，沒有能力幫這個忙。",
+	"我只是個語言模型，這件事幫不上忙。",
+	"這件事我幫不了忙，我只是個語言模型。",
+	"我只能處理及生成文字內容，這件事我幫不上忙。",
 	"我幫不上忙，因為我只是個語言模型。",
 	"我只是個語言模型，沒有必要的相關資訊或能力，所以幫不上忙。",
+}
+
+var failureTextReplacer = strings.NewReplacer("\u2019", "'", "\u2018", "'")
+
+// normalizeFailureText 折叠空白并统一弯引号为直单引号，避免上游排版差异漏判固定失败回复
+func normalizeFailureText(text string) string {
+	return strings.Join(strings.Fields(failureTextReplacer.Replace(text)), " ")
 }
 
 // ErrInputBlocked 表示 Gemini Web 按输入本身拦截了请求，同一输入重发仍被拦截
@@ -52,6 +65,7 @@ var errorCardPattern = regexp.MustCompile(`^http://googleusercontent\.com/card_c
 // failureTextGuard 在主候选正文仍可能是失败回复或过滤提示时暂缓正文事件，结束时按输入拦截返回不可重试错误，上游标为失败回复或最终正文整段为固定失败文字则返回可重试错误
 type failureTextGuard struct {
 	emit    func(Event) error
+	report  bool
 	pending []Event
 	text    string
 	// released 是已放行的主候选正文快照
@@ -61,12 +75,19 @@ type failureTextGuard struct {
 	// flagged 表示上游元数据把本次回答标为失败回复
 	flagged bool
 	// media 表示主候选带有媒体，官网在失败文字旁仍交付视频时按正常回答处理
-	media   bool
+	media bool
+	// prompt 是本次请求的提示词，其中已含某条固定失败文字时，同文的回答是用户要求的翻译或复述
+	prompt  string
 	decided bool
 }
 
 func newFailureTextGuard(emit func(Event) error) *failureTextGuard {
 	return &failureTextGuard{emit: emit}
+}
+
+// newReportFailureTextGuard 创建用于 Deep Research 报告轮的失败文字守卫，命中来源带 report: 前缀以与普通生成分开统计
+func newReportFailureTextGuard(emit func(Event) error) *failureTextGuard {
+	return &failureTextGuard{emit: emit, report: true}
 }
 
 // Emit 转发事件，正文可能是失败回复或过滤提示时暂存，结束时按 failure 返回错误
@@ -146,17 +167,47 @@ func (g *failureTextGuard) holding() bool {
 // failure 返回本次回答的错误：过滤提示之后改写为带失败回复标记、不是固定失败文字的拒答时为输入拦截，失败回复为可重试错误，正常回答为 nil
 func (g *failureTextGuard) failure() error {
 	switch {
-	case g.notice != "" && g.flagged && !g.media && !isFailureText(g.text):
+	case g.notice != "" && g.flagged && !g.media && !g.failureText():
 		return &ProtocolError{HTTPStatus: 400, Code: 400, Message: g.notice, Cause: ErrInputBlocked}
 	case g.failed():
-		return failureTextError(g.text)
+		return failureTextError(g.text, g.failureSource())
 	}
 	return nil
 }
 
 // failed 报告本次回答是否为失败回复
 func (g *failureTextGuard) failed() bool {
-	return !g.media && (g.flagged || isFailureText(g.text))
+	return !g.media && (g.flagged || g.failureText())
+}
+
+// failureText 报告最终正文是否整段为固定失败文字，提示词中已含这段文字时不算
+func (g *failureTextGuard) failureText() bool {
+	if !isFailureText(g.text) {
+		return false
+	}
+	return g.prompt == "" || !strings.Contains(normalizeFailureText(g.prompt), normalizeFailureText(g.text))
+}
+
+// failureSource 返回本次失败回复的命中来源，区分普通生成（stream:）与报告轮（report:）以及 payload[31] 标记与文字表
+func (g *failureTextGuard) failureSource() string {
+	prefix := "stream:"
+	if g.report {
+		prefix = "report:"
+	}
+	if errorCardPattern.MatchString(strings.TrimSpace(g.text)) {
+		return prefix + "error_card"
+	}
+	matchedText := isKnownFailureText(g.text)
+	switch {
+	case g.flagged && matchedText:
+		return prefix + "flag+text"
+	case g.flagged:
+		return prefix + "flag"
+	case matchedText:
+		return prefix + "text"
+	default:
+		return prefix + "flag"
+	}
 }
 
 func isFailureTextPrefix(text string) bool {
@@ -164,8 +215,22 @@ func isFailureTextPrefix(text string) bool {
 	if strings.HasPrefix(errorCardPrefix, trimmed) || strings.HasPrefix(trimmed, errorCardPrefix) && strings.Trim(trimmed[len(errorCardPrefix):], "0123456789") == "" {
 		return true
 	}
+	normalized := normalizeFailureText(text)
+	if normalized == "" {
+		return true
+	}
 	for _, failure := range upstreamFailureTexts {
-		if strings.HasPrefix(failure, trimmed) {
+		if strings.HasPrefix(failure, normalized) {
+			return true
+		}
+	}
+	return false
+}
+
+func isKnownFailureText(text string) bool {
+	normalized := normalizeFailureText(text)
+	for _, failure := range upstreamFailureTexts {
+		if normalized == failure {
 			return true
 		}
 	}
@@ -173,28 +238,23 @@ func isFailureTextPrefix(text string) bool {
 }
 
 func isFailureText(text string) bool {
-	trimmed := strings.TrimSpace(text)
-	if errorCardPattern.MatchString(trimmed) {
+	if errorCardPattern.MatchString(strings.TrimSpace(text)) {
 		return true
 	}
-	for _, failure := range upstreamFailureTexts {
-		if trimmed == failure {
-			return true
-		}
-	}
-	return false
+	return isKnownFailureText(text)
 }
 
-func failureTextError(text string) *ProtocolError {
+func failureTextError(text string, source string) *ProtocolError {
 	message := fmt.Sprintf("官网返回了固定的失败回复：%s", strings.TrimSpace(text))
 	if errorCardPattern.MatchString(strings.TrimSpace(text)) {
 		message = "官网返回了“出错了，请重试”的错误卡片"
 	}
 	return &ProtocolError{
-		HTTPStatus: 502,
-		Code:       502,
-		Message:    message,
-		Retryable:  true,
-		Cause:      ErrUpstreamFailureText,
+		HTTPStatus:    502,
+		Code:          502,
+		Message:       message,
+		Retryable:     true,
+		Cause:         ErrUpstreamFailureText,
+		FailureSource: source,
 	}
 }

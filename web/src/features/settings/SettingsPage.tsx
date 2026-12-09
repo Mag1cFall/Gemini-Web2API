@@ -20,8 +20,14 @@ import { toast } from '@/components/ui/toast'
 import { Tooltip } from '@/components/ui/tooltip'
 import { useAccountLabel, useAccounts } from '@/features/accounts/queries'
 import { useModels } from '@/features/models/queries'
-import { formatAccountBindings, maskKey, parseAccountBindings } from '@/features/settings/apiKeys'
+import {
+  formatAccountBindings,
+  maskKey,
+  parseAccountBindings,
+  splitApiKeys,
+} from '@/features/settings/apiKeys'
 import { DirectoryDialog } from '@/features/settings/DirectoryDialog'
+import { setSettingsDirty } from '@/features/settings/dirty'
 import { ListInput } from '@/features/settings/ListInput'
 import { settingsMessages } from '@/features/settings/messages'
 import { OrderList } from '@/features/settings/OrderList'
@@ -31,8 +37,8 @@ import { configKey, proxiesKey, useConfig } from '@/features/settings/queries'
 import { type ConfigPatch, editableKeys, type ServiceConfig } from '@/features/settings/types'
 import { type SettingErrors, validateSettings } from '@/features/settings/validate'
 import { FilterMenu } from '@/features/usage/FilterMenu'
-import { api } from '@/lib/api'
-import { useKeepPage } from '@/lib/desktop'
+import { api, ApiError } from '@/lib/api'
+import { isDesktop, useKeepPage } from '@/lib/desktop'
 import { formatDuration } from '@/lib/format'
 import { fill, useI18n, useMessages } from '@/lib/i18n'
 
@@ -73,6 +79,10 @@ const envNames: Record<string, string> = {
   model_accounts: 'MODEL_ACCOUNTS',
   first_event_hedge: 'FIRST_EVENT_HEDGE',
   first_event_hedge_models: 'FIRST_EVENT_HEDGE_MODELS',
+  first_event_timeout: 'FIRST_EVENT_TIMEOUT',
+  max_account_switches: 'MAX_ACCOUNT_SWITCHES',
+  max_quota_switches: 'MAX_QUOTA_SWITCHES',
+  account_switch_interval: 'ACCOUNT_SWITCH_INTERVAL',
 }
 
 // LockedContext 提供由环境变量或启动参数决定的配置项，键为 .env 名
@@ -206,7 +216,7 @@ function KeyAccounts({
   }
   const label = (id: string) => accounts.find((item) => item.account_id === id)?.email ?? id
   return (
-    <ul className="flex w-full flex-col gap-2">
+    <ul className="flex max-h-[240px] w-full flex-col gap-2 overflow-y-auto p-px">
       {keys.map((key) => {
         const selected = bindings.get(key) ?? []
         return (
@@ -273,12 +283,19 @@ function HedgeStats() {
   )
 }
 
-// LeaveGuard 在有未保存改动时拦截站内跳转并询问是否离开，关闭或刷新标签页时由浏览器询问
+// inSettings 判断路径是否位于设置页内，切换设置标签不触发离开确认
+function inSettings(pathname: string) {
+  return pathname === '/settings' || pathname.startsWith('/settings/')
+}
+
+// LeaveGuard 在有未保存改动时拦截离开设置页的站内跳转并询问是否离开，关闭或刷新标签页时由浏览器询问
 function LeaveGuard({ dirty }: { dirty: boolean }) {
   const m = useMessages(settingsMessages)
   const blocker = useBlocker(
     ({ currentLocation, nextLocation }) =>
-      dirty && currentLocation.pathname !== nextLocation.pathname,
+      dirty &&
+      currentLocation.pathname !== nextLocation.pathname &&
+      !(inSettings(currentLocation.pathname) && inSettings(nextLocation.pathname)),
   )
   useEffect(() => {
     if (!dirty) return
@@ -329,6 +346,7 @@ function LeaveGuard({ dirty }: { dirty: boolean }) {
 // SettingsPage 按标签页编辑 .env 中的服务配置，格式错误在该行即时显示，有改动时底部浮出保存栏，离开前确认
 export function SettingsPage() {
   const m = useMessages(settingsMessages)
+  const { language } = useI18n()
   const client = useQueryClient()
   const navigate = useNavigate()
   const { section } = useParams()
@@ -340,7 +358,22 @@ export function SettingsPage() {
   const [edited, setEdited] = useState<ServiceConfig | null>(null)
   const [password, setPassword] = useState('')
   const [browsing, setBrowsing] = useState<{ start: string; replace: (path: string) => void }>()
-  useKeepPage(edited !== null || password !== '')
+  const [picking, setPicking] = useState(false)
+  const hasChanges =
+    password !== '' ||
+    (edited !== null &&
+      config.data !== undefined &&
+      editableKeys.some((key) => edited[key] !== config.data[key]))
+  useKeepPage(hasChanges)
+  useEffect(() => {
+    setSettingsDirty(hasChanges, () => {
+      setEdited(null)
+      setPassword('')
+    })
+    return () => {
+      setSettingsDirty(false)
+    }
+  }, [hasChanges])
   const save = useMutation({
     mutationFn: (patch: ConfigPatch) =>
       api<ServiceConfig>('/api/config', { method: 'PUT', json: patch }),
@@ -387,6 +420,9 @@ export function SettingsPage() {
     password: m.errorPassword,
     incomplete: m.errorPairIncomplete,
     duplicate: m.errorPairDuplicate,
+    switches: m.errorMaxAccountSwitches,
+    nonNegativeInt: m.errorNonNegativeInt,
+    positiveInt: m.errorPositiveInt,
   }
   const errorOf = (key: keyof SettingErrors) => {
     const problem = problems[key]
@@ -421,6 +457,10 @@ export function SettingsPage() {
     model_accounts: m.modelAccounts,
     first_event_hedge: m.firstEventHedge,
     first_event_hedge_models: m.hedgeModels,
+    first_event_timeout: m.firstEventTimeout,
+    max_account_switches: m.maxAccountSwitches,
+    max_quota_switches: m.maxQuotaSwitches,
+    account_switch_interval: m.accountSwitchInterval,
   }
   const ordered = value.account_order.split(',').filter(Boolean)
   const accountOrder = [
@@ -430,6 +470,18 @@ export function SettingsPage() {
   const hedgeMode = ['off', 'auto'].includes(value.first_event_hedge)
     ? value.first_event_hedge
     : 'fixed'
+  const firstEventTimeoutValue = value.first_event_timeout ?? 'off'
+  const firstEventTimeoutMode = firstEventTimeoutValue === 'off' ? 'off' : 'custom'
+  const maxQuotaSwitchesValue = value.max_quota_switches ?? 'off'
+  const maxQuotaSwitchesMode = maxQuotaSwitchesValue === 'off' ? 'off' : 'custom'
+  const switchIntervalValue = value.account_switch_interval ?? 'off'
+  const switchIntervalMode = switchIntervalValue === 'off' ? 'off' : 'custom'
+  const timeoutShorterThanHedge =
+    firstEventTimeoutMode === 'custom' &&
+    hedgeMode === 'fixed' &&
+    firstEventTimeoutValue !== '' &&
+    value.first_event_hedge !== '' &&
+    Number(firstEventTimeoutValue) <= Number(value.first_event_hedge)
   const envLabel = (key: string) =>
     labels[Object.keys(envNames).find((field) => envNames[field] === key) ?? ''] ?? key
   const text = (key: 'listen_addr' | 'admin_username', placeholder = '') => (
@@ -496,7 +548,9 @@ export function SettingsPage() {
       {original.restart_required && (
         <Callout tone="warning" role="status">
           {fill(m.pendingRestart, {
-            fields: original.restart_fields.map((field) => labels[field] ?? field).join('、'),
+            fields: new Intl.ListFormat(language, { style: 'narrow', type: 'conjunction' }).format(
+              original.restart_fields.map((field) => labels[field] ?? field),
+            ),
           })}
         </Callout>
       )}
@@ -567,11 +621,38 @@ export function SettingsPage() {
                     variant="ghost"
                     size="icon"
                     aria-label={m.browse}
+                    disabled={picking}
                     onClick={() => {
-                      setBrowsing({
-                        start: value.auth_states.split(',')[index]?.trim() ?? '',
-                        replace,
-                      })
+                      const start = value.auth_states.split(',')[index]?.trim() ?? ''
+                      if (!isDesktop) {
+                        setBrowsing({ start, replace })
+                        return
+                      }
+                      setPicking(true)
+                      void api<{ path: string }>(
+                        '/api/paths/pick?path=' + encodeURIComponent(start),
+                        { method: 'POST' },
+                      )
+                        .then(
+                          (result) => {
+                            if (result.path) replace(result.path)
+                          },
+                          (error: unknown) => {
+                            if (error instanceof ApiError && error.status === 404) {
+                              setBrowsing({ start, replace })
+                              return
+                            }
+                            toast({
+                              tone: 'error',
+                              title: fill(m.browseFailed, {
+                                message: error instanceof Error ? error.message : String(error),
+                              }),
+                            })
+                          },
+                        )
+                        .finally(() => {
+                          setPicking(false)
+                        })
                     }}
                   >
                     <FolderOpen size={16} aria-hidden />
@@ -678,6 +759,102 @@ export function SettingsPage() {
               }}
             />
           </SettingRow>
+          <SettingRow
+            id="max_account_switches"
+            label={m.maxAccountSwitches}
+            hint={m.maxAccountSwitchesHint}
+            error={errorOf('max_account_switches')}
+          >
+            <Input
+              id="max_account_switches"
+              inputMode="numeric"
+              value={value.max_account_switches ?? ''}
+              placeholder={m.maxAccountSwitchesPlaceholder}
+              aria-invalid={problems.max_account_switches ? true : undefined}
+              aria-describedby="max_account_switches-error"
+              onChange={(event) => {
+                set('max_account_switches', event.target.value)
+              }}
+            />
+          </SettingRow>
+          <SettingRow
+            id="max_quota_switches"
+            label={m.maxQuotaSwitches}
+            hint={m.maxQuotaSwitchesHint}
+            error={errorOf('max_quota_switches')}
+          >
+            <span className="flex items-center gap-2">
+              <Select
+                id="max_quota_switches"
+                label={m.maxQuotaSwitches}
+                value={maxQuotaSwitchesMode}
+                className="min-w-[120px]"
+                onValueChange={(next) => {
+                  set('max_quota_switches', next === 'custom' ? '1' : 'off')
+                }}
+                options={[
+                  { value: 'off', label: m.quotaSwitchesOff },
+                  { value: 'custom', label: m.customOption },
+                ]}
+              />
+              {maxQuotaSwitchesMode === 'custom' && (
+                <>
+                  <NumberInput
+                    aria-label={m.maxQuotaSwitches}
+                    value={
+                      maxQuotaSwitchesValue === '' ? Number.NaN : Number(maxQuotaSwitchesValue)
+                    }
+                    min={0}
+                    max={100}
+                    decreaseLabel={m.decrease}
+                    increaseLabel={m.increase}
+                    onChange={(next) => {
+                      set('max_quota_switches', Number.isNaN(next) ? '' : String(next))
+                    }}
+                  />
+                  <span className="text-sm text-foreground-muted">{m.unitTimes}</span>
+                </>
+              )}
+            </span>
+          </SettingRow>
+          <SettingRow
+            id="account_switch_interval"
+            label={m.accountSwitchInterval}
+            hint={m.accountSwitchIntervalHint}
+            error={errorOf('account_switch_interval')}
+          >
+            <span className="flex items-center gap-2">
+              <Select
+                id="account_switch_interval"
+                label={m.accountSwitchInterval}
+                value={switchIntervalMode}
+                className="min-w-[120px]"
+                onValueChange={(next) => {
+                  set('account_switch_interval', next === 'custom' ? '5' : 'off')
+                }}
+                options={[
+                  { value: 'off', label: m.hedgeOff },
+                  { value: 'custom', label: m.customOption },
+                ]}
+              />
+              {switchIntervalMode === 'custom' && (
+                <>
+                  <NumberInput
+                    aria-label={m.accountSwitchInterval}
+                    value={switchIntervalValue === '' ? Number.NaN : Number(switchIntervalValue)}
+                    min={1}
+                    max={3600}
+                    decreaseLabel={m.decrease}
+                    increaseLabel={m.increase}
+                    onChange={(next) => {
+                      set('account_switch_interval', Number.isNaN(next) ? '' : String(next))
+                    }}
+                  />
+                  <span className="text-sm text-foreground-muted">{m.unitSeconds}</span>
+                </>
+              )}
+            </span>
+          </SettingRow>
           <SettingRow id="routing_strategy" label={m.routingStrategy} hint={m.routingStrategyHint}>
             <Select
               id="routing_strategy"
@@ -763,10 +940,57 @@ export function SettingsPage() {
             {duration('init_timeout', m.initTimeout)}
           </SettingRow>
           <SettingRow
+            id="first_event_timeout"
+            label={m.firstEventTimeout}
+            hint={m.firstEventTimeoutHint}
+            align={timeoutShorterThanHedge ? 'start' : 'center'}
+            error={errorOf('first_event_timeout')}
+          >
+            <span className="flex flex-col items-end gap-2">
+              <span className="flex items-center gap-2">
+                <Select
+                  id="first_event_timeout"
+                  label={m.firstEventTimeout}
+                  value={firstEventTimeoutMode}
+                  className="min-w-[120px]"
+                  onValueChange={(next) => {
+                    set('first_event_timeout', next === 'custom' ? '120' : 'off')
+                  }}
+                  options={[
+                    { value: 'off', label: m.hedgeOff },
+                    { value: 'custom', label: m.customOption },
+                  ]}
+                />
+                {firstEventTimeoutMode === 'custom' && (
+                  <>
+                    <NumberInput
+                      aria-label={m.firstEventTimeout}
+                      value={
+                        firstEventTimeoutValue === '' ? Number.NaN : Number(firstEventTimeoutValue)
+                      }
+                      min={1}
+                      max={3600}
+                      decreaseLabel={m.decrease}
+                      increaseLabel={m.increase}
+                      onChange={(next) => {
+                        set('first_event_timeout', Number.isNaN(next) ? '' : String(next))
+                      }}
+                    />
+                    <span className="text-sm text-foreground-muted">{m.unitSeconds}</span>
+                  </>
+                )}
+              </span>
+              {timeoutShorterThanHedge && (
+                <span className="text-xs text-warning-text">{m.firstEventTimeoutHedgeWarn}</span>
+              )}
+            </span>
+          </SettingRow>
+          <SettingRow
             id="first_event_hedge"
             label={m.firstEventHedge}
             hint={m.firstEventHedgeHint}
             align="start"
+            error={errorOf('first_event_hedge')}
           >
             <span className="flex flex-col items-end gap-2">
               <span className="flex items-center gap-2">
@@ -788,13 +1012,17 @@ export function SettingsPage() {
                   <>
                     <NumberInput
                       aria-label={m.hedgeFixed}
-                      value={Number(value.first_event_hedge)}
+                      value={
+                        value.first_event_hedge === ''
+                          ? Number.NaN
+                          : Number(value.first_event_hedge)
+                      }
                       min={1}
                       max={600}
                       decreaseLabel={m.decrease}
                       increaseLabel={m.increase}
                       onChange={(next) => {
-                        set('first_event_hedge', String(next))
+                        set('first_event_hedge', Number.isNaN(next) ? '' : String(next))
                       }}
                     />
                     <span className="text-sm text-foreground-muted">{m.unitSeconds}</span>
@@ -851,7 +1079,7 @@ export function SettingsPage() {
             align="start"
           >
             <KeyAccounts
-              keys={value.proxy_api_key.split(',').filter(Boolean)}
+              keys={splitApiKeys(value.proxy_api_key)}
               value={value.api_key_accounts}
               onChange={(next) => {
                 set('api_key_accounts', next)

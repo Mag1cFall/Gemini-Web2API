@@ -23,7 +23,7 @@ go build -tags nomsgpack -o gemini-web2api.exe ./cmd/gemini-web2api
 - 不带参数启动会打开浏览器，开发调试时加 `--open-ui=false`
 - 程序从当前目录读取 `.env`；`setup` 与日常服务共同使用 `PROXY`，`setup --proxy` 为本次导入的账号指定代理，并写入认证文件作为该账号运行时的固定出口
 - 认证状态保存在 `auth/`，运行数据与日志保存在 `data/`；这两个目录与 `.env` 都在 `.gitignore` 中，Cookie、refresh token、wrapped binding key、请求日志与账号信息只留在本机
-- 无需读取本机 Chrome 时，用 `setup --cookie "<Cookie value>"` 导入请求头中 `Cookie` 字段的一行值（不带 `--id` 时按首页邮箱生成账号名）；这种状态只使用现有 Cookie，失效后重新导入
+- 无需读取本机 Chrome 时，用 `setup --cdp <地址>` 从开启远程调试端口的 Chromium 或 Firefox 浏览器仅读取 Google 的 Cookie 导入，或用 `setup --cookie "<Cookie value>"` 导入请求头中 `Cookie` 字段的一行值（不带 `--id` 时按首页邮箱生成账号名）；这两种状态只使用现有 Cookie，失效后重新导入
 
 项目结构按职责划分：
 
@@ -32,7 +32,7 @@ cmd/gemini-web2api/  命令入口
 internal/app/        配置加载、实例锁、HTTP 路由与服务生命周期
 internal/accounts/   账号初始化、续签、Cookie 轮换与运行期增删
 internal/admin/      管理端 /api 接口、登录与 .env 写回
-internal/chromeauth/ Chrome 账号发现、OAuthMultilogin、Cookie 导入与远程配对
+internal/chromeauth/ Chrome 账号发现、OAuthMultilogin、指纹浏览器读取、Cookie 导入与远程配对
 internal/auth/       账号状态和原子写回
 internal/config/     环境变量与 .env 的读取、默认值、取值校验与写回
 internal/gemini/     Gemini Web 请求、解码与规范事件
@@ -152,12 +152,12 @@ Windows 托盘图标的消息在 `internal/desktop/menu_windows.go` 处理：
 
 在线更新在 `internal/app/update*.go`：
 
-- **接口**：`GET /api/update` 读取 GitHub 最新发行版本（缓存一小时，`?refresh=1` 重新读取），`POST /api/update` 按发行版本记录的 `sha256:` 摘要校验当前平台的发行包
+- **接口**：`GET /api/update` 经 GitHub 网页 `releases/latest` 跳转与 `releases.atom` 读取最新正式发行版本（缓存一小时，`?refresh=1` 重新读取），`POST /api/update` 经 `releases/download` 直链下载当前平台的发行包并安装
 - **命令行版**：取 `gemini-web2api-<版本>-<系统>-<架构>` 包中的可执行文件，经 `minio/selfupdate` 替换后停机，以原参数加 `--open-ui=false` 启动新版本
 - **桌面版**：Windows 上取同一个 Windows 包，macOS 与 Linux 上取 `gemini-web2api-desktop-<版本>-…` 包，经 Wails 更新器暂存，退出后由更新器的辅助进程替换文件并启动新版本，macOS 替换整个 `Gemini-Web2API.app`；Linux 与 macOS 上新版本暂存在被替换的可执行文件或 `.app` 所在目录，与替换目标位于同一文件系统；重启前先关闭窗口（`internal/desktop/update.go` 的 `beginRestart`），辅助进程启动失败时恢复开窗
 - **环境变量**：重启前移除启动时从 `.env` 写入进程环境的变量，新版本按当前 `.env` 读取配置，启动前已有的环境变量保持优先
 - **旧文件**：Windows 上运行中的可执行文件只能改名，替换后旧文件以 `.gemini-web2api.exe.old`（命令行版，隐藏文件）或 `gemini-web2api.exe.old.<时间戳>`（桌面版）留在同一目录，新版本启动时删除
-- **进度**：安装期间 `GET /api/update` 的 `progress` 给出阶段（`download`、`verify`、`install`、`restart`）与发行包的已下载、总字节数，“关于”页据此显示进度
+- **进度**：安装期间 `GET /api/update` 的 `progress` 给出阶段（`download`、`install`、`restart`）与发行包的已下载、总字节数，“关于”页据此显示进度
 - **其他运行方式**：版本号不是正式 semver 标签的构建按源码构建处理，在 Docker 容器中运行时随镜像更新，“关于”页对这两种运行方式显示对应的更新方法
 
 ## 请求链路
@@ -180,7 +180,9 @@ Windows 托盘图标的消息在 `internal/desktop/menu_windows.go` 处理：
 
 - **入口函数**：OpenAI Chat 为 `ChatCompletionHandler`（`openai_chat.go`），Completions 为 `CompletionHandler`（`completions.go`），Responses 为 `ResponsesHandler`（`responses_handler.go`），Anthropic 为 `ClaudeMessagesHandler`（`claude_handler.go`），Gemini 原生入口由 `GeminiRouterHandler`（`gemini_handler.go`）按 `:action` 分发
 - **中间件顺序**：`router.go` 的公开接口组依次挂 `CORSMiddleware`、`RequestMiddleware`、`AuthMiddleware`，未匹配的路径按前缀返回各协议的 404 或回落到管理端页面
-- **生成执行**：处理函数调用 `runGeneration`，它经 `runGenerationAttempts` 用 `AccountPool.NextForModelExcluding` 取账号并调用 `gemini.Client.Stream`；成功时 `ReportSuccess`，可重试错误时 `ReportFailure` 后换下一个账号；换号只发生在首个可见输出之前
+- **生成执行**：处理函数调用 `runGeneration`，它经 `runGenerationAttempts` 用 `AccountPool.AcquireForModel` 取账号并经 `raceFirstEvent` 调用 `gemini.Client.Stream`；成功时 `ReportSuccess`，可重试错误时 `ReportFailure` 后换下一个账号；换号只发生在首个可见输出之前
+  - **换号上限与间隔**：非额度失败的换号次数受 `MAX_ACCOUNT_SWITCHES` 控制（`SetAccountSwitches`），额度用尽与频率限制（429 与模型降级）的换号次数受 `MAX_QUOTA_SWITCHES` 控制（`SetQuotaSwitches`），达到上限后直接返回上游错误；换到另一个账号前按 `ACCOUNT_SWITCH_INTERVAL`（`SetAccountSwitchInterval`）从上次失败起等满最短间隔（同号重生成不等待，等待期间客户端断开即返回）
+  - **首事件超时**：`FIRST_EVENT_TIMEOUT`（`SetFirstEventTimeout`）在 `startAttempt` 中按次独立计时，收到首个内容事件即停止；到时取消该尝试并换号，计入 `MAX_ACCOUNT_SWITCHES`、不冷却账号，无可用换号时返回 504；经 `withBackgroundJob` 排除 `background: true` 后台请求；三项均在设置保存后于下一次请求生效
 - **账号顺序与模型绑定**：
   - `AccountPool.scopeExcluded`（`internal/balancer/apikey.go`）把请求 API key 在 `API_KEY_ACCOUNTS` 中的账号与目标模型在 `MODEL_ACCOUNTS` 中的账号取交集，范围之外的账号与访客会话不参与选号；模型的可用性、恢复时间、首事件备用请求与不可用原因只计绑定账号，未列出的模型可用全部账号
   - `fill-first` 先取上下文窗口最大的空闲账号，窗口相同时按 `SetAccountOrder` 排好的顺序取第一个：`ACCOUNT_ORDER` 列出的账号在前，其余按导入顺序排在后面
@@ -204,11 +206,11 @@ Windows 托盘图标的消息在 `internal/desktop/menu_windows.go` 处理：
 
 - **启动**：`internal/app` 读取配置后创建 `AccountPool` 与 `accounts.Manager`，`Start` 为每个账号启动独立的初始化与轮换循环，并另建访客会话
 - **管理端操作**：`internal/admin` 的账号接口调用 `Manager` 的对应方法
-  - Chrome 导入、Cookie 导入与远程配对分别经 `ChromeImporter`、`ImportCookie`、`ImportState` 写入认证目录后加入调度；一次 Chrome 导入任务的各账号共用 `chromeauth.OpenChrome` 的账号发现结果与主密钥
-  - 三种导入写入已导入的账号时都经 `auth.Inherit` 沿用原有的停用标记与未重新填写的固定代理
+  - Chrome 导入、指纹浏览器导入、Cookie 导入与远程配对分别经 `ChromeImporter`、`ImportCookie`、`ImportState` 写入认证目录后加入调度；一次 Chrome 导入任务的各账号共用 `chromeauth.OpenChrome` 的账号发现结果与主密钥
+  - 这些导入写入已导入的账号时都经 `auth.Inherit` 沿用原有的停用标记与未重新填写的固定代理
   - 已导入账号的重新导入与配对上传，以及修改代理、保存历史或单账号并发的设置保存，都以新客户端替换账号原有的客户端：新客户端首轮初始化结束前账号状态不变、由原客户端处理请求，结束后改用新客户端并停止原客户端的轮换
-  - Chrome 与 Cookie 导入是 `internal/admin/tasks.go` 的后台任务，发起请求结束后逐个账号继续，进度由 `GET /api/accounts/tasks` 读取
-  - 粘贴的 Cookie 由 `DiscoverCookie` 按 authuser 读出登录邮箱
+  - Chrome、指纹浏览器与 Cookie 导入是 `internal/admin/tasks.go` 的后台任务，发起请求结束后逐个账号继续，进度由 `GET /api/accounts/tasks` 读取
+  - 粘贴的 Cookie 与从指纹浏览器经 CDP 或 WebDriver BiDi 仅读取的 Google Cookie 由 `DiscoverCookie` 按 authuser 读出登录邮箱
 - **预热**：`POST /api/warmup`（`internal/admin/warmup.go`）占用选定账号的请求槽，对选定模型发一条最小生成请求，结果写入请求账本，协议记为 `warmup`
 - **状态读取**：管理端读取 `AccountPool.Status` 并附上各账号首页 `oPEP7c` 的登录邮箱，账号用量读取 `AccountPool.Usage`；官网不提供用量的账号（如 Workspace）的 `FetchUsage` 返回 `gemini.ErrUsageUnavailable`，用量为空且不记为错误
 - **冷却原因**：以代码记录，取值为 `usage_limit`、`rate_limited`、`model_mismatch`、`ip_restricted`、`captcha` 与 `upstream_error`，管理端按代码显示当前语言的文案

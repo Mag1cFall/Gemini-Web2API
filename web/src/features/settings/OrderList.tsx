@@ -54,12 +54,14 @@ export function OrderList({
       setDragging(undefined)
       window.removeEventListener('pointermove', follow)
       window.removeEventListener('pointerup', stop)
+      window.removeEventListener('pointercancel', stop)
     }
     window.addEventListener('pointermove', follow)
     window.addEventListener('pointerup', stop)
+    window.addEventListener('pointercancel', stop)
   }
   return (
-    <ol id={id} className="flex w-full touch-none flex-col gap-1">
+    <ol id={id} className="flex max-h-[240px] w-full flex-col gap-1 overflow-y-auto p-px">
       {items.map((item, index) => (
         <li
           key={item}
@@ -73,7 +75,7 @@ export function OrderList({
           <button
             type="button"
             aria-label={dragLabel}
-            className="flex size-6 shrink-0 cursor-grab items-center justify-center rounded-sm text-foreground-subtle hover:bg-hover active:cursor-grabbing"
+            className="flex size-6 shrink-0 cursor-grab touch-none items-center justify-center rounded-sm text-foreground-subtle hover:bg-hover active:cursor-grabbing"
             onPointerDown={startDrag(index)}
           >
             <GripVertical size={16} aria-hidden />

@@ -12,7 +12,11 @@ func buildGeneratePayload(request GenerateRequest, language string, preferences 
 		}
 		attachments = values
 	}
-	message := []any{"", 0, nil, attachments, nil, nil, 0}
+	promptText := ""
+	if request.researchConfirm {
+		promptText = request.Prompt
+	}
+	message := []any{promptText, 0, nil, attachments, nil, nil, 0}
 	switch {
 	case request.Feature == FeatureVideo:
 		orientation, duration := 1, any(nil)
@@ -104,7 +108,7 @@ func buildGeneratePayload(request GenerateRequest, language string, preferences 
 	inner[61] = []any{}
 	if request.personalIntelligence {
 		inner[67] = 1
-		if temporaryChat || request.FormatOption != 0 || request.tools != nil && request.tools.count > 0 {
+		if temporaryChat || request.FormatOption != 0 || request.Feature == FeatureDeepResearch && !request.researchConfirm || request.tools != nil && request.tools.count > 0 {
 			inner[67] = 0
 		}
 	}

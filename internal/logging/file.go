@@ -26,7 +26,7 @@ func SetFile(path string, enabled bool, maxTotalMB int) error {
 		return nil
 	}
 	if std.file == nil {
-		std.file = &lumberjack.Logger{Filename: path, MaxSize: FileMB, MaxBackups: backups, LocalTime: true}
+		std.file = &lumberjack.Logger{Filename: path, MaxSize: FileMB, MaxBackups: backups, LocalTime: true, Compress: true}
 	}
 	if std.format == "json" {
 		std.fileWrite = newJSONConsole(std.file)

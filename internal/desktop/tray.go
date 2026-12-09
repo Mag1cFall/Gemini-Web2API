@@ -3,8 +3,10 @@
 package desktop
 
 import (
+	"fmt"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"github.com/wailsapp/wails/v3/pkg/application"
@@ -29,10 +31,15 @@ func locale() string {
 
 // tray 是托盘图标与它的菜单，dark 为页面报告的界面配色是否为深色
 type tray struct {
-	app   *application.App
-	shell *shell
-	item  *application.SystemTray
-	dark  atomic.Pointer[bool]
+	app       *application.App
+	shell     *shell
+	item      *application.SystemTray
+	dark      atomic.Pointer[bool]
+	mu        sync.Mutex
+	ready     int
+	total     int
+	hasCounts bool
+	lastTip   string
 }
 
 // trayEntry 是托盘菜单的一项：label 为空时为分隔线，checkable 为真时按 checked 显示勾选
@@ -92,12 +99,49 @@ func (t *tray) entries() []trayEntry {
 	)
 }
 
+// trayTooltip 返回托盘图标的悬停提示：有账号统计时附带就绪与总账号数
+func trayTooltip(title, loc string, ready, total int) string {
+	text, ok := menuTexts[loc]
+	if !ok {
+		text = menuTexts["en"]
+	}
+	if text.TrayReady == "" {
+		return title
+	}
+	return fmt.Sprintf(text.TrayReady, title, ready, total)
+}
+
+// setCounts 更新托盘悬停提示中的就绪与总账号数
+func (t *tray) setCounts(ready, total int) {
+	t.mu.Lock()
+	t.ready, t.total, t.hasCounts = ready, total, true
+	t.mu.Unlock()
+	t.updateTooltip()
+}
+
+// updateTooltip 按当前语言与账号统计刷新托盘提示，内容未变时不重复调用系统接口
+func (t *tray) updateTooltip() {
+	t.mu.Lock()
+	tip := t.shell.options.Title
+	if t.hasCounts {
+		tip = trayTooltip(t.shell.options.Title, locale(), t.ready, t.total)
+	}
+	if tip == t.lastTip {
+		t.mu.Unlock()
+		return
+	}
+	t.lastTip = tip
+	t.mu.Unlock()
+	t.item.SetTooltip(tip)
+}
+
 // handle 处理页面报告的界面语言与配色：语言变化时按新语言重建菜单（macOS 同时重建应用菜单），配色决定之后弹出的菜单深浅；不是这两种消息时返回 false
 func (t *tray) handle(message string) bool {
 	if value, ok := strings.CutPrefix(message, localePrefix); ok {
 		if _, known := menuTexts[value]; known && value != locale() {
 			uiLocale.Store(value)
 			t.refresh()
+			t.updateTooltip()
 			if runtime.GOOS == "darwin" {
 				t.app.Menu.Set(appMenu(menuTexts[value]))
 			}

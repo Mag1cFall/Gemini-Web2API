@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"strings"
+	"sync"
 )
 
 // GemModelPrefix 是 Gem 在公开模型目录中的 ID 前缀
@@ -20,30 +21,51 @@ type Gem struct {
 	Predefined  bool
 }
 
-// fetchGems 按官网页面加载的顺序读取 Gem 列表，列表类型 2 为账号自建，1 为账号可用的其他 Gem，3 为 Gems 管理页的 Google 预置 Gem
+// fetchGems 按官网页面加载并发读取三类 Gem 列表并按 2（账号自建）、1（账号可用的其他 Gem）、3（Google 预置 Gem）顺序合并
 func (c *Client) fetchGems(ctx context.Context, bootstrap Bootstrap) ([]Gem, error) {
-	var gems []Gem
-	for _, kind := range []struct {
+	kinds := []struct {
 		value      int
 		predefined bool
-	}{{2, false}, {1, false}, {3, true}} {
-		request, err := json.Marshal([]any{kind.value, []any{bootstrap.Language}, 0})
-		if err != nil {
-			return nil, err
+	}{{2, false}, {1, false}, {3, true}}
+	batches := make([][]Gem, len(kinds))
+	errs := make([]error, len(kinds))
+	var wg sync.WaitGroup
+	wg.Add(len(kinds))
+	for index, kind := range kinds {
+		go func() {
+			defer wg.Done()
+			request, err := json.Marshal([]any{kind.value, []any{bootstrap.Language}, 0})
+			if err != nil {
+				errs[index] = err
+				return
+			}
+			payload, err := c.batchExecute(ctx, bootstrap, batchRequest{
+				rpcID: listGemsRPC, payload: string(request), sourcePath: "/app", language: bootstrap.Language, extension: "[0]",
+			})
+			if err != nil {
+				errs[index] = err
+				return
+			}
+			batches[index] = parseGems(payload, kind.predefined)
+		}()
+	}
+	wg.Wait()
+	var gems []Gem
+	for index := range kinds {
+		if errs[index] != nil {
+			return nil, errs[index]
 		}
-		payload, err := c.batchExecute(ctx, bootstrap, batchRequest{
-			rpcID: listGemsRPC, payload: string(request), sourcePath: "/app", language: bootstrap.Language, extension: "[0]",
-		})
-		if err != nil {
-			return nil, err
-		}
-		gems = append(gems, parseGems(payload, kind.predefined)...)
+		gems = append(gems, batches[index]...)
 	}
 	return gems, nil
 }
 
-// parseGems 解析 CNgdBe 载荷第 3 项的 Gem 行：[ID, [名称, 说明], [指令]]
+// parseGems 解析 CNgdBe 载荷第 3 项的 Gem 行：[ID, [名称, 说明, ...], [指令]]
+// 列表迁移状态（payload[4][0]，4=MIGRATED、5=RETIRED）或单条 Gem 状态（meta[16][0]，3=MIGRATED、4=RETIRED，自建 Gem 含 2=READ_ONLY）表示官网已不能对话，对应条目不加入目录
 func parseGems(payload []any, predefined bool) []Gem {
+	if state, ok := intAt(payload, 4, 0); ok && state >= 4 {
+		return nil
+	}
 	rows, _ := arrayAt(payload, 2)
 	gems := make([]Gem, 0, len(rows))
 	for _, raw := range rows {
@@ -52,6 +74,9 @@ func parseGems(payload []any, predefined bool) []Gem {
 		meta, _ := arrayAt(row, 1)
 		name, _ := stringAt(meta, 0)
 		if strings.TrimSpace(id) == "" || strings.TrimSpace(name) == "" {
+			continue
+		}
+		if state, ok := intAt(meta, 16, 0); ok && (state >= 3 || (!predefined && state == 2)) {
 			continue
 		}
 		description, _ := stringAt(meta, 1)

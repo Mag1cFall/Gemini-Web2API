@@ -106,7 +106,7 @@ func UsageHandler(store *Store) gin.HandlerFunc {
 		}
 		if value := values.Get("stack"); value != "" {
 			if !slices.Contains(UsageDimensions, value) {
-				writeError(c, http.StatusBadRequest, "invalid_request", "stack 必须是 model、account、protocol 或 state")
+				writeError(c, http.StatusBadRequest, "invalid_request", "stack 必须是 model、account、api_key、protocol 或 state")
 				return
 			}
 			query.Stack = value

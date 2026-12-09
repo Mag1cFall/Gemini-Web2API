@@ -178,6 +178,20 @@ func (d *FrameDecoder) finish(state *ConversationState, emit func(Event) error) 
 func bardProtocolError(code int) *ProtocolError {
 	err := &ProtocolError{HTTPStatus: 502, Code: code, Retryable: true}
 	switch code {
+	case 1030:
+		err.HTTPStatus = 429
+		err.Message = "Gemini Web 当前请求过多或服务过载 (1030)"
+	case 1031:
+		err.HTTPStatus = 400
+		err.Retryable = false
+		err.Message = "Google 账号存储空间已满，无法继续处理请求 (1031)"
+	case 1033:
+		err.HTTPStatus = 503
+		err.Cause = ErrAccountRestricted
+		err.Message = "Gemini Web 账号未通过信任校验 (1033)"
+	case 1036:
+		err.HTTPStatus = 429
+		err.Message = "Gemini Web 文件对话用量已达上限 (1036)"
 	case 1037:
 		err.HTTPStatus = 429
 		err.Message = "Gemini Web 账号的当前模型用量已达上限 (1037)"
@@ -188,6 +202,12 @@ func bardProtocolError(code int) *ProtocolError {
 	case 1052:
 		err.Retryable = false
 		err.Message = "Gemini Web 拒绝了模型请求头，模型暂不可用或协议已变化 (1052)"
+	case 1061:
+		err.HTTPStatus = 403
+		err.Message = "Gemini Web 当前账号不支持该功能或模型 (1061)"
+	case 1068:
+		err.HTTPStatus = 429
+		err.Message = "Gemini Web 动态视图用量已达上限 (1068)"
 	case 1095:
 		err.HTTPStatus = 429
 		err.Message = "Gemini Web 暂时限制了该账号的请求频率 (1095)"
@@ -426,7 +446,7 @@ func (d *FrameDecoder) decodeContent(candidate []any, candidateIndex int, emit f
 		}
 	}
 	d.texts[candidateIndex] = text
-	text = text[:pendingLinkStart(text)]
+	text = text[:pendingTailStart(text)]
 	if event, changed := diffSnapshot(EventText, candidateIndex, d.emittedText[candidateIndex], text); changed {
 		d.emittedText[candidateIndex] = text
 		if err := emit(event); err != nil {
@@ -453,7 +473,8 @@ func trimTranscriptEnd(text string) string {
 func visibleContent(candidate []any, raw string) (string, []codeSnapshot, []Citation) {
 	raw = stripFollowUps(expandImageResults(candidate, renderWidgets(candidate, stripContentCards(candidate, raw))))
 	tables := citationTables(candidate)
-	text, codes := parseStructuredContent(markCitations(restoreAutolinks(expandDocuments(candidate, stripChameleon(raw))), tables))
+	prepared := stripOfficialMarkers(markCitations(restoreAutolinks(expandDocuments(candidate, stripChameleon(raw))), tables))
+	text, codes := parseStructuredContent(prepared)
 	text = trimTranscriptEnd(text)
 	for index, code := range codes {
 		prefix, _ := takeCitations(string([]rune(text)[:code.Offset]), tables)
@@ -1064,6 +1085,185 @@ func autolinked(label, target string) bool {
 		}
 	}
 	return false
+}
+
+// officialMarkerPattern 匹配官网前端不显示、且未被引用表消费的渲染标记（[cite_start]、[cite: N] 与 <StyleElicitation />）
+var officialMarkerPattern = regexp.MustCompile(`\[cite_start\]|\[cite:\s*\d+(?:\s*,\s*\d+)*\]|(?:\r?\n[ \t]*)?<StyleElicitation\s*/>`)
+
+var (
+	pendingCitePattern    = regexp.MustCompile(`\[cite:\s*(?:\d+(?:\s*,\s*\d*)*)?$`)
+	pendingMarkerPrefixes = []string{"[cite_start]", "[cite:", "<StyleElicitation />", "<StyleElicitation/>"}
+)
+
+// pendingMarkerOffset 返回片段末尾尚未写完的官网渲染标记起点，没有时返回 len(seg)
+func pendingMarkerOffset(seg string) int {
+	pos := len(seg)
+	if loc := pendingCitePattern.FindStringIndex(seg); loc != nil && loc[0] < pos {
+		pos = loc[0]
+	}
+	for _, marker := range pendingMarkerPrefixes {
+		for size := min(len(seg), len(marker)-1); size >= 2; size-- {
+			if strings.HasSuffix(seg, marker[:size]) {
+				if idx := len(seg) - size; idx < pos {
+					pos = idx
+				}
+				break
+			}
+		}
+	}
+	return pos
+}
+
+// stripOfficialMarkers 在代码、引用行与引号之外去掉未映射的官网渲染标记，保留代码块、引用原文与引号内的工具参数
+func stripOfficialMarkers(text string) string {
+	if !strings.Contains(text, "[cite") && !strings.Contains(text, "<StyleElicitation") {
+		return text
+	}
+	return outsideCode(text, func(prose string) string {
+		var result strings.Builder
+		for start := 0; start < len(prose); {
+			end := strings.IndexByte(prose[start:], '\n')
+			next := len(prose)
+			if end >= 0 {
+				end += start
+				next = end + 1
+			} else {
+				end = len(prose)
+			}
+			line := prose[start:end]
+			if strings.HasPrefix(strings.TrimLeft(line, " \t"), ">") {
+				result.WriteString(prose[start:next])
+				start = next
+				continue
+			}
+			cleaned := stripUnquotedMarkers(line)
+			if strings.TrimSpace(cleaned) == "" && strings.Contains(line, "<StyleElicitation") {
+				if next == len(prose) {
+					trimmed := strings.TrimRight(result.String(), "\r\n")
+					result.Reset()
+					result.WriteString(trimmed)
+					break
+				}
+				start = next
+				continue
+			}
+			result.WriteString(cleaned)
+			if next > end {
+				result.WriteByte('\n')
+			}
+			start = next
+		}
+		return result.String()
+	})
+}
+
+// unquotedSpans 返回单行中不在引号（"..."、“...”、「...」、『...』、独立 '...'）内的字节区间
+func unquotedSpans(line string) [][2]int {
+	var spans [][2]int
+	open := 0
+	var quote rune
+	var prev rune
+	escaped := false
+	for index, ch := range line {
+		if quote != 0 {
+			if quote == '"' && escaped {
+				escaped = false
+				prev = ch
+				continue
+			}
+			if quote == '"' && ch == '\\' {
+				escaped = true
+				prev = ch
+				continue
+			}
+			if ch == quote {
+				quote = 0
+				open = index + utf8.RuneLen(ch)
+			}
+			prev = ch
+			continue
+		}
+		var closer rune
+		switch ch {
+		case '"':
+			if !unicode.IsDigit(prev) && !unicode.IsLetter(prev) {
+				closer = '"'
+			}
+		case '“':
+			closer = '”'
+		case '「':
+			closer = '」'
+		case '『':
+			closer = '』'
+		case '\'':
+			if prev == 0 || unicode.IsSpace(prev) || strings.ContainsRune("([{:,-=", prev) {
+				if rest := line[index+1:]; strings.IndexByte(rest, '\'') >= 0 {
+					closer = '\''
+				}
+			}
+		}
+		if closer != 0 {
+			if index > open {
+				spans = append(spans, [2]int{open, index})
+			}
+			quote = closer
+			escaped = false
+		}
+		prev = ch
+	}
+	if quote == 0 && open < len(line) {
+		spans = append(spans, [2]int{open, len(line)})
+	}
+	return spans
+}
+
+// stripUnquotedMarkers 去掉单行中引号外的官网渲染标记
+func stripUnquotedMarkers(line string) string {
+	if !strings.Contains(line, "[cite") && !strings.Contains(line, "<StyleElicitation") {
+		return line
+	}
+	return transformRanges(line, unquotedSpans(line), func(seg string) string {
+		return officialMarkerPattern.ReplaceAllString(seg, "")
+	})
+}
+
+// pendingTailStart 返回代码以外正文末尾尚未写完的 Markdown 链接或官网渲染标记的起点，没有时返回正文长度
+func pendingTailStart(text string) int {
+	pos := pendingLinkStart(text)
+	if marker := pendingMarkerStart(text); marker < pos {
+		pos = marker
+	}
+	return pos
+}
+
+// pendingMarkerStart 返回代码与引号以外正文末尾尚未写完的 [cite_start]、[cite: N] 或 <StyleElicitation /> 起点
+func pendingMarkerStart(text string) int {
+	for _, span := range proseRanges(text) {
+		if span[1] != len(text) {
+			continue
+		}
+		seg := text[span[0]:]
+		lineOffset := strings.LastIndexByte(seg, '\n') + 1
+		line := seg[lineOffset:]
+		if strings.HasPrefix(strings.TrimLeft(line, " \t"), ">") {
+			return len(text)
+		}
+		for _, u := range unquotedSpans(line) {
+			if u[1] != len(line) {
+				continue
+			}
+			if offset := pendingMarkerOffset(line[u[0]:]); offset < len(line[u[0]:]) {
+				pos := span[0] + lineOffset + u[0] + offset
+				if strings.HasPrefix(text[pos:], "<S") {
+					for pos > span[0] && (text[pos-1] == '\n' || text[pos-1] == '\r') {
+						pos--
+					}
+				}
+				return pos
+			}
+		}
+	}
+	return len(text)
 }
 
 // pendingLinkStart 返回代码以外正文末尾尚未写完的 Markdown 链接的起点，写完后它可能还原为原文，没有时返回正文长度

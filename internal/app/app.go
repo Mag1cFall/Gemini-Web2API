@@ -195,6 +195,12 @@ type Instance struct {
 	executable string
 	// restart 在在线更新安装完成后重启到新版本
 	restart func()
+	// pickPath 在桌面版弹出系统目录选择对话框，命令行模式为 nil
+	pickPath func(start string) (string, error)
+	// onReady 在 HTTP 服务器开始监听后以管理端地址调用，命令行模式为 nil
+	onReady func(url string)
+	// onCounts 在账号池创建后注册就绪与总账号数的读取函数，命令行模式为 nil
+	onCounts func(func() (ready, total int))
 }
 
 // Start 配置日志与日志文件，取得数据目录的实例锁并监听端口，logWriter 为 nil 时写标准错误
@@ -328,6 +334,10 @@ func (instance *Instance) Serve(ctx context.Context) error {
 	pool.SetAccountOrder(cfg.AccountOrder)
 	pool.SetModelAccounts(cfg.ModelAccounts)
 	adapter.SetFirstEventHedge(firstEventHedge(cfg))
+	adapter.SetFirstEventTimeout(config.ParseOptionalSeconds(cfg.FirstEventTimeout))
+	adapter.SetAccountSwitches(cfg.MaxAccountSwitches)
+	adapter.SetQuotaSwitches(config.ParseQuotaSwitches(cfg.MaxQuotaSwitches))
+	adapter.SetAccountSwitchInterval(config.ParseOptionalSeconds(cfg.AccountSwitchInterval))
 	adapter.SetResponseModes(cfg.NonstreamKeepalive, cfg.FakeStream)
 	adapter.SetContinueSession(cfg.ContinueSession)
 	settings := admin.NewSettings(envPath, cfg, func(next config.Config) {
@@ -345,6 +355,10 @@ func (instance *Instance) Serve(ctx context.Context) error {
 		pool.SetAccountOrder(next.AccountOrder)
 		pool.SetModelAccounts(next.ModelAccounts)
 		adapter.SetFirstEventHedge(firstEventHedge(next))
+		adapter.SetFirstEventTimeout(config.ParseOptionalSeconds(next.FirstEventTimeout))
+		adapter.SetAccountSwitches(next.MaxAccountSwitches)
+		adapter.SetQuotaSwitches(config.ParseQuotaSwitches(next.MaxQuotaSwitches))
+		adapter.SetAccountSwitchInterval(config.ParseOptionalSeconds(next.AccountSwitchInterval))
 		adapter.SetResponseModes(next.NonstreamKeepalive, next.FakeStream)
 		adapter.SetContinueSession(next.ContinueSession)
 		manager.SetSettings(accounts.Settings{
@@ -360,11 +374,18 @@ func (instance *Instance) Serve(ctx context.Context) error {
 			logging.Warn(logging.SourceService, "删除在线更新留下的旧版本失败", "错误", err)
 		}
 	}
+	if instance.desktop && runtime.GOOS == "windows" {
+		go func() {
+			if err := removeLegacyWebviewData(dataDir); err != nil {
+				logging.Warn(logging.SourceService, "删除旧版本留下的浏览器数据目录失败", "错误", err)
+			}
+		}()
+	}
 	server := &http.Server{ReadHeaderTimeout: 10 * time.Second, Handler: compressAdmin(NewRouter(Deps{
 		Pool: pool, Store: store, APIKey: settings.APIKey,
 		Admin: &admin.Deps{
 			Pool: pool, Accounts: manager, Store: store, Settings: settings, Version: Version(), StartedAt: started,
-			ListenAddr: listener.Addr().String(), ReservedListen: instance.reserved, DataDir: workDir, Desktop: instance.desktop, Updates: updater, Stopping: shuttingDown,
+			ListenAddr: listener.Addr().String(), ReservedListen: instance.reserved, DataDir: workDir, Desktop: instance.desktop, PickPath: instance.pickPath, Updates: updater, Stopping: shuttingDown,
 		},
 	}))}
 	server.RegisterOnShutdown(func() { close(shuttingDown) })
@@ -374,6 +395,15 @@ func (instance *Instance) Serve(ctx context.Context) error {
 	defer stopCleanup()
 	go adapter.CleanupTemporaryChats(cleanupContext, pool)
 	adminURL := AdminURL(listener.Addr().String())
+	if instance.onCounts != nil {
+		instance.onCounts(func() (int, int) {
+			status := pool.Status()
+			return status.Available, status.Total
+		})
+	}
+	if instance.onReady != nil {
+		instance.onReady(adminURL)
+	}
 	if instance.reserved != "" {
 		logging.Warn(logging.SourceService, "监听端口被 Windows 保留，改用其后第一个可用端口", "配置", instance.reserved, "地址", listener.Addr().String())
 	}
@@ -474,7 +504,7 @@ func firstEventHedge(cfg config.Config) adapter.FirstEventHedge {
 // flagKeys 是启动参数覆盖的配置项
 var flagKeys = map[string]string{"auth": "GEMINI_AUTH_STATES", "listen": "LISTEN_ADDR"}
 
-// ParseFlags 用命令行参数覆盖最常用的启动配置，返回是否打开管理页，不带参数启动时默认打开
+// ParseFlags 用命令行参数覆盖最常用的启动配置，返回是否打开管理页（显式 --open-ui 优先于 OPEN_UI，未设置时无参启动打开）
 func ParseFlags(args []string, cfg *config.Config) (bool, error) {
 	flags := flag.NewFlagSet("gemini-web2api", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
@@ -484,7 +514,11 @@ func ParseFlags(args []string, cfg *config.Config) (bool, error) {
 	}
 	authPaths := flags.String("auth", authDefault, "认证文件、目录或逗号分隔的多个路径")
 	listenAddress := flags.String("listen", cfg.ListenAddress, "服务监听地址")
-	openUI := flags.Bool("open-ui", len(args) == 0, "启动后打开管理页")
+	openDefault := len(args) == 0
+	if cfg.OpenUI != nil {
+		openDefault = *cfg.OpenUI
+	}
+	openUI := flags.Bool("open-ui", openDefault, "启动后打开管理页")
 	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
 		fmt.Fprintln(os.Stderr, usage(flags))
 		return false, err

@@ -16,7 +16,7 @@
   --color-border-strong: rgb(0 0 0 / 0.2);
   --color-foreground: rgb(0 0 0 / 0.9);
   --color-foreground-muted: rgb(0 0 0 / 0.6);
-  --color-foreground-subtle: rgb(0 0 0 / 0.35);
+  --color-foreground-subtle: rgb(0 0 0 / 0.55);
   --color-overlay: rgb(0 0 0 / 0.4);
   --color-primary: #3a7bfc;
   --color-primary-hover: #0b66dd;
@@ -112,7 +112,7 @@
   --container-sidebar: 240px;
   --container-field: 360px;
   --container-prose: 640px;
-  --container-page: 1600px;
+  --container-page: 1280px;
   --container-login: 380px;
 
   --radius-*: initial;
@@ -134,11 +134,11 @@
 
   --animate-*: initial;
   --animate-fade-in: fade-in var(--duration-base) var(--ease-standard);
-  --animate-fade-out: fade-out var(--duration-fast) var(--ease-standard);
+  --animate-fade-out: fade-out var(--duration-fast) var(--ease-standard) forwards;
   --animate-pop-in: pop-in var(--duration-base) var(--ease-standard);
-  --animate-pop-out: pop-out var(--duration-fast) var(--ease-standard);
+  --animate-pop-out: pop-out var(--duration-fast) var(--ease-standard) forwards;
   --animate-drawer-in: drawer-in var(--duration-base) var(--ease-standard);
-  --animate-drawer-out: drawer-out var(--duration-fast) var(--ease-standard);
+  --animate-drawer-out: drawer-out var(--duration-fast) var(--ease-standard) forwards;
   --animate-spin: spin 900ms linear infinite;
   --animate-pulse: pulse 2s cubic-bezier(0.4, 0, 0.6, 1) infinite;
 
@@ -251,7 +251,7 @@
   --color-border-strong: rgb(255 255 255 / 0.22);
   --color-foreground: rgb(255 255 255 / 0.9);
   --color-foreground-muted: rgb(255 255 255 / 0.62);
-  --color-foreground-subtle: rgb(255 255 255 / 0.4);
+  --color-foreground-subtle: rgb(255 255 255 / 0.52);
   --color-overlay: rgb(0 0 0 / 0.6);
   --color-primary: #4f8cff;
   --color-primary-hover: #6d9fff;

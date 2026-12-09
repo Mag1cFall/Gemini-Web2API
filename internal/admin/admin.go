@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Mag1cFall/Gemini-Web2API/internal/accounts"
@@ -35,17 +36,34 @@ type Deps struct {
 	ReservedListen string
 	Desktop        bool
 	DataDir        string
-	Updates        UpdateService
+	// PickPath 在桌面版弹出系统目录选择对话框，非桌面版为 nil
+	PickPath func(start string) (string, error)
+	Updates  UpdateService
 	// Stopping 在服务开始停机时关闭，已打开的事件流随之结束
 	Stopping <-chan struct{}
 }
 
 type handler struct {
 	Deps
-	sessions sessionStore
-	attempts loginAttempts
-	pairing  pairingTokens
-	tasks    accountTasks
+	sessions  sessionStore
+	attempts  loginAttempts
+	pairing   pairingTokens
+	snapshots browserSnapshots
+	tasks     accountTasks
+	eventsMu  sync.Mutex
+	snapAt    time.Time
+	snap      eventSnapshot
+}
+
+// eventSnapshot 保存单次 SSE 快照刷新中 6 项状态的序列化字节与变更序号，多连接在同一秒内复用
+type eventSnapshot struct {
+	version uint64
+	items   [6]eventSnapshotItem
+}
+
+type eventSnapshotItem struct {
+	kind string
+	data []byte
 }
 
 // Mount 在 /api 下注册管理端接口
@@ -63,9 +81,13 @@ func Mount(router *gin.Engine, deps Deps) {
 	api.PUT("/accounts/:id", h.updateAccount)
 	api.DELETE("/accounts/:id", h.deleteAccount)
 	api.POST("/accounts/:id/verify", h.verifyAccount)
+	api.POST("/accounts/:id/cookie", h.updateAccountCookie)
 	api.POST("/accounts/:id/usage", h.refreshUsage)
 	api.GET("/accounts/import/chrome", h.chromeProfiles)
 	api.POST("/accounts/import/chrome", h.importChrome)
+	api.GET("/accounts/import/browser/addresses", h.browserAddresses)
+	api.POST("/accounts/import/browser/discover", h.discoverBrowser)
+	api.POST("/accounts/import/browser", h.importBrowser)
 	api.POST("/accounts/import/cookie/discover", h.discoverCookie)
 	api.POST("/accounts/import/cookie", h.importCookie)
 	api.GET("/accounts/tasks", func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"tasks": h.tasks.list()}) })
@@ -80,6 +102,7 @@ func Mount(router *gin.Engine, deps Deps) {
 	api.GET("/routes", func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"routes": publicRoutes(router)}) })
 	api.GET("/hedge", func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"models": h.hedgeStats()}) })
 	api.GET("/directories", h.directories)
+	api.POST("/paths/pick", h.pickPath)
 	api.GET("/cooldowns", func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"cooldowns": h.cooldowns()}) })
 	api.DELETE("/accounts/:id/cooldowns/:scope", h.clearCooldown)
 	api.GET("/requests", func(c *gin.Context) {
@@ -107,9 +130,7 @@ func Mount(router *gin.Engine, deps Deps) {
 	api.GET("/config", func(c *gin.Context) { c.JSON(http.StatusOK, h.Settings.View()) })
 	api.PUT("/config", h.updateConfig)
 	api.GET("/proxies", func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"proxies": h.Accounts.ProxyStatus()}) })
-	api.POST("/proxies/check", func(c *gin.Context) {
-		c.JSON(http.StatusOK, gin.H{"proxies": h.Accounts.CheckProxies(c.Request.Context())})
-	})
+	api.POST("/proxies/check", h.checkProxies)
 	api.GET("/update", h.updateStatus)
 	api.POST("/update", h.applyUpdate)
 }
@@ -148,7 +169,10 @@ type serviceStatus struct {
 }
 
 func (h *handler) status() serviceStatus {
-	pool := h.Pool.Status()
+	return h.statusFrom(h.Pool.Status())
+}
+
+func (h *handler) statusFrom(pool balancer.PoolStatus) serviceStatus {
 	return serviceStatus{
 		Version: h.Version, Ready: pool.Ready(), StartedAt: h.StartedAt, ListenAddr: h.ListenAddr, ReservedListen: h.ReservedListen,
 		BaseURL: BaseURL(h.ListenAddr), APIKeyRequired: h.Settings.APIKey() != "", ActiveRequests: logging.ActiveCount(),
@@ -202,9 +226,13 @@ var modelTools = map[gemini.Feature]string{
 }
 
 func (h *handler) models() []modelInfo {
+	return h.modelsFrom(h.Pool.Status())
+}
+
+func (h *handler) modelsFrom(pool balancer.PoolStatus) []modelInfo {
 	cooling := make(map[string][]string)
 	now := time.Now()
-	for _, account := range h.Pool.Status().Accounts {
+	for _, account := range pool.Accounts {
 		for _, cooldown := range account.ModelCooldowns {
 			if now.Before(cooldown.Until) {
 				cooling[cooldown.Model] = append(cooling[cooldown.Model], account.AccountID)
@@ -246,8 +274,12 @@ type cooldown struct {
 }
 
 func (h *handler) cooldowns() []cooldown {
+	return h.cooldownsFrom(h.Pool.Status())
+}
+
+func (h *handler) cooldownsFrom(pool balancer.PoolStatus) []cooldown {
 	result := []cooldown{}
-	for _, account := range h.Pool.Status().Accounts {
+	for _, account := range pool.Accounts {
 		if account.CooldownUntil != nil {
 			result = append(result, cooldown{AccountID: account.AccountID, Until: *account.CooldownUntil, Reason: account.CooldownReason})
 		}
@@ -284,6 +316,49 @@ func (h *handler) cancelRequest(c *gin.Context) {
 // eventPing 是事件流空闲时的保活间隔
 const eventPing = 15 * time.Second
 
+// eventSnapshotTTL 是多条 SSE 连接共用同一次状态快照的最短间隔
+const eventSnapshotTTL = 500 * time.Millisecond
+
+// loadEventSnapshot 返回当前管理端 6 项状态的 JSON 快照，500ms 内多条 SSE 连接复用同一份结果，单次仅读取一次账号池状态
+func (h *handler) loadEventSnapshot() eventSnapshot {
+	now := time.Now()
+	h.eventsMu.Lock()
+	defer h.eventsMu.Unlock()
+	if h.snap.version > 0 && now.Sub(h.snapAt) < eventSnapshotTTL {
+		return h.snap
+	}
+	pool := h.Pool.Status()
+	sources := [6]struct {
+		kind string
+		data any
+	}{
+		{"status", h.statusFrom(pool)},
+		{"accounts", h.accountViewsFrom(pool)},
+		{"models", h.modelsFrom(pool)},
+		{"cooldowns", h.cooldownsFrom(pool)},
+		{"requests", logging.ActiveRequests()},
+		{"recent", logging.RecentRequests()},
+	}
+	changed := h.snap.version == 0
+	var next eventSnapshot
+	for index, item := range sources {
+		encoded, _ := json.Marshal(item.data)
+		if h.snap.version > 0 && bytes.Equal(encoded, h.snap.items[index].data) {
+			next.items[index] = h.snap.items[index]
+			continue
+		}
+		changed = true
+		next.items[index] = eventSnapshotItem{kind: item.kind, data: encoded}
+	}
+	next.version = h.snap.version
+	if changed {
+		next.version++
+	}
+	h.snap = next
+	h.snapAt = now
+	return h.snap
+}
+
 // events 以 SSE 先用一条 logs 事件回放历史日志再推送状态快照，之后推送快照的变化与逐条的新日志
 func (h *handler) events(c *gin.Context) {
 	history, logs, cancel := logging.Subscribe(2000)
@@ -294,35 +369,39 @@ func (h *handler) events(c *gin.Context) {
 	c.Status(http.StatusOK)
 
 	lastSent := time.Now()
+	var frame bytes.Buffer
 	send := func(kind string, data any) bool {
 		payload, _ := json.Marshal(struct {
 			Type string `json:"type"`
 			Data any    `json:"data"`
 		}{kind, data})
-		if _, err := c.Writer.Write([]byte("data: " + string(payload) + "\n\n")); err != nil {
+		frame.Reset()
+		frame.WriteString("data: ")
+		frame.Write(payload)
+		frame.WriteString("\n\n")
+		if _, err := c.Writer.Write(frame.Bytes()); err != nil {
 			return false
 		}
 		lastSent = time.Now()
 		return true
 	}
-	snapshots := map[string][]byte{}
+	var lastVersion uint64
+	var sent [6][]byte
 	push := func() bool {
-		for _, item := range []struct {
-			kind string
-			data any
-		}{
-			{"status", h.status()}, {"accounts", h.accountViews()}, {"models", h.models()},
-			{"cooldowns", h.cooldowns()}, {"requests", logging.ActiveRequests()}, {"recent", logging.RecentRequests()},
-		} {
-			encoded, _ := json.Marshal(item.data)
-			if bytes.Equal(encoded, snapshots[item.kind]) {
+		snap := h.loadEventSnapshot()
+		if snap.version == lastVersion {
+			return true
+		}
+		for index, item := range snap.items {
+			if bytes.Equal(item.data, sent[index]) {
 				continue
 			}
-			snapshots[item.kind] = encoded
-			if !send(item.kind, json.RawMessage(encoded)) {
+			sent[index] = item.data
+			if !send(item.kind, json.RawMessage(item.data)) {
 				return false
 			}
 		}
+		lastVersion = snap.version
 		return true
 	}
 	if !send("logs", nonNil(history)) {

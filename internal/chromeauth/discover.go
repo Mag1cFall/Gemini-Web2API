@@ -35,7 +35,8 @@ func DiscoverCookieAccounts(ctx context.Context, text string, proxy string, fall
 	for authUser := range maxCookieAuthUsers {
 		source := gemini.AccountSource{
 			ID: "cookie", Cookies: auth.GeminiCookies(cookies), Language: defaultImportLanguage, AuthUser: authUser,
-			Save: func([]gemini.Cookie) error { return nil },
+			DisableTelemetry: true,
+			Save:             func([]gemini.Cookie) error { return nil },
 		}
 		client, err := gemini.NewClient(source, requestProxy, false)
 		if err != nil {

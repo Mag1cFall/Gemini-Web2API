@@ -117,6 +117,12 @@ func (t *tray) popup(anchor w32.RECT) {
 	left, top := placeMenu(anchor, width, height, workArea(anchor))
 	activeMenu = menu
 	menu.hwnd = w32.CreateWindowEx(w32.WS_EX_TOOLWINDOW|w32.WS_EX_TOPMOST, w32.MustStringToUTF16Ptr(menuClass), w32.MustStringToUTF16Ptr("Gemini-Web2API"), w32.WS_POPUP, left, top, width, height, 0, 0, w32.GetModuleHandle(""), nil)
+	if menu.hwnd == 0 {
+		w32.DeleteObject(menu.font)
+		w32.DeleteObject(menu.glyph)
+		activeMenu = nil
+		return
+	}
 	corner, border := dwmwcpRoundSmall, menu.colors.border
 	w32.DwmSetWindowAttribute(menu.hwnd, dwmwaWindowCornerPreference, unsafe.Pointer(&corner), unsafe.Sizeof(corner))
 	w32.DwmSetWindowAttribute(menu.hwnd, w32.DwmwaBorderColor, unsafe.Pointer(&border), unsafe.Sizeof(border))
@@ -128,6 +134,9 @@ func (t *tray) popup(anchor w32.RECT) {
 func newMenu(entries []trayEntry, anchor w32.RECT, colors menuPalette) *trayMenu {
 	var dpiX, dpiY w32.UINT
 	w32.GetDPIForMonitor(w32.MonitorFromRect(&anchor, w32.MONITOR_DEFAULTTONEAREST), w32.MDT_EFFECTIVE_DPI, &dpiX, &dpiY)
+	if dpiX == 0 {
+		dpiX = 96
+	}
 	face := menuFonts[locale()]
 	if face == "" {
 		face = "Segoe UI"

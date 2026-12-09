@@ -31,7 +31,7 @@ func CORSMiddleware() gin.HandlerFunc {
 		header := c.Writer.Header()
 		header.Set("Access-Control-Allow-Origin", "*")
 		header.Set("Access-Control-Expose-Headers", "*")
-		header.Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+		header.Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
 		if requested := c.GetHeader("Access-Control-Request-Headers"); requested != "" {
 			header.Set("Access-Control-Allow-Headers", requested)
 		}
@@ -69,6 +69,7 @@ func AuthMiddleware(apiKey func() string) gin.HandlerFunc {
 			c.Abort()
 			return
 		}
+		logging.FromContext(c.Request.Context()).SetAPIKey(logging.APIKeyID(matched), logging.MaskAPIKey(matched))
 		c.Request = c.Request.WithContext(balancer.ContextWithAPIKey(c.Request.Context(), matched))
 		c.Next()
 	}

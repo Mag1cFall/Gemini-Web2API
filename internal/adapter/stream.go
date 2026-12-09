@@ -42,6 +42,8 @@ type generationResult struct {
 	StopSequence string
 	// Truncated 表示输出达到请求的输出上限后被截断
 	Truncated bool
+	// FirstEventTokens 是首个上游内容分块已包含的输出 token 数，用于扣除首块后计算平均速度
+	FirstEventTokens int
 }
 
 type adapterEmitError struct{ err error }
@@ -74,7 +76,7 @@ const toolOpeningHoldBytes = 600
 func (e *outputMismatchError) Error() string { return e.err.Error() }
 func (e *outputMismatchError) Unwrap() error { return e.err }
 
-// errSnapshotDiverged 是上游改写了已发给客户端的内容且找不到继续输出的位置时的错误，生成循环据此按已发出内容接续生成
+// errSnapshotDiverged 是上游改写了已发给客户端的内容且找不到继续输出的位置时的错误
 var errSnapshotDiverged = &gemini.ProtocolError{HTTPStatus: 502, Message: "Gemini Web 改写了已发出的内容"}
 
 type streamProjection struct {
@@ -86,7 +88,9 @@ type streamProjection struct {
 	// heldText 是已到达但可能属于调用块开头的正文尾部
 	heldText string
 	// holdOpening 表示正文开头仍扣住，用于在发出前识别声称工具不可用的回答
-	holdOpening    bool
+	holdOpening bool
+	// quotaClaim 表示扣住的开头已出现额度声称，之后扣到回答结束
+	quotaClaim     bool
 	includeThought bool
 	// sentText 是已发出的正文
 	sentText strings.Builder
@@ -140,7 +144,7 @@ func (p *streamProjection) project(event gemini.Event, emit func(gemini.Event) e
 	if event.Kind == gemini.EventText && p.gateCalls {
 		safe, held, call := splitCallGate(p.sentText.String(), p.heldText+event.Delta)
 		p.gateCalls = !call
-		if opening := safe + held; p.holdOpening && !call && (len(opening) < toolOpeningHoldBytes || toolExcuseOpening(opening)) {
+		if opening := safe + held; p.holdOpening && !call && (p.quotaClaim || len(opening) < toolOpeningHoldBytes || p.excuseOpening(opening)) {
 			p.heldText = opening
 			return nil
 		}
@@ -168,6 +172,12 @@ func (p *streamProjection) project(event gemini.Event, emit func(gemini.Event) e
 		return nil
 	}
 	return p.send(event, emit)
+}
+
+// excuseOpening 报告扣住的正文开头是否出现额度声称或不超过 toolRefusalMaxRunes 个字符的拒答谓语，出现额度声称时记入 quotaClaim
+func (p *streamProjection) excuseOpening(opening string) bool {
+	p.quotaClaim = matches(toolQuotaClaims, opening)
+	return p.quotaClaim || toolRefusalOpening(opening)
 }
 
 // keepSentText 在上游改写过已发出内容时把最终正文换成客户端收到的内容加上尚未发出的部分
@@ -252,33 +262,8 @@ func alignedLength(sent, snapshot []rune) (position int, aligned bool) {
 	return 0, false
 }
 
-// partialOutput 是上一次生成已发给客户端的内容，下一次生成接在它之后输出
-type partialOutput struct {
-	text    string
-	thought string
-}
-
-// resume 返回已发出的内容并恢复生成开始时的暂扣状态，暂扣的正文作废
-func (p *streamProjection) resume() partialOutput {
-	fresh := newStreamProjection(p.bridge, p.includeThought)
-	p.bufferText, p.bufferThought, p.gateCalls, p.heldText = fresh.bufferText, fresh.bufferThought, fresh.gateCalls, ""
-	return partialOutput{text: p.sentText.String(), thought: p.sentThought.String()}
-}
-
 // assistantTurnStart 是转录末尾留出的助手轮开头
 const assistantTurnStart = "<|im_start|>assistant\n"
-
-// resumeInstruction 是接着已发出内容生成时写在助手轮之前的系统说明
-const resumeInstruction = "上一次回答在输出途中被网络中断，下面的助手轮是已经发给用户的内容。从中断处的下一个字符接着写，不要重复已写内容，不要加任何说明。"
-
-// resumedPrompt 把已发出的正文写在提示词末尾的助手轮中，模型从中断处接着写
-func resumedPrompt(prompt, sent string) string {
-	prompt, transcript := strings.CutSuffix(prompt, assistantTurnStart)
-	if !transcript {
-		prompt = "<|im_start|>user\n" + strings.TrimRightFunc(prompt, unicode.IsSpace) + "\n<|im_end|>\n"
-	}
-	return prompt + "<|im_start|>system\n" + resumeInstruction + "\n<|im_end|>\n" + assistantTurnStart + sent
-}
 
 // correctedPrompt 把纠正说明作为系统块写在提示词末尾的助手轮之前，单条消息的提示词接在末尾
 func correctedPrompt(prompt, correction string) string {
@@ -286,46 +271,6 @@ func correctedPrompt(prompt, correction string) string {
 		return body + "<|im_start|>system\n" + correction + "\n<|im_end|>\n" + assistantTurnStart
 	}
 	return prompt + "\n\n" + correction
-}
-
-// resumeAligner 去掉接续生成开头对已发出正文的复述
-type resumeAligner struct {
-	sent    string
-	decided bool
-	skip    int
-	// held 是仍可能是复述而暂扣的快照
-	held string
-}
-
-// align 返回生成快照中接在已发出正文之后的部分，快照仍可能是复述时 ok 为 false
-func (a *resumeAligner) align(snapshot string) (rest string, ok bool) {
-	if !a.decided {
-		if strings.Contains(a.sent, snapshot) {
-			a.held = snapshot
-			return "", false
-		}
-		a.decide(snapshot)
-	}
-	return snapshot[min(a.skip, len(snapshot)):], true
-}
-
-// decide 按快照开头与已发出正文结尾的重合确定跳过的长度
-func (a *resumeAligner) decide(snapshot string) {
-	a.decided = true
-	for size := min(len(a.sent), len(snapshot)); size >= alignMinimum && a.skip == 0; size-- {
-		if strings.HasSuffix(a.sent, snapshot[:size]) {
-			a.skip = size
-		}
-	}
-}
-
-// finish 在生成结束时结算暂扣的快照，返回其中接在已发出正文之后的部分
-func (a *resumeAligner) finish() string {
-	if a.decided || a.held == "" {
-		return ""
-	}
-	a.decide(a.held)
-	return a.held[min(a.skip, len(a.held)):]
 }
 
 // partialCallPattern 匹配正文末尾可能是调用块开头前缀的部分
@@ -386,10 +331,12 @@ func runGeneration(
 	result, accountID, err := runGenerationAttempts(ctx, pool, sessionKey, policy, modelName, responseID, media, thinkingLevel, bridge, prepare, onEvent, projection)
 	err = accountSessionError(cancelledError(ctx, err))
 	if err != nil {
+		trace.SetFailureSource(gemini.FailureSource(err))
 		trace.Fail(upstreamStatus(err), err.Error())
 		return result, accountID, err
 	}
 	trace.SetUsage(result.Accumulator.Usage.PromptTokens, result.Accumulator.Usage.ThoughtTokens, result.Accumulator.Usage.CompletionTokens)
+	trace.SetAfterFirstTokens(max(0, result.Accumulator.Usage.ThoughtTokens+result.Accumulator.Usage.CompletionTokens-result.FirstEventTokens))
 	trace.SetResult(result.ProviderModel, result.Accumulator.Session.CID, string(result.Accumulator.FinishReason))
 	if len(bridge.Definitions) > 0 {
 		if _, calls, err := bridge.truncated(result.Truncated).Parse(result.Accumulator.Primary().Text); err == nil {
@@ -433,7 +380,7 @@ func runGenerationAttempts(
 	trace.SetResponseID(responseID)
 	visibleOutput := func() bool { return projection != nil && projection.visibleOutput }
 	requestedModel := config.MapModel(modelName)
-	if err := modelKnown(pool, modelName); err != nil {
+	if err := modelKnown(ctx, pool, modelName); err != nil {
 		return generationResult{}, "", err
 	}
 	rebuildable := policy == sessionRebuild || isHistoryKey(sessionKey)
@@ -473,11 +420,31 @@ func runGenerationAttempts(
 	}
 	requestAttempts := 1
 	if sessionKey == "" || newSession {
-		requestAttempts = availableAccounts
+		requestAttempts = accountAttempts(availableAccounts)
 	}
 	usedRequestAttempts := 0
-	var resume partialOutput
+	// switches 是非额度失败后已换账号的次数，quotaSwitchCount 是额度失败后已换账号的次数，pinned 是非额度换号次数用尽后同号重新生成的账号
+	switches, quotaSwitchCount, pinned := 0, 0, ""
+	nonQuotaSwitchExhausted := func() bool {
+		limit := accountSwitches.Load()
+		return limit >= 0 && switches >= int(limit)
+	}
+	quotaSwitchExhausted := func() bool {
+		limit := quotaSwitches.Load()
+		return limit >= 0 && quotaSwitchCount >= int(limit)
+	}
+	// avoid 在非额度失败后排除失败的账号；换号次数用尽时改为只在该账号上重新生成
+	avoid := func(accountID string) {
+		if nonQuotaSwitchExhausted() {
+			pinned = accountID
+			return
+		}
+		switches++
+		excludedAccountIDs[accountID] = struct{}{}
+	}
 	lastAccountID := ""
+	lastFailedAt := time.Time{}
+	lastFailedAccount := ""
 	var lastErr error
 	// recoverAccounts 在账号都因频率限制不可用且一分钟内恢复时等待恢复并重新选号，首个可见输出之后不等待
 	recoverAccounts := func() bool {
@@ -489,20 +456,31 @@ func runGenerationAttempts(
 		clear(excludedAccountIDs)
 		return true
 	}
-	// attemptsLeft 判断还能继续选号，账号都已试过且最后的错误是频率限制时先等待恢复
+	// attemptsLeft 判断还能继续选号，账号都已试过且最后的错误是频率限制且未达额度换号上限时先等待恢复
 	attemptsLeft := func() bool {
 		if len(excludedAccountIDs) < availableAccounts || regenerating {
 			return true
 		}
-		return upstreamStatus(lastErr) == http.StatusTooManyRequests && recoverAccounts()
+		return upstreamStatus(lastErr) == http.StatusTooManyRequests && !quotaSwitchExhausted() && recoverAccounts()
 	}
+	// retryPending 表示上一次尝试失败后要换号重试，取得下一个账号时才写入重试日志
+	retryPending := false
 	for attemptsLeft() {
 		selectionKey := sessionKey
 		if newSession {
 			selectionKey = ""
 		}
 		trace.SetStage("等待账号")
-		client, accountID, releaseRequest, err := pool.AcquireForModel(ctx, selectionKey, requestedModel, excludedAccountIDs)
+		excluded := excludedAccountIDs
+		if pinned != "" {
+			excluded = pool.OtherAccounts(pinned)
+		}
+		if _, excludedLast := excluded[lastFailedAccount]; !lastFailedAt.IsZero() && excludedLast && len(excludedAccountIDs) < availableAccounts {
+			if err := waitSwitchInterval(ctx, lastFailedAt, lastFailedAccount, ""); err != nil {
+				return generationResult{}, lastAccountID, err
+			}
+		}
+		client, accountID, releaseRequest, err := pool.AcquireForModel(ctx, selectionKey, requestedModel, excluded)
 		if err != nil {
 			return generationResult{}, accountID, err
 		}
@@ -516,12 +494,12 @@ func runGenerationAttempts(
 		if client == nil {
 			if sessionKey != "" && !newSession && accountID != "" {
 				if rebuildable {
-					sessionKey, newSession, requestAttempts = "", true, availableAccounts
+					sessionKey, newSession, requestAttempts = "", true, accountAttempts(availableAccounts)
 					continue
 				}
-				return generationResult{}, accountID, &gemini.ProtocolError{HTTPStatus: 503, Message: fmt.Sprintf("会话所在账号 %s，会话没有保存的响应链，无法在其他账号续接", pool.AccountReason(ctx, accountID, requestedModel))}
+				return generationResult{}, accountID, &gemini.ProtocolError{HTTPStatus: 503, Message: fmt.Sprintf("The Gemini Web account that holds this conversation is unavailable (%s) and the conversation has no saved history to continue on another account", pool.PublicAccountReason(ctx, accountID, requestedModel))}
 			}
-			if (lastErr == nil || upstreamStatus(lastErr) == http.StatusTooManyRequests) && recoverAccounts() {
+			if (lastErr == nil || upstreamStatus(lastErr) == http.StatusTooManyRequests && !quotaSwitchExhausted()) && recoverAccounts() {
 				continue
 			}
 			if lastErr != nil {
@@ -529,12 +507,20 @@ func runGenerationAttempts(
 			}
 			return generationResult{}, accountID, noAccountError(ctx, pool, requestedModel)
 		}
+		if err := waitSwitchInterval(ctx, lastFailedAt, lastFailedAccount, accountID); err != nil {
+			releaseRequest()
+			return generationResult{}, lastAccountID, err
+		}
+		if retryPending {
+			trace.RetryLastAttempt()
+			retryPending = false
+		}
 		if projection != nil && !projection.visibleOutput {
 			*projection = *newStreamProjection(projection.bridge, projection.includeThought)
 		}
-		attemptSessionKey, attemptNewSession, attemptResume := sessionKey, newSession, resume
+		attemptSessionKey, attemptNewSession := sessionKey, newSession
 		run := func(ctx context.Context, client *gemini.Client, accountID string, emit func(gemini.Event) error) (generationResult, error) {
-			return runGenerationWithClient(ctx, pool, client, accountID, attemptSessionKey, attemptNewSession, requestedModel, responseID, media, thinkingLevel, bridge, attemptResume, prepare, emit)
+			return runGenerationWithClient(ctx, pool, client, accountID, attemptSessionKey, attemptNewSession, requestedModel, responseID, media, thinkingLevel, bridge, prepare, emit)
 		}
 		var target *hedgeTarget
 		if delay, ok := hedgeDelay(requestedModel); ok && (newSession || rebuildable) {
@@ -543,7 +529,7 @@ func runGenerationAttempts(
 				hedgeSessionKey = sessionKey
 			}
 			target = &hedgeTarget{delay: delay, excluded: excludedAccountIDs, run: func(ctx context.Context, client *gemini.Client, accountID string, emit func(gemini.Event) error) (generationResult, error) {
-				return runGenerationWithClient(ctx, pool, client, accountID, hedgeSessionKey, true, requestedModel, responseID, media, thinkingLevel, bridge, attemptResume, prepare, emit)
+				return runGenerationWithClient(ctx, pool, client, accountID, hedgeSessionKey, true, requestedModel, responseID, media, thinkingLevel, bridge, prepare, emit)
 			}}
 		}
 		result, winnerID, err := raceFirstEvent(ctx, pool, requestedModel, client, accountID, releaseRequest, run, onEvent, target)
@@ -558,6 +544,7 @@ func runGenerationAttempts(
 		if lastErr == nil || !isAccountContextError(err) {
 			lastErr, lastAccountID = err, accountID
 		}
+		lastFailedAt, lastFailedAccount = time.Now(), accountID
 		if tokens := accountContextTokens(err); tokens > int(promptTokens.Load()) {
 			promptTokens.Store(int64(tokens))
 			trace.Progress("WARN", accountID, "排除上下文窗口装不下请求的账号", "所需 tokens", tokens)
@@ -570,69 +557,148 @@ func runGenerationAttempts(
 			bridge.Corrected = true
 		}
 		if errors.Is(err, gemini.ErrConversationLost) && rebuildable && !newSession && !visibleOutput() {
-			trace.AttemptFailed(accountID, upstreamStatus(err), err, true)
-			sessionKey, newSession, requestAttempts = "", true, availableAccounts
+			trace.AttemptFailed(accountID, upstreamStatus(err), err)
+			retryPending = true
+			sessionKey, newSession, requestAttempts = "", true, accountAttempts(availableAccounts)
 			continue
 		}
 		if errors.Is(err, gemini.ErrGuestAttachments) && !pool.RetryAfter(ctx, requestedModel).IsZero() && (sessionKey == "" || newSession || rebuildable) {
 			retrying := recoverAccounts()
-			trace.AttemptFailed(accountID, upstreamStatus(err), err, retrying)
+			trace.AttemptFailed(accountID, upstreamStatus(err), err)
+			retryPending = retrying
 			if !retrying {
 				return generationResult{}, accountID, noAccountError(ctx, pool, requestedModel)
 			}
-			sessionKey, newSession, requestAttempts = "", true, availableAccounts
+			sessionKey, newSession, requestAttempts = "", true, accountAttempts(availableAccounts)
 			continue
 		}
 		if rebuildable && sessionKey != "" && !newSession && (isAccountContextError(err) || errors.Is(err, gemini.ErrGuestAttachments) || retryableAccountError(err) && !visibleOutput()) {
-			trace.AttemptFailed(accountID, upstreamStatus(err), err, true)
-			excludedAccountIDs[accountID] = struct{}{}
-			if (gemini.TransientError(err) || isOutputMismatchError(err)) && !visibleOutput() && regenerated < regenerations {
+			transient := gemini.TransientError(err) || isOutputMismatchError(err)
+			isQuota := quotaSwitchError(err)
+			if isQuota && quotaSwitchExhausted() || !isAccountContextError(err) && !errors.Is(err, gemini.ErrGuestAttachments) && !isQuota && !transient && nonQuotaSwitchExhausted() {
+				trace.AttemptFailed(accountID, upstreamStatus(err), err)
+				return generationResult{}, accountID, err
+			}
+			trace.AttemptFailed(accountID, upstreamStatus(err), err)
+			retryPending = true
+			switch {
+			case isAccountContextError(err) || errors.Is(err, gemini.ErrGuestAttachments):
+				excludedAccountIDs[accountID] = struct{}{}
+			case isQuota:
+				quotaSwitchCount++
+				excludedAccountIDs[accountID] = struct{}{}
+			default:
+				avoid(accountID)
+			}
+			if transient && !visibleOutput() && regenerated < regenerations {
 				regenerated++
 				regenerating = true
 			}
-			sessionKey, newSession, requestAttempts = "", true, availableAccounts
+			sessionKey, newSession, requestAttempts = "", true, accountAttempts(availableAccounts)
 			continue
 		}
 		if isAccountContextError(err) {
 			if sessionKey != "" && !newSession {
 				return generationResult{}, accountID, err
 			}
-			trace.AttemptFailed(accountID, upstreamStatus(err), err, true)
+			trace.AttemptFailed(accountID, upstreamStatus(err), err)
+			retryPending = true
 			excludedAccountIDs[accountID] = struct{}{}
 			regenerating = attemptRegenerating
 			continue
 		}
 		if (gemini.TransientError(err) || isOutputMismatchError(err)) && (sessionKey == "" || newSession) && regenerated < regenerations && !visibleOutput() {
 			regenerated++
-			trace.AttemptFailed(accountID, upstreamStatus(err), err, true)
-			excludedAccountIDs[accountID] = struct{}{}
+			trace.AttemptFailed(accountID, upstreamStatus(err), err)
+			retryPending = true
+			avoid(accountID)
 			regenerating = true
 			continue
 		}
-		if (gemini.TransientError(err) || errors.Is(err, gemini.ErrUpstreamFailureText) || errors.Is(err, errSnapshotDiverged)) && (sessionKey == "" || newSession || rebuildable) && regenerated < regenerations && visibleOutput() {
-			regenerated++
-			trace.AttemptFailed(accountID, upstreamStatus(err), err, true)
-			excludedAccountIDs[accountID] = struct{}{}
-			regenerating = true
-			if sessionKey != "" && !newSession {
-				sessionKey, newSession, requestAttempts = "", true, availableAccounts
-			}
-			resume = projection.resume()
-			continue
+		isQuota := quotaSwitchError(err)
+		limitHit := false
+		if isQuota {
+			limitHit = quotaSwitchExhausted()
+		} else {
+			usedRequestAttempts++
+			limitHit = usedRequestAttempts >= requestAttempts || nonQuotaSwitchExhausted()
 		}
-		usedRequestAttempts++
-		if usedRequestAttempts >= requestAttempts || !retryableAccountError(err) || visibleOutput() {
-			retrying := upstreamStatus(err) == http.StatusTooManyRequests && retryableAccountError(err) && recoverAccounts()
-			trace.AttemptFailed(accountID, upstreamStatus(err), err, retrying)
+		if (sessionKey != "" && !newSession) || limitHit || !retryableAccountError(err) || visibleOutput() {
+			retrying := upstreamStatus(err) == http.StatusTooManyRequests && !limitHit && retryableAccountError(err) && recoverAccounts()
+			trace.AttemptFailed(accountID, upstreamStatus(err), err)
+			retryPending = retrying
 			if retrying {
 				continue
 			}
 			return generationResult{}, accountID, err
 		}
-		trace.AttemptFailed(accountID, upstreamStatus(err), err, true)
+		if isQuota {
+			quotaSwitchCount++
+		} else {
+			switches++
+		}
+		trace.AttemptFailed(accountID, upstreamStatus(err), err)
+		retryPending = true
 		excludedAccountIDs[accountID] = struct{}{}
 	}
 	return generationResult{}, lastAccountID, lastErr
+}
+
+// accountSwitches 是非额度失败时一个请求最多换账号的次数，小于 0 时每个可用账号各试一次
+var accountSwitches atomic.Int64
+
+// quotaSwitches 是额度用尽时一个请求最多换账号的次数，小于 0 时不限制
+var quotaSwitches atomic.Int64
+
+// accountSwitchInterval 是同一请求内换到另一个账号前的最短等待间隔（纳秒），0 表示不等待
+var accountSwitchInterval atomic.Int64
+
+func init() {
+	accountSwitches.Store(-1)
+	quotaSwitches.Store(-1)
+}
+
+// SetAccountSwitches 设置非额度失败时一个请求最多换账号的次数，小于 0 时每个可用账号各试一次，下一个请求生效
+func SetAccountSwitches(limit int) {
+	accountSwitches.Store(int64(limit))
+}
+
+// SetQuotaSwitches 设置额度用尽时一个请求最多换账号的次数，小于 0 时不限制，下一个请求生效
+func SetQuotaSwitches(limit int) {
+	quotaSwitches.Store(int64(limit))
+}
+
+// SetAccountSwitchInterval 设置同一请求内换到另一个账号前的最短等待间隔，0 表示关闭，下一个请求生效
+func SetAccountSwitchInterval(interval time.Duration) {
+	accountSwitchInterval.Store(int64(max(interval, 0)))
+}
+
+// waitSwitchInterval 在同一请求内换到另一个账号前从上次失败起等满 ACCOUNT_SWITCH_INTERVAL，同号重生成或未开启时不等待，ctx 结束立即返回
+func waitSwitchInterval(ctx context.Context, failedAt time.Time, failedAccount, nextAccount string) error {
+	interval := time.Duration(accountSwitchInterval.Load())
+	if interval <= 0 || failedAt.IsZero() || nextAccount == failedAccount {
+		return nil
+	}
+	wait := time.Until(failedAt.Add(interval))
+	if wait <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// accountAttempts 返回非额度失败时新会话请求最多尝试的账号数
+func accountAttempts(available int) int {
+	if limit := accountSwitches.Load(); limit >= 0 {
+		return min(available, int(limit)+1)
+	}
+	return available
 }
 
 // awaitAccountRecovery 在账号全部冷却且最早的账号在 modelRecoveryWindow 内恢复时等到恢复，返回是否等待完成
@@ -650,7 +716,7 @@ func awaitAccountRecovery(ctx context.Context, pool *balancer.AccountPool, model
 	}
 }
 
-// regenerations 是生成流中断、5xx、固定失败文字或输出不符合请求要求时重新生成的次数上限，优先换用其他账号，没有其他账号时回到失败的账号；客户端已收到内容时新的生成接在已发出内容之后
+// regenerations 是首个可见输出之前生成流中断、5xx、固定失败文字或输出不符合请求要求时重新生成的次数上限，优先换用其他账号，没有其他账号时回到失败的账号
 const regenerations = 3
 
 func runGenerationWithClient(
@@ -665,7 +731,6 @@ func runGenerationWithClient(
 	media generationMedia,
 	thinkingLevel gemini.ThinkingLevel,
 	bridge ToolBridge,
-	resume partialOutput,
 	prepare func(*gemini.Client, bool) (string, []gemini.FileData, error),
 	onEvent func(gemini.Event) error,
 ) (generationResult, error) {
@@ -715,9 +780,6 @@ func runGenerationWithClient(
 	if bridge.Corrected {
 		prompt = correctedPrompt(prompt, bridge.toolCorrection())
 	}
-	if resume.text != "" {
-		prompt = resumedPrompt(prompt, resume.text)
-	}
 	promptTokens := contextTokens + tokencount.Content(prompt) + mediaTokens(files)
 	if contextWindow := client.ContextWindow(); contextWindow > 0 && promptTokens > contextWindow {
 		contextErr := &accountContextError{err: &gemini.ProtocolError{
@@ -734,13 +796,11 @@ func runGenerationWithClient(
 		feature = gemini.FeatureImage
 	}
 	accumulator := NewEventAccumulator()
-	accumulator.candidate(0).Text, accumulator.candidate(0).Thought = resume.text, resume.thought
 	cutter := newStopCutter(bridge.Stop)
-	limit := newOutputLimit(bridge.MaxTokens, resume)
+	limit := newOutputLimit(bridge.MaxTokens)
 	if cutter != nil {
-		cutter.text, cutter.sent, cutter.toolCalls = resume.text, len(resume.text), len(bridge.Definitions) > 0
+		cutter.toolCalls = len(bridge.Definitions) > 0
 	}
-	aligner := resumeAligner{sent: resume.text}
 	streamCtx, stopStream := context.WithCancel(ctx)
 	defer stopStream()
 	if onEvent != nil {
@@ -748,32 +808,19 @@ func runGenerationWithClient(
 			return generationResult{}, adapterEmitError{err: err}
 		}
 	}
+	firstEventSeen := false
+	firstEventTokens := 0
 	handle := func(event gemini.Event) error {
 		if cutter != nil && cutter.matched != "" || limit != nil && limit.hit {
 			return nil
 		}
-		if event.Candidate == 0 && event.Kind == gemini.EventText && resume.text != "" {
-			decided := aligner.decided
-			rest, ok := aligner.align(event.Snapshot)
-			if !ok {
-				return nil
-			}
-			if !decided {
-				event.Delta = rest
-			}
-			event.Snapshot = resume.text + rest
-		}
-		if event.Candidate == 0 && event.Kind == gemini.EventThought {
-			event.Snapshot = resume.thought + event.Snapshot
-		}
+		isContent := false
 		switch event.Kind {
 		case gemini.EventText, gemini.EventThought, gemini.EventCode, gemini.EventMedia, gemini.EventImageProgress:
 			if event.Candidate == 0 {
+				isContent = true
 				trace.UpstreamEvent(string(event.Kind))
 			}
-		}
-		if event.Candidate == 0 && event.Kind == gemini.EventThought && resume.text != "" {
-			return nil
 		}
 		if event.Kind == gemini.EventMetadata && event.Metadata != nil {
 			metadata := *event.Metadata
@@ -782,6 +829,11 @@ func runGenerationWithClient(
 		}
 		if err := accumulator.Apply(event); err != nil {
 			return err
+		}
+		if isContent && !firstEventSeen {
+			firstEventSeen = true
+			firstUsage := estimatedUsage(accumulator, 0)
+			firstEventTokens = firstUsage.ThoughtTokens + firstUsage.CompletionTokens
 		}
 		if limit != nil {
 			var hit bool
@@ -831,7 +883,7 @@ func runGenerationWithClient(
 	if len(createdSessions) == 0 && accumulator.Session.CID != "" {
 		createdSessions = append(createdSessions, accumulator.Session)
 	}
-	isTask := model.Feature == gemini.FeatureTask || feature == gemini.FeatureTask
+	savedOnly := model.Feature.SavedChatOnly() || feature.SavedChatOnly() || model.FormatOption != 0
 	deleteLevel := thinkingLevel
 	if deleteLevel == 0 && len(model.ThinkingLevels) > 0 {
 		deleteLevel = model.ThinkingLevels[0]
@@ -841,7 +893,7 @@ func runGenerationWithClient(
 			continue
 		}
 		if !conversations.isTemporary(snapshot.CID) {
-			if snapshot.CID == existingCID || !client.TemporaryChats() || len(bridge.Definitions) == 0 && !isTask {
+			if snapshot.CID == existingCID || !client.TemporaryChats() || len(bridge.Definitions) == 0 && !savedOnly {
 				continue
 			}
 		}
@@ -849,11 +901,6 @@ func runGenerationWithClient(
 			snapshot.ModelMode = model.Mode
 		}
 		conversations.markTemporaryChat(snapshot, accountID, model.Variant, deleteLevel)
-	}
-	if err == nil {
-		if rest := aligner.finish(); rest != "" {
-			err = handle(gemini.Event{Kind: gemini.EventText, Operation: gemini.SnapshotAppend, Delta: rest, Snapshot: aligner.held})
-		}
 	}
 	if (cutter != nil && cutter.matched != "" || limit != nil && limit.hit) && errors.Is(err, context.Canceled) && ctx.Err() == nil {
 		err = nil
@@ -870,7 +917,7 @@ func runGenerationWithClient(
 	}
 	if err != nil && len(bridge.Definitions) > 0 && ctx.Err() == nil && callsComplete(accumulator.Primary().Text) {
 		if _, calls, parseErr := bridge.Parse(accumulator.Primary().Text); parseErr == nil && len(calls) > 0 {
-			trace.AttemptFailed(accountID, upstreamStatus(err), err, false)
+			trace.AttemptFailed(accountID, upstreamStatus(err), err)
 			trace.Progress("WARN", accountID, "回答写完函数调用后上游出错，按已收到的调用正常结束", "原因", err.Error())
 			accumulator.FinishReason, err = gemini.FinishStop, nil
 		}
@@ -890,7 +937,11 @@ func runGenerationWithClient(
 			}
 		}
 		if !generatedImage {
-			return generationResult{}, &outputMismatchError{err: &gemini.ProtocolError{HTTPStatus: 502, Message: "Gemini Web 未返回生成图片", Retryable: true}}
+			message := "Gemini Web 未返回生成图片"
+			if text := strings.TrimSpace(accumulator.Primary().Text); text != "" {
+				message += "：" + text
+			}
+			return generationResult{}, &outputMismatchError{err: &gemini.ProtocolError{HTTPStatus: 502, Message: message, Retryable: true}}
 		}
 	}
 	primary := accumulator.Primary()
@@ -975,6 +1026,7 @@ func runGenerationWithClient(
 		result.StopSequence = cutter.matched
 	}
 	result.Truncated = truncated
+	result.FirstEventTokens = firstEventTokens
 	return result, nil
 }
 
@@ -1117,6 +1169,11 @@ func actualProviderModel(client *gemini.Client, requested gemini.Model, metadata
 		return metadata.ModelHash
 	}
 	return requestedModel
+}
+
+// quotaSwitchError 判断错误是否属于额度用尽或频率限制，换号次数受 MAX_QUOTA_SWITCHES 控制
+func quotaSwitchError(err error) bool {
+	return upstreamStatus(err) == http.StatusTooManyRequests || usageLimitError(err)
 }
 
 // usageLimitError 判断错误是否为官网用量上限 1037 或用量用满后的模型降级，此时先读取账号用量再按其重置时刻冷却

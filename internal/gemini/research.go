@@ -50,7 +50,7 @@ func (c *Client) deepResearch(ctx context.Context, request GenerateRequest, mode
 	if err := c.stream(ctx, confirm, thoughts.turn, true); err != nil {
 		return err
 	}
-	return c.awaitTurn(ctx, request.Conversation, nil, model, model.thinkingLevel(request.ThinkingLevel), thoughts.progress, nil, emit)
+	return c.awaitTurn(ctx, request.Conversation, nil, model, model.thinkingLevel(request.ThinkingLevel), thoughts.progress, nil, newReportFailureTextGuard(emit).Emit)
 }
 
 // researchThoughts 把 Deep Research 计划轮与确认轮的正文、研究进度转成思考增量
@@ -115,16 +115,29 @@ func (c *Client) awaitTurn(ctx context.Context, state *ConversationState, decode
 	trace := logging.FromContext(ctx)
 	trace.Background(model.ID)
 	alreadyReleased := false
+	hasCtrl := false
 	restore := func() {}
 	if ctrl, ok := ctx.Value(slotYieldContextKey{}).(SlotYieldController); ok {
 		restore, alreadyReleased = ctrl()
+		hasCtrl = true
 	}
 	if !alreadyReleased {
 		c.releaseRequest()
 		defer func() {
+			if hasCtrl {
+				if ctx.Err() != nil {
+					return
+				}
+				c.busy.Add(1)
+				if err := c.requestSlot.Acquire(ctx, 1); err != nil {
+					c.busy.Add(-1)
+					return
+				}
+				restore()
+				return
+			}
 			c.busy.Add(1)
 			_ = c.requestSlot.Acquire(context.Background(), 1)
-			restore()
 		}()
 	}
 	session := state.Snapshot()

@@ -38,7 +38,6 @@ func (c *Client) absorbResponseCookies(requestURL *url.URL, resp *http.Response)
 		return nil
 	}
 	c.cookieMu.Lock()
-	defer c.cookieMu.Unlock()
 	now := time.Now()
 	changed := false
 	for _, source := range setCookies {
@@ -51,9 +50,12 @@ func (c *Client) absorbResponseCookies(requestURL *url.URL, resp *http.Response)
 			Secure:   source.Secure,
 			SameSite: sameSiteString(source.SameSite),
 		}
-		if !source.Expires.IsZero() {
+		switch {
+		case source.MaxAge > 0:
+			cookie.Expires = now.Add(time.Duration(source.MaxAge) * time.Second).Unix()
+		case !source.Expires.IsZero():
 			cookie.Expires = source.Expires.Unix()
-		} else {
+		default:
 			cookie.Expires = -1
 		}
 		cookie = normalizeCookie(cookie, requestURL.Hostname())
@@ -72,13 +74,24 @@ func (c *Client) absorbResponseCookies(requestURL *url.URL, resp *http.Response)
 		c.cookies[key] = cookie
 		changed = true
 	}
-	if !changed || c.save == nil {
+	c.cookieMu.Unlock()
+	if !changed {
 		return nil
 	}
-	if err := c.save(c.cookieSnapshotLocked()); err != nil {
+	if err := c.saveLatestCookies(); err != nil {
 		return fmt.Errorf("保存账号 Cookie: %w", err)
 	}
 	return nil
+}
+
+// saveLatestCookies 在保存锁内读取当前最新 Cookie 快照并落盘，不阻塞内存 Cookie 读取
+func (c *Client) saveLatestCookies() error {
+	if c.save == nil {
+		return nil
+	}
+	c.saveMu.Lock()
+	defer c.saveMu.Unlock()
+	return c.save(c.cookieSnapshot())
 }
 
 func (c *Client) cookieSnapshotLocked() []Cookie {
@@ -105,10 +118,13 @@ func (c *Client) cookieSnapshot() []Cookie {
 	return c.cookieSnapshotLocked()
 }
 
+// normalizeCookie 补全 Cookie 的域与路径：没有域时取请求主机，写成 google.com 的域按 .google.com 处理（__Host- 前缀除外）
 func normalizeCookie(cookie Cookie, requestHost string) Cookie {
 	cookie.Domain = strings.ToLower(strings.TrimSpace(cookie.Domain))
 	if cookie.Domain == "" {
 		cookie.Domain = strings.ToLower(requestHost)
+	} else if cookie.Domain == "google.com" && !strings.HasPrefix(cookie.Name, "__Host-") {
+		cookie.Domain = ".google.com"
 	}
 	if cookie.Path == "" {
 		cookie.Path = "/"

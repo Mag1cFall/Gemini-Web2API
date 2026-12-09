@@ -121,6 +121,8 @@ func (c *Client) headerTier(bootstrap Bootstrap) (int, int) {
 type UsageWindow struct {
 	UsedRatio float64   `json:"used_ratio"`
 	ResetAt   time.Time `json:"reset_at"`
+	// Remaining 是官网下发的该窗口剩余点数
+	Remaining *float64 `json:"remaining,omitempty"`
 }
 
 // UsageInfo 表示单个账号的官网用量信息
@@ -262,7 +264,11 @@ func parseUsageWindow(row []any) (*UsageWindow, error) {
 	if !secondsOK || !nanosOK {
 		return nil, fmt.Errorf("官网用量重置时间不完整")
 	}
-	return &UsageWindow{UsedRatio: ratio, ResetAt: time.Unix(int64(seconds), int64(nanos)).UTC()}, nil
+	window := &UsageWindow{UsedRatio: ratio, ResetAt: time.Unix(int64(seconds), int64(nanos)).UTC()}
+	if remaining, ok := numberAt(row, 0); ok {
+		window.Remaining = &remaining
+	}
+	return window, nil
 }
 
 func usageTier(code int) string {

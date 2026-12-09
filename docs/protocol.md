@@ -115,6 +115,11 @@ API 响应 ◄── 协议投影 ◄── 规范事件 ◄── 流式解码
 | 服务条款同意令牌 | `"thykhd":"..."`，每次加载首页都不同 |
 | 生成会话 `X-Goog-Api-Key` | `"d2zJAe":"..."` |
 | 生成会话 `X-Server-Token` | `"PI9WOb":"..."` |
+| Clearcut 实验令牌 | `"TSDtV":"{\"token\":\"...\"}"`，每次加载首页刷新 |
+| Clearcut 产品标识 | `"S6lZl":数字` |
+| GA4 账号匿名标识 | `"eVVd6e":"..."` |
+| WIZ 脚本键 | 脚本 URL 中 `k=boq-gemini-web-uiserver.BardChatUi.<语言>.<哈希>.2018.O` |
+| OneGoogleBar 配置 | 首页配置数组中的 `(国家码,语言,构建号,实验 ID 列表,事件 ID)` |
 
 各值是首页脚本中的 JS 字符串，`\uXXXX` 转义还原后使用，例如 `PI9WOb` 末尾的 `\u003d\u003d` 为 `==`。
 
@@ -139,6 +144,7 @@ API 响应 ◄── 协议投影 ◄── 规范事件 ◄── 流式解码
 | 下载原图 | `c8o8Fe` | `/app` | 账号界面语言 | `[0]` | 见「图片生成」 |
 | 停止回答 | `NkpXw` | `/app` | 账号界面语言 | `[0]` | `[["c_CID","r_RID"],["CONTROL"]]`，`CONTROL` 取自生成流首帧 `payload[20][0]` |
 | Gem 列表 | `CNgdBe` | `/app` | 账号界面语言 | `[0]` | `[类型,[界面语言],0]`，页面加载时依次请求类型 `2`（账号自建）与 `1`，Gems 管理页请求类型 `2`、`3`（Google 预置）与 `6` |
+| 回答回执 | `PCck7e` | `/app` | 账号界面语言 | `[0]` | `["r_RID"]`，收到生成流首帧的响应 ID 后异步发送 |
 
 - **查询参数**：按 `rpcids`、`source-path`、`bl`、`f.sid`、`hl`、递增 `_reqid`、`rt=c` 的顺序发送；模型目录固定用 `hl=en` 请求，模型 ID 不随账号界面语言变化
 - **表单**：按 `f.req=...&at=SNlM0e&` 的顺序与 `encodeURIComponent` 编码发送，末尾带 `&`，访客会话没有 `at`；`f.req` 各层 JSON 与页面 `JSON.stringify` 相同，`<`、`>`、`&` 保持原样
@@ -245,12 +251,12 @@ payload[15] = [
   ["797f3d0293f288ad","Neon","4 Neon",CAPS,2,null,HASHES,true,"Neon4p0",4,"Neon","深入分析","4 Neon",null,null,true,"Neon4p0",3,[ICON,true],"4 Neon"],
   ["95a4c0abcba24364","Carbon","4 Carbon",CAPS,2,null,null,false,"",4,"Carbon","程式編寫與複雜任務","4 Carbon",null,null,false,"",8,[ICON,true],"4 Carbon"]
 ]
-payload[24] = ["neon_launch_ultra_policy",[
+payload[24] = ["neon_launch_ultra_mode_quota_ultra_policy",[
   [["",6,false,null,"自動","根據需求調整回覆",null,false,null,null,false,null,"自動",CAPS,null,1],null,1,[1]],
   [["",1,false,null,"4 Hydrogen","4 Hydrogen","4 Hydrogen",false,null,null,false,null,"全天候貼心協助",CAPS,null,2,"思考程度"],[[1,...],[4,...],[2,...]],null,[1]],
   [["",1,false,null,"4 Hydrogen","4 Hydrogen","4 Hydrogen",false,null,null,false,null,"全天候貼心協助",CAPS,null,1],[[1,...]],1,[2]],
-  [["",3,false,null,"Neon","4 Neon",null,true,"Neon4p0",null,true,"Neon4p0","深入分析",CAPS,null,2,"思考程度"],[[1,...],[4,...],[2,...]],null,[1]],
-  [["",3,false,null,"Neon","4 Neon",null,true,"Neon4p0",null,true,"Neon4p0","深入分析",CAPS,null,1],[[1,...]],1,[2]],
+  [["",3,false,null,"Neon","4 Neon",null,false,null,null,false,null,"深入分析",CAPS,null,2,"思考程度"],[[1,...],[4,...],[2,...]],null,[1]],
+  [["",3,false,null,"Neon","4 Neon",null,false,null,null,false,null,"深入分析",CAPS,null,1],[[1,...]],1,[2]],
   [["",8,false,null,"Carbon","4 Carbon",null,false,null,null,false,null,"程式編寫與複雜任務",CAPS,null,2,"思考程度"],[[1,...],[4,...],[2,...]],null,[1]],
   [["",8,false,null,"Carbon","4 Carbon",null,false,null,null,false,null,"程式編寫與複雜任務",CAPS,null,1],[[1,...]],1,[2]]
 ]]
@@ -267,6 +273,7 @@ payload[24] = ["neon_launch_ultra_policy",[
 | `1016` | 会话失效 | 初始化时按会话失效续签并重新初始化，续签不可用时账号待认证；重读时账号待认证，下一轮 Cookie 轮换经 `ListAccounts` 续签 |
 | `1014` | 访问暂时受限 | 账号不可用，原因中写明官网处理入口（该账号的 Gemini 首页 `https://gemini.google.com[/u/N]/app`）；初始化时按间隔重试，重读时在下一轮 Cookie 轮换再读 |
 | `1021` | 账号访问被拒绝 | 同上 |
+| `1033` | 账号未通过信任校验 | 同 `1014` |
 | `1040`、`1042` | 需要同意最新的服务条款 | 按官网前端以 `F6qrid` 读取条款版本（读取失败时为 `0`），以 `UVb0T` 发送条款版本、界面语言与首页 `thykhd`，再重读模型目录；仍为该状态时同 `1014` |
 | `1054`、`1057` | 家长或监护人阻止访问或需要批准 | 同 `1014` |
 | `1060` | 所在国家或地区不支持 | 同 `1014` |
@@ -292,19 +299,23 @@ payload[24] = ["neon_launch_ultra_policy",[
 
 - **公开 ID**：每个 Gem 生成 `gem-<Gem ID>`，同一 Gem 出现在多个列表中时只按第一次出现生成一个模型；只出现在类型 3 列表中的 Gem 默认隐藏（见 `HIDDEN_MODELS`）
 - **模型内容**：显示名称与说明取 Gem 行 `[ID,[名称,说明],[指令]]`，协调模型取账号默认模型，生成请求在 `inner[19]` 写 Gem ID
-- **读取失败**：重读时 Gem 列表读取失败（如 `CNgdBe` 返回 1096“无法加载对话”）沿用上次读到的 Gem；首次初始化就失败的账号不提供 Gem，其余模型照常可用
+- **迁移与读取失败**：`CNgdBe` 列表迁移状态（`payload[4][0]` 为 `4` MIGRATED 或 `5` RETIRED）或单条 Gem 状态（`row[1][16][0]` 为 `3` MIGRATED、`4` RETIRED，自建 Gem 含 `2` READ_ONLY）表明官网已不能用该 Gem 对话，对应条目不加入目录；重读时 Gem 列表读取失败（如 `CNgdBe` 返回 1096“无法加载对话”）沿用上次目录中的 Gem，首次初始化就失败的账号不提供 Gem，其余模型照常可用
 
-Task、Deep Research、GIF 动图只在普通会话中提供，视频与 GIF 成品在生成流结束后从会话读取；这几类请求在 `GEMINI_SAVE_HISTORY=false` 时也使用普通会话。Deep Research、Create image（GIF）与 Create video 的会话保留在账号历史中；Task 会话的删除见 [Task](#task) 的“不保存历史时的清理”。
+Task、Deep Research、音乐与 GIF 动图只在普通会话中提供，视频与 GIF 成品在生成流结束后从会话读取；这几类请求在 `GEMINI_SAVE_HISTORY=false` 时也使用普通会话，并在生成结束后从账号历史删除，见 [Task](#task) 的“不保存历史时的清理”。
 
-`payload[19]` 是工具选项组。组槽 `0` 为 featureMode，`3` 为组名，`7` 为选项；选项槽 `0` 为选项 ID，`2` 为默认选中，`3` 为显示名称。Pro 账号的选项组为：
+`payload[19]` 是工具选项组。组槽 `0` 为 featureMode，`1` 为能力号门槛，`2` 为组类型（`1` 普通选项、`2` Sources、`3` Files），`3` 为组名，`7` 为选项；选项槽 `0` 为选项 ID，`2` 为默认选中，`3` 为显示名称。Ultra/Pro 账号的选项组为：
 
-| featureMode | 组 | 选项 |
-| ---: | --- | --- |
-| `1` | Sources | `1` Search（默认）、`3` Gmail、`4` Drive、`12` Chat |
-| `14` | Aspect ratio | `61` 1:1、`59` 9:16、`60` 3:4、`62` 4:3、`63` 16:9 |
-| `11` | Aspect ratio | `16` Landscape (16:9)（默认）、`17` Portrait (9:16) |
-| `11` | Duration（Ultra 账号） | `13` 10 seconds（默认）、`14` 15 seconds |
-| `21` | Length、Vocals、Genre | 时长、人声与曲风 |
+| featureMode | 组 | 能力号 | 选项 |
+| ---: | --- | ---: | --- |
+| `1` | Sources | `124` | `1` Search（默认）、`3` Gmail、`4` Drive、`12` Chat |
+| `1` | Files | `133` | 会话内文件选择（空选项表） |
+| `14` | Aspect ratio | `248` | `61` 1:1、`59` 9:16、`60` 3:4、`62` 4:3、`63` 16:9 |
+| `14` | Count | `248` | `70`–`79` 对应 `1 image` 至 `10 images` |
+| `14` | Format | `247` | `65` Image、`64` GIF |
+| `11` | Duration（Ultra 账号） | `185` | `13` 10 seconds（默认）、`14` 15 seconds |
+| `11` | Aspect ratio | `185` | `16` Landscape (16:9)（默认）、`17` Portrait (9:16) |
+| `11` | Format | `246` | `67` Video、`66` GIF |
+| `21` | Length、Vocals、Genre | `230` | `Length`（`42` Short、`43` Standard）、`Vocals`（`69` Custom、`27` Vocals on、`26` Instrumental）与 `Genre` 各曲风 |
 
 生成请求按所选工具的选项组写入选项：
 
@@ -397,14 +408,15 @@ payload = [
 
 ## 3. 认证与账号身份
 
-### 两种导入方式
+### 导入方式
 
 | 方式 | 输入 | 可自动续签 | 适用场景 |
 | --- | --- | --- | --- |
 | Chrome setup | Chrome Profile 中的一个 Google 账号 | 是 | Windows 日常运行 |
+| 指纹浏览器导入 | 开启远程调试端口的 Chromium（CDP）或 Firefox（WebDriver BiDi）浏览器，仅读取 Google 的 Cookie | 否 | 指纹浏览器、远程调试浏览器直接导入 |
 | Cookie 导入 | Cookie Header、Playwright `storage-state.json`、浏览器导出 JSON、Netscape `cookies.txt` 或开发者工具表格 | 否 | 快速导入、异机短期运行、会话迁移 |
 
-同一 Profile 登录多个 Google 账号时，setup 逐个列出，选中的账号单独经 OAuthMultilogin 签发只含它自己的 Cookie。Cookie 来自登录多个账号的浏览器时，账号序号为官网地址 `gemini.google.com/u/N/app` 中的 `N`，服务按 [多账号 Cookie](#多账号-cookie) 访问该账号。`setup --cookie` 与 `setup --cookie-file` 省略 `--id` 时在验证通过后按首页 `oPEP7c` 邮箱自动生成账号 ID。
+同一 Profile 登录多个 Google 账号时，setup 逐个列出，选中的账号单独经 OAuthMultilogin 签发只含它自己的 Cookie。Cookie 来自登录多个账号的浏览器时，账号序号为官网地址 `gemini.google.com/u/N/app` 中的 `N`，服务按 [多账号 Cookie](#多账号-cookie) 访问该账号。`setup --cookie`、`setup --cookie-file` 与 `setup --cdp` 省略 `--id` 时在验证通过后按首页 `oPEP7c` 邮箱自动生成账号 ID。
 
 - **补齐 `OSID`**：Cookie 含 `accounts.google.com` 的登录 Cookie（`LSID`、`__Host-1PLSID` 或 `__Host-3PLSID`）时，即使没有 `gemini.google.com` 的 `OSID`、`__Secure-OSID`，打开 `/app` 时也会经 `ServiceLogin -> SetOSID` 自动签发并写回，Playwright `storage-state.json` 通常属于这种情况
 - **缺少 Cookie 的提示**：官网按未登录拒绝导入时，导入错误列出 Cookie 中缺少的 `OSID`、`__Secure-OSID`（含 `accounts.google.com` 登录 Cookie 时不检查这两项）与 `__Secure-1PSIDTS`，并提示复制完整 Cookie；只认发往 `gemini.google.com` 或 `.google.com` 的同名 Cookie
@@ -594,7 +606,7 @@ HPKE 使用 Base mode、DHKEM(X25519, HKDF-SHA256)、HKDF-SHA256、AES-128-GCM�
 }
 ```
 
-Cookie Header 导入将普通 Cookie 绑定到 `.google.com`，将 `__Host-*` 绑定到 `gemini.google.com`，统一使用 `/` 与 Secure 属性，并要求 `SAPISID`、`__Secure-1PSID`。该方式没有 OAuth 续签材料。
+Cookie Header 导入将 `OSID`、`__Secure-OSID` 与 `__Host-*` 绑定到 `gemini.google.com`，其余普通 Cookie 绑定到 `.google.com`，统一使用 `/` 与 Secure 属性，并要求 `SAPISID`、`__Secure-1PSID`。该方式没有 OAuth 续签材料。
 
 服务吸收每次响应的 `Set-Cookie`，Cookie 有变化时原子写回。每条请求最多执行一次续签、重新初始化与原请求重试：
 
@@ -713,6 +725,55 @@ sec-fetch-mode, sec-fetch-dest, referer, accept-encoding, accept-language, cooki
 
 ListAccounts：content-length, origin, content-type, sec-fetch-site, sec-fetch-mode, sec-fetch-dest,
 user-agent, accept-encoding, accept-language, cookie, priority
+```
+
+### 页面统计上报
+
+登录账号在初始化与单轮对话期间，于主请求之外异步发送与官网页面同形的统计上报与界面事件；账号空闲时不发，上报失败仅记入 Debug 日志，不推迟首字、不影响生成。所有上报复用账号绑定的 Chrome 版本、TLS 与 HTTP/2 指纹及代理出口；带 Cookie 的响应同时吸收 `Set-Cookie`。
+
+- **Clearcut 鉴权**：`play.google.com/log` 使用无时间戳前缀的 `SAPISIDHASH <sha1(SAPISID + " " + origin)>`，并附带同规则计算的 `SAPISID1PHASH`（`__Secure-1PAPISID`）与 `SAPISID3PHASH`（`__Secure-3PAPISID`）；`fetch`/`xhr` 形态写入 `authorization` 请求头与 `x-goog-authuser`，`ping`（`sendBeacon`）形态写入查询串 `&auth=`
+- **Clearcut 编码与时区**：正文均为 Clearcut JSPB JSON 数组；`fetch`/`xhr` 形态以 gzip 压缩、`content-type: application/binary`、`sec-fetch-mode: cors`、`priority: u=1, i`（权重 220）发出，`ping` 形态以明文 JSON、`content-type: text/plain;charset=UTF-8`、`sec-fetch-mode: no-cors`、`priority: u=4, i`（权重 110）发出；时区槽位写与浏览器 `Date.getTimezoneOffset() * 60` 一致的负东偏移秒数（如 UTC+8 为 `-28800`）
+- **第一方 GA4 / CCM / Conversion**：`www.google.com/ccm/collect`、`analytics.google.com/g/collect` 与 `www.google.com/measurement/conversion` 附带账号 Cookie，`www.google.com/g/collect`（`gaf=1`）复用同一 Chrome HTTP/2 传输但不附带 Cookie
+
+| 阶段 | 端点 | `logSource` / 事件 | 编码与优先级 | 字段来源 |
+| --- | --- | --- | --- | --- |
+| 初始化完成后 | `POST play.google.com/log` | `2060`（Batch 1、2） | `fetch` gzip JSON，`u=1, i` | `cfb2h`、`TuX5cc`、`TSDtV`、`S6lZl`、Chrome 品牌与版本、会话 UUID、单调序号、时间戳 |
+| 初始化完成后 | `POST play.google.com/log` | `373`（OGB `[1,179,130]`） | `xhr` gzip JSON，`u=1, i` | 首页 OGB 五元组、`TuX5cc`、Chrome 身份、`og-<uuid>`、`122505695` |
+| 初始化完成后 | `POST www.google.com/ccm/collect` | `en=page_view` | `fetch` no-cors，`u=1, i` | 客户端持久 `auid`、随机 `rnd`、时间戳 |
+| 初始化完成后 | `POST www.google.com/g/collect` | `G-WC57KJ50ZZ`（`173898` + `page_view`） | `fetch` no-cors 无 Cookie，`u=1, i` | `eVVd6e`、客户端持久 `cid`/`sid`、Chrome UACH、主语言 |
+| 初始化完成后 | `POST analytics.google.com/g/collect` | `G-BF8Q35BMLM`（`page_view`） | `fetch` no-cors，`u=1, i` | `cid`/`sid`、Chrome UACH、主语言 |
+| 发送提示词后 | `POST www.google.com/g/collect` | `G-WC57KJ50ZZ`（`356556`、`173899`） | `fetch` no-cors 无 Cookie，`u=1, i` | `eVVd6e`、`cid`/`sid`、递增 `_s`、耗时 `_et`/`tfd` |
+| 发送提示词后 | `POST analytics.google.com/g/collect` | `G-BF8Q35BMLM`（`173899`） | `fetch` no-cors，`u=1, i` | `cid`/`sid`、`_prs=ok`、递增 `_s` |
+| 发送提示词后 | `POST www.google.com/measurement/conversion` | `G-BF8Q35BMLM`（`173899`） | `fetch` no-cors，`u=1, i` | `cid`、`auid`、Chrome UACH、时间戳 |
+| 发送提示词后 | `POST play.google.com/log` | `1957`（Boq WIZ 延迟） | `ping` 明文 JSON，`u=4, i` | `cfb2h`、`TuX5cc`、`k` 脚本键、`TSDtV`、`S6lZl`、64 位随机追踪 ID |
+| 首帧拿到 `r_RID` | `POST /_/BardChatUi/data/batchexecute` | `PCck7e` | `fetch` cors form，`u=1, i` | 当前轮 `r_RID`、`SNlM0e`、当前模型与思考强度扩展头 |
+| 发送提示词后 | `POST play.google.com/log` | `2060`（Batch 3） | `fetch` gzip JSON，`u=1, i` | 主界面 VE 树、`356556(16)`、`173899(5)` 与 `188689` 携带当前模型 `Hash`、`203402` 计时、回答容器 `268632` 子树 |
+| 回答完成后 | `POST www.google.com/g/collect` | `G-WC57KJ50ZZ`（`current_conversation_mode`） | `fetch` no-cors 无 Cookie，`u=1, i` | 当前模型 `Mode`、`eVVd6e`、`cid`/`sid` |
+| 回答完成后 | `POST play.google.com/log` | `2392`（BardChatUi Streamz） | `ping` 明文 JSON，`u=4, i` | 实际成功的 RPC 计数（`ESY5D`/`otAQ7b`/`GPRiHf`/`CNgdBe`/`jSf9Qc`/`L5adhe`）与初始化实测耗时 |
+
+三类上报的请求头发送顺序：
+
+```text
+Clearcut fetch/xhr：content-length, sec-ch-ua-full-version-list, sec-ch-ua-platform, authorization,
+content-encoding, sec-ch-ua, sec-ch-ua-bitness, sec-ch-ua-model, sec-ch-ua-mobile, sec-ch-ua-form-factors,
+sec-ch-ua-wow64, sec-ch-ua-arch, sec-ch-ua-full-version, content-type, user-agent, x-goog-authuser,
+sec-ch-ua-platform-version, accept, origin, x-browser-channel, x-browser-year, x-browser-validation,
+x-browser-copyright, x-client-data, x-sec-ch-ua-not-a-border, sec-fetch-site, sec-fetch-mode,
+sec-fetch-dest, referer, accept-encoding, accept-language, cookie, priority
+
+Clearcut ping：content-length, sec-ch-ua-full-version-list, sec-ch-ua-platform, sec-ch-ua, sec-ch-ua-bitness,
+sec-ch-ua-model, sec-ch-ua-mobile, sec-ch-ua-form-factors, sec-ch-ua-wow64, sec-ch-ua-arch,
+sec-ch-ua-full-version, user-agent, content-type, sec-ch-ua-platform-version, accept, origin,
+x-browser-channel, x-browser-year, x-browser-validation, x-browser-copyright, x-client-data,
+x-sec-ch-ua-not-a-border, sec-fetch-site, sec-fetch-mode, sec-fetch-dest, referer, accept-encoding,
+accept-language, cookie, priority
+
+第一方 GA4/CCM/Conversion：content-length, pragma, cache-control, sec-ch-ua-full-version-list,
+sec-ch-ua-platform, sec-ch-ua, sec-ch-ua-bitness, sec-ch-ua-model, sec-ch-ua-mobile, sec-ch-ua-form-factors,
+sec-ch-ua-wow64, sec-ch-ua-arch, sec-ch-ua-full-version, user-agent, content-type（仅非空正文）,
+sec-ch-ua-platform-version, accept, origin, x-browser-channel, x-browser-year, x-browser-validation,
+x-browser-copyright, x-client-data, x-sec-ch-ua-not-a-border, sec-fetch-site, sec-fetch-mode,
+sec-fetch-dest, referer, accept-encoding, accept-language, cookie（www.google.com/g/collect 省略）, priority
 ```
 
 ## 4. 生成请求
@@ -939,7 +1000,7 @@ sec-fetch-dest, sec-fetch-storage-access, referer, accept-encoding, accept-langu
 
 会话的选择与续接：
 
-- **Temporary Chat 与普通会话**：`GEMINI_SAVE_HISTORY=false` 时使用 Temporary Chat。登录账号带客户端工具定义或使用 Task 模型的请求使用普通会话，续接这些普通会话的请求即使不带工具定义或换用普通模型也使用普通会话；这些普通会话不写入账本库的会话表，生成结束后从账号历史删除，见 [Task](#task) 的“不保存历史时的清理”
+- **Temporary Chat 与普通会话**：`GEMINI_SAVE_HISTORY=false` 时使用 Temporary Chat。登录账号带客户端工具定义或使用 Task、Deep Research、视频、音乐与 GIF 模型的请求使用普通会话，续接这些普通会话的请求即使不带工具定义或换用普通模型也使用普通会话；这些普通会话不写入账本库的会话表，生成结束后从账号历史删除，见 [Task](#task) 的“不保存历史时的清理”
 - **显式 session**：`GEMINI_CONTINUE_SESSION=true` 时，显式网页 session 保存三元组与续接令牌并固定到产生它的账号
 - **按历史续接的会话键**：`GEMINI_CONTINUE_SESSION=true` 时，不带 session 的 Chat、Anthropic Messages、Responses 与 Gemini `generateContent`、`streamGenerateContent` 请求以 system（Gemini 为 `systemInstruction`）、提示词中发送的函数定义（`tool_choice` 为 `none` 时不发送）、响应 JSON Schema 与最后一个 assistant 轮（Gemini 为 model 轮）及之前的消息计算会话键。该键由本服务上一轮回答登记且所属账号有空闲请求槽时续接该网页 session，只发送最后一个 assistant 轮之后的消息，续接失败时新建会话发送完整历史；其余无 session 请求相互独立
 - **登记的键**：在生成媒体下载内联后，按回答正文、渲染后的正文、带来源链接的正文、Gemini 结构化内容段（`inlineData`、`executableCode`、`codeExecutionResult`，含流式正文在前的顺序）与 Responses `image_generation_call` 回传形态各算一次并去重；工具调用参数按键排序，工具调用 ID、思考块与 `cache_control` 不参与
@@ -1080,7 +1141,7 @@ FILES = [
 0,1,3,4,6,7,10,11,17,18,27,30,41,45,49,53,59,61,67,68,79,80,91,96,98
 ```
 
-`inner[3]` 是页面生成的以 `!` 开头、约 2000 字符的不透明令牌，服务写 `null`。保存历史的首轮与 Temporary Chat 首轮的非 `null` 槽只差 `45`；续接最新一轮另有 `71`，从较早回答继续另有 `2`、`72`。官网“重新生成”另写 `inner[32]=1`、`inner[63]=[1001,null,0]`、`inner[72]=5`。
+`inner[3]` 是页面由 WAA 生成的以 `!` 开头、约 2000 字符的不透明令牌：页面加载时调用 `waa-pa.clients6.google.com/$rpc/google.internal.waa.v1.Waa/Create`（请求体 `["br1aemAN9owlYRs9NnsA"]`，带 `x-user-agent: grpc-web-javascript/0.1`）初始化，发送生成请求时对提示词与盐值快照生成令牌；WAA 不可用时页面写 `null` 照常发送，服务同样写 `null`。保存历史的首轮与 Temporary Chat 首轮的非 `null` 槽只差 `45`；续接最新一轮另有 `71`，从较早回答继续另有 `2`、`72`。官网“重新生成”另写 `inner[32]=1`、`inner[63]=[1001,null,0]`、`inner[72]=5`。
 
 ### 附件上传
 
@@ -1286,7 +1347,7 @@ Task 写 featureMode `40` 与 `inner[83]=1`，没有 `inner[54]`、`inner[55]`�
 - **`MUAZcd`**：打开未读 Task 或点击 “Mark as read” 时发出，清除蓝点并写入 `goal[16]`
 - **定时任务**：`/scheduled` 汇总展示 Remy Schedule（槽 24 为 `1`）与旧版 Scheduled Action（槽 24 为 `2`）；删除会话只移除该会话关联的旧版 Scheduled Action，其他定时任务保持原样
 
-**不保存历史时的清理：** `GEMINI_SAVE_HISTORY=false` 时，登录账号的下列普通会话登记为待删除的临时会话：使用 Task 模型的会话（无论是否带客户端工具）、带客户端工具定义的会话，以及续接这些会话的轮次。上游已分配 `CID` 的尝试都会登记，包括模型元数据到达前取消或失败的尝试；这些会话不写入账本库的会话表。
+**不保存历史时的清理：** `GEMINI_SAVE_HISTORY=false` 时，登录账号的下列普通会话登记为待删除的临时会话：使用 Task、Deep Research、视频、音乐与 GIF 模型的会话（无论是否带客户端工具）、带客户端工具定义的会话，以及续接这些会话的轮次。上游已分配 `CID` 的尝试都会登记，包括模型元数据到达前取消或失败的尝试；这些会话不写入账本库的会话表。
 
 1. **时机**：每分钟检查一次，会话没有未过期的续接键指向它且生成结束超过一分钟时删除；服务停止时删除全部待删除会话；管理端预热选中 Task 模型时在预热结束后立即删除
 2. **流程**：与官网侧栏删除一致，先发 `GzXR5e`（`["c_CID"]`），成功后发 `qWymEb`（`["c_CID",[1,null,0,1]]`）；`qWymEb` 返回非空任务列表时对每项 `taskId` 逐条发 `Q4Gw3c`（`[null,["TASK_ID"]]`），跳过占位 ID `agency-placeholder-task-id` 与重复项
@@ -1304,7 +1365,7 @@ Task 写 featureMode `40` 与 `inner[83]=1`，没有 `inner[54]`、`inner[55]`�
 | `["noop"]` | 保活，约 30 秒一次，计为心跳 |
 | `[[null,[序号,null,null,null,null,null,[[标志,[RID],null,[null,null,null,PAYLOAD]]]]]]` | 生成消息，`PAYLOAD` 为生成载荷；标志 `1` 表示主候选完成；`PAYLOAD` 只有下标 1 与 25（续接令牌）的一条在完成候选与标题帧之后下发，本轮结束 |
 | `[[null,null,null,[]]]` | 收尾帧，本轮结束 |
-| `{"__sm__":{"status":STATUS}}` | 上游状态，随后会话关闭；带 BardErrorInfo 时按错误码处理，状态码 `16` 为会话认证失败 |
+| `{"__sm__":{"status":STATUS}}` | 上游状态，随后会话关闭；带 BardErrorInfo 时按错误码处理，状态码 `3` 为请求参数被官网拒绝（返回 `400`，不换账号），状态码 `16` 为会话认证失败 |
 | `["close"]` | 会话关闭，此前没有收尾帧时按生成流中断处理 |
 
 batchexecute、ProcessFile 与用量读取的响应由长度提示与 JSON 记录交错组成：
@@ -1537,10 +1598,17 @@ GET https://lh3.googleusercontent.com/rd-gg-dl/...
 
 | 错误码 | 含义 | HTTP | 换账号重试 |
 | ---: | --- | ---: | --- |
+| 状态 `3` | 上游 gRPC 状态 `3`（`__sm__.status` 与 `wrb.fr` 状态码 `3`），请求参数被官网拒绝 | 400 | 否 |
+| `1030` | 当前请求过多或服务过载 | 429 | 是 |
+| `1031` | Google 账号存储空间已满，无法继续处理请求 | 400 | 否 |
+| `1033` | 账号未通过信任校验，整个账号冷却 | 503 | 是 |
+| `1036` | 文件对话用量已达上限 | 429 | 是 |
 | `1037` | 账号当前模型用量已达上限 | 429 | 是 |
 | `1050` | 模型与会话历史不一致 | 400 | 否 |
 | `1052` | 模型请求头无效或模型暂不可用 | 502 | 否 |
 | `1060` | 出口 IP 被暂时限制 | 503 | 是 |
+| `1061` | 当前账号不支持该功能或模型，仅冷却当前模型 | 403 | 是 |
+| `1068` | 动态视图用量已达上限 | 429 | 是 |
 | `1095` | 账号请求频率受限，限流覆盖账号下的全部模型，整个账号从一分钟起冷却，连续出现时逐次翻倍，最长十分钟，成功后清零 | 429 | 是 |
 | `1100` | 请求中的附件无法读取，例如 0 字节文件 | 400 | 否 |
 | 其他 | 上游临时错误，例如 `1003`（附件未绑定会话）、`1013`、`1097` | 502 | 是 |
@@ -1745,7 +1813,7 @@ Google Search 与 Code Execution 由所选模型在网页上游执行，Response
 }
 ```
 
-Responses 流式入口在根级图片状态 `1`、`4` 到达时实时发送 `response.image_generation_call.in_progress`、`generating`；媒体下载完成后发送 `completed` 与 `response.output_item.done`。
+Responses 流式入口把根级图片状态 `1`、`4` 映射为 `response.image_generation_call.in_progress`、`generating`；生图进度在模型校验通过前暂存于守卫中（保证额度用尽或拒答时仍可在首个输出前换号），校验通过后随流发出，媒体下载完成后发送 `completed` 与 `response.output_item.done`。
 
 ### 思考与签名
 

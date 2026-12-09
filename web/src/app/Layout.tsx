@@ -15,8 +15,8 @@ import {
   Users,
   Wrench,
 } from 'lucide-react'
-import { Dialog as DialogPrimitive } from 'radix-ui'
-import { useState } from 'react'
+import { type ReactNode, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { Navigate, NavLink, Outlet, useLocation } from 'react-router'
 
 import { type EventsConnection, useAdminEvents } from '@/app/events'
@@ -24,13 +24,24 @@ import { Header } from '@/app/Header'
 import { ListenNotice } from '@/app/ListenNotice'
 import { appMessages } from '@/app/messages'
 import { lastLocation, useRememberLocation } from '@/app/remember'
+import { prefetchRoute } from '@/app/routes'
 import { SessionError } from '@/app/SessionError'
 import { Collapse } from '@/components/ui/collapse'
+import {
+  enterModalLayer,
+  shouldBackdropDismiss,
+  trapTabKey,
+  usePresence,
+} from '@/components/ui/dialog'
 import { Loading } from '@/components/ui/states'
 import { Tooltip } from '@/components/ui/tooltip'
 import { useSession } from '@/features/service/queries'
+import { useSettingsDirty } from '@/features/settings/dirty'
 import { fill, useMessages } from '@/lib/i18n'
 import { useNow } from '@/lib/time'
+
+// prefetchDelayMs 是侧栏悬停或聚焦后预加载页面代码的延迟毫秒数
+const prefetchDelayMs = 150
 
 // NavItem 是一个导航目的地
 interface NavItem {
@@ -44,19 +55,48 @@ interface NavItem {
 const navClass =
   'relative flex h-control items-center gap-3 rounded-sm pr-2 pl-[42px] text-base text-foreground hover:bg-nav-active active:bg-nav-pressed aria-[current=page]:bg-nav-active aria-[current=page]:before:absolute aria-[current=page]:before:top-1/2 aria-[current=page]:before:left-0 aria-[current=page]:before:h-4 aria-[current=page]:before:w-1 aria-[current=page]:before:-translate-y-1/2 aria-[current=page]:before:rounded-full aria-[current=page]:before:bg-primary'
 
-// NavRow 渲染一个导航项，回到该项时恢复上次的查询参数，文字截断时悬停显示全文
-function NavRow({ item, className = navClass }: { item: NavItem; className?: string }) {
+// NavRow 渲染一个导航项，回到该项时恢复上次的查询参数，悬停或聚焦 150 ms 后预加载页面代码，文字截断时悬停显示全文
+function NavRow({
+  item,
+  className = navClass,
+  dot = false,
+}: {
+  item: NavItem
+  className?: string
+  dot?: boolean
+}) {
   const location = useLocation()
+  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  const schedulePrefetch = () => {
+    clearTimeout(timer.current)
+    timer.current = setTimeout(() => {
+      prefetchRoute(item.to)
+    }, prefetchDelayMs)
+  }
+  const cancelPrefetch = () => {
+    clearTimeout(timer.current)
+  }
+  useEffect(
+    () => () => {
+      clearTimeout(timer.current)
+    },
+    [],
+  )
   return (
     <NavLink
       to={lastLocation(item.to, item.end ?? false, location)}
       end={item.end ?? false}
       className={className}
+      onPointerEnter={schedulePrefetch}
+      onPointerLeave={cancelPrefetch}
+      onFocus={schedulePrefetch}
+      onBlur={cancelPrefetch}
     >
       <item.icon size={20} aria-hidden className="shrink-0" />
       <Tooltip overflow label={item.label} side="right">
         <span className="min-w-0 flex-1 truncate">{item.label}</span>
       </Tooltip>
+      {dot && <span aria-hidden className="size-2 shrink-0 rounded-full bg-primary" />}
     </NavLink>
   )
 }
@@ -160,6 +200,131 @@ function OfflineCard({ connection }: { connection: EventsConnection }) {
   )
 }
 
+// PageBody 包裹页面主体并同步底部留白：内容在当前视口放得下时不因 pb-8 产生空滚，超出视口时保留 pb-8
+function PageBody({ fullWidth, children }: { fullWidth: boolean; children: ReactNode }) {
+  const contentRef = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => {
+    const content = contentRef.current
+    const main = content?.parentElement
+    if (!content || !main) return
+    let removedPad = false
+    const sync = () => {
+      const overflow = main.scrollHeight - main.clientHeight
+      if (!removedPad) {
+        if (overflow <= 0) return
+        const pad = Number.parseFloat(getComputedStyle(content).paddingBottom) || 0
+        if (pad <= 0 || overflow > pad + 1) return
+        content.style.paddingBottom = '0px'
+        removedPad = true
+      } else if (overflow > 0) {
+        content.style.paddingBottom = ''
+        removedPad = false
+      }
+    }
+    const resize = new ResizeObserver(sync)
+    const observe = () => {
+      resize.disconnect()
+      resize.observe(main)
+      resize.observe(content)
+      for (const child of content.children) resize.observe(child)
+    }
+    observe()
+    const mutate = new MutationObserver(() => {
+      observe()
+      sync()
+    })
+    mutate.observe(content, { childList: true })
+    sync()
+    return () => {
+      mutate.disconnect()
+      resize.disconnect()
+    }
+  }, [])
+  return (
+    <div
+      ref={contentRef}
+      className={
+        'flex min-h-full w-full flex-col gap-3 px-10 pt-8 pb-8 max-lg:px-4 max-lg:pt-4 [&>header]:mb-3 ' +
+        (fullWidth ? '' : 'mx-auto max-w-page')
+      }
+    >
+      {children}
+    </div>
+  )
+}
+
+// MobileNavDrawer 是窄屏左侧导航抽屉，打开时锁定焦点并支持遮罩点击与 Esc 关闭，不改写 body 样式避免全页样式重算
+function MobileNavDrawer({
+  open,
+  label,
+  onClose,
+  children,
+}: {
+  open: boolean
+  label: string
+  onClose: () => void
+  children: ReactNode
+}) {
+  const mounted = usePresence(open)
+  const panelRef = useRef<HTMLDivElement>(null)
+  const onCloseRef = useRef(onClose)
+  useEffect(() => {
+    onCloseRef.current = onClose
+  }, [onClose])
+  useEffect(() => {
+    if (!open) return
+    const layer = enterModalLayer()
+    const previousFocus =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null
+    panelRef.current?.focus({ preventScroll: true })
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (!layer.isTop()) return
+      if (event.key === 'Escape') {
+        if (event.defaultPrevented || event.isComposing) return
+        event.preventDefault()
+        onCloseRef.current()
+        return
+      }
+      if (panelRef.current) trapTabKey(panelRef.current, event)
+    }
+    document.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.removeEventListener('keydown', onKeyDown)
+      layer.leave()
+      if (previousFocus?.isConnected) previousFocus.focus({ preventScroll: true })
+    }
+  }, [open])
+  if (!mounted) return null
+  const state = open ? 'open' : 'closed'
+  return createPortal(
+    <div
+      data-state={state}
+      className="fixed inset-0 z-modal data-[state=closed]:pointer-events-none lg:hidden"
+    >
+      <div
+        aria-hidden
+        data-state={state}
+        onPointerDown={(event) => {
+          if (shouldBackdropDismiss(event)) onClose()
+        }}
+        className="absolute inset-0 bg-overlay data-[state=closed]:pointer-events-none data-[state=closed]:animate-fade-out data-[state=open]:animate-fade-in"
+      />
+      <div
+        ref={panelRef}
+        role="dialog"
+        aria-modal="true"
+        aria-label={label}
+        data-state={state}
+        tabIndex={-1}
+        className="relative flex h-full w-sidebar max-w-[85vw] flex-col bg-background pt-2 shadow-modal focus:outline-none data-[state=closed]:pointer-events-none data-[state=closed]:animate-drawer-out data-[state=open]:animate-drawer-in"
+      >
+        {children}
+      </div>
+    </div>,
+    document.body,
+  )
+}
+
 // Layout 是登录后的外壳：标题栏、左列分组导航与内容面板
 export function Layout() {
   const m = useMessages(appMessages)
@@ -169,7 +334,20 @@ export function Layout() {
   const authenticated = session.data?.authenticated === true
   const connection = useAdminEvents(authenticated)
   const [collapsed, setCollapsed] = useState(readCollapsed)
+  const settingsDirty = useSettingsDirty()
   useRememberLocation()
+  useEffect(() => {
+    if (drawer === null) return
+    const media = window.matchMedia('(min-width: 1024px)')
+    const closeOnWide = () => {
+      if (media.matches) setDrawer(null)
+    }
+    closeOnWide()
+    media.addEventListener('change', closeOnWide)
+    return () => {
+      media.removeEventListener('change', closeOnWide)
+    }
+  }, [drawer])
   if (session.isPending) return <Loading label={m.loading} />
   if (session.isError && !session.data) {
     return <SessionError error={session.error} onRetry={() => void session.refetch()} />
@@ -247,6 +425,7 @@ export function Layout() {
       <div className="border-t-2 border-nav-active px-1 py-2">
         <NavRow
           item={{ to: '/settings', label: m.settings, icon: Settings }}
+          dot={settingsDirty}
           className={navClass.replace('pl-[42px]', 'pl-4').replace('gap-3', 'gap-2')}
         />
       </div>
@@ -265,29 +444,21 @@ export function Layout() {
           setDrawer(location.pathname)
         }}
       />
-      <DialogPrimitive.Root
+      <MobileNavDrawer
         open={drawer === location.pathname}
-        onOpenChange={(open) => {
-          setDrawer(open ? location.pathname : null)
+        label={m.navLabel}
+        onClose={() => {
+          setDrawer(null)
         }}
       >
-        <DialogPrimitive.Portal>
-          <DialogPrimitive.Overlay className="fixed inset-0 z-overlay bg-overlay data-[state=closed]:animate-fade-out data-[state=open]:animate-fade-in lg:hidden" />
-          <DialogPrimitive.Content className="fixed inset-y-0 left-0 z-modal flex w-sidebar max-w-[85vw] flex-col bg-background pt-2 shadow-modal focus:outline-none data-[state=closed]:animate-drawer-out data-[state=open]:animate-drawer-in lg:hidden">
-            <DialogPrimitive.Title className="sr-only">{m.navLabel}</DialogPrimitive.Title>
-            <DialogPrimitive.Description className="sr-only">
-              {m.navLabel}
-            </DialogPrimitive.Description>
-            {sidebar}
-          </DialogPrimitive.Content>
-        </DialogPrimitive.Portal>
-      </DialogPrimitive.Root>
+        {sidebar}
+      </MobileNavDrawer>
       <div className="flex min-h-0 flex-1">
         <aside className="hidden w-sidebar shrink-0 flex-col lg:flex">{sidebar}</aside>
         <main
           id="main"
           tabIndex={-1}
-          className="relative min-w-0 flex-1 [scrollbar-gutter:stable] overflow-y-auto rounded-tl-panel border-t border-l border-panel-edge bg-panel focus:outline-none"
+          className="relative min-w-0 flex-1 [scrollbar-gutter:stable_both-edges] overflow-y-auto rounded-tl-panel border-t border-l border-panel-edge bg-panel focus:outline-none"
         >
           <ListenNotice />
           {offline && (
@@ -298,9 +469,9 @@ export function Layout() {
               {m.offlineReason}
             </p>
           )}
-          <div className="flex min-h-full max-w-page flex-col gap-3 px-10 pt-8 pb-8 max-lg:px-4 max-lg:pt-4 [&>header]:mb-3">
+          <PageBody fullWidth={location.pathname === '/logs'}>
             <Outlet />
-          </div>
+          </PageBody>
         </main>
       </div>
     </div>

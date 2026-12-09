@@ -391,6 +391,12 @@ func channelStatus(status any) streamRecord {
 	}
 	code, _ := intAt(status, 0, 0, 0)
 	message, _ := stringAt(status, 0, 0, 1)
+	if code == 3 {
+		return streamRecord{err: &ProtocolError{
+			HTTPStatus: http.StatusBadRequest, Code: http.StatusBadRequest, Retryable: false,
+			Message: fmt.Sprintf("请求参数被官网拒绝（状态 3）: %s", message),
+		}}
+	}
 	if code == 16 {
 		return streamRecord{err: &ProtocolError{
 			HTTPStatus: http.StatusUnauthorized, Code: http.StatusUnauthorized, Retryable: true, Cause: ErrSignedOut,

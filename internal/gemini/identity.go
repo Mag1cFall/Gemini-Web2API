@@ -1,14 +1,11 @@
 package gemini
 
 import (
-	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"hash/fnv"
 	"math/bits"
-	"math/rand/v2"
-	"slices"
 	"strconv"
 	"time"
 
@@ -27,6 +24,8 @@ type chromeBuild struct {
 	major int
 	// version 是完整版本号
 	version string
+	// released 是该主版本稳定版发布日期（YYYY-MM-DD，取自 ChromiumDash）
+	released string
 	// brands 是 sec-ch-ua
 	brands string
 	// fullBrands 是 sec-ch-ua-full-version-list
@@ -38,22 +37,14 @@ type chromeBuild struct {
 	year string
 	// copyright 是 x-browser-copyright
 	copyright string
-	// lowEntropy 表示新 profile 以 x-client-data 报告低熵源对应的变体 ID
-	lowEntropy bool
 	// seed 是 x-sec-ch-ua-not-a-border 的种子，为空时不发送
 	seed string
-	// anchors 是 trust_anchors 扩展内容的十六进制，为空时不发送该扩展
+	// anchors 是 trust_anchors 扩展内容的十六进制
 	anchors string
-	// grease 表示签名算法以一个 GREASE 值开头
-	grease bool
-	// mldsa 表示签名算法含 ML-DSA（0x0904–0x0906）
-	mldsa bool
-	// share 是该版本在 Chrome 用户中的占比
-	share float64
 }
 
-// chromeLowEntropyBase 是 Chromium 把低熵源（0–7999）报告为变体 ID 时的起点 kLowEntropySourceVariationIdRangeMin
-const chromeLowEntropyBase = 3320978
+// chromeUpdateLagDays 是账号跟进新版本的最大延迟天数，模拟真实 Chrome 用户的分批更新节奏
+const chromeUpdateLagDays = 28
 
 // chromeAPIKey 是 Chrome 稳定版内置的 Google API key，参与 x-sec-ch-ua-not-a-border 的计算
 const chromeAPIKey = "AIzaSyA2KlwBX3mkFo30om9LUFYQhpqLoa_BNhE"
@@ -67,19 +58,27 @@ func IsChromeVersion(major int) bool {
 	return major != 0 && err == nil
 }
 
-// PickChromeVersion 按版本池各版本的用户占比加权随机返回一个 Chrome 主版本
-func PickChromeVersion() int {
-	total := 0.0
-	for _, build := range chromeBuilds {
-		total += build.share
+// ChromeVersion 返回账号在当前日期使用的 Chrome 主版本，accountID 为空时返回版本池中最新的版本
+func ChromeVersion(accountID string) int {
+	return ChromeVersionAt(accountID, time.Now())
+}
+
+// ChromeVersionAt 返回账号在日期 at 使用的 Chrome 主版本：按账号 ID 确定 0–28 天更新延迟，取发布日不晚于 at 减延迟的最新版本；均晚于该日期时取版本池最早版本，accountID 为空时返回最新版本
+func ChromeVersionAt(accountID string, at time.Time) int {
+	if accountID == "" {
+		return chromeLatest.major
 	}
-	point := rand.Float64() * total
+	hash := fnv.New32a()
+	hash.Write([]byte(accountID))
+	lag := int(hash.Sum32() % (chromeUpdateLagDays + 1))
+	cutoff := at.UTC().AddDate(0, 0, -lag).Format(time.DateOnly)
+	chosen := chromeBuilds[0].major
 	for _, build := range chromeBuilds {
-		if point -= build.share; point < 0 {
-			return build.major
+		if build.released <= cutoff {
+			chosen = build.major
 		}
 	}
-	return chromeLatest.major
+	return chosen
 }
 
 // chromeBuildFor 返回主版本 major 的构建，major 为 0 时返回版本池中最新的构建
@@ -115,7 +114,7 @@ func NewHTTPClient(idle time.Duration, proxyURL string, major int) (tls_client.H
 // httpClient 创建该构建的客户端，请求连续 idle 没有收发数据时取消，connect 给出代理或建立 TCP 连接的方式：https 请求经 Chrome HTTP/2 传输，扩展顺序与 Chrome 一样每条连接随机排列，HEADERS 帧的权重按 priority 请求头、依赖按连接上仍打开的流与 Chrome 网络栈一致
 func (b *chromeBuild) httpClient(idle time.Duration, connect tls_client.HttpClientOption) (tls_client.HttpClient, error) {
 	profile := b.clientProfile()
-	jar := newCookieJar()
+	jar := newAtomicCookieJar(newCookieJar())
 	base, err := tls_client.NewHttpClient(tls_client.NewNoopLogger(),
 		tls_client.WithTimeoutSeconds(chromeConnectTimeoutSeconds),
 		tls_client.WithClientProfile(profile),
@@ -127,14 +126,25 @@ func (b *chromeBuild) httpClient(idle time.Duration, connect tls_client.HttpClie
 	if err != nil {
 		return nil, err
 	}
-	return &chromeClient{HttpClient: base, idle: idle, client: http.Client{
-		Transport:     newChromeTransport(base.GetDialer(), profile),
-		Jar:           jar,
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}}, nil
+	transport := newChromeTransport(base.GetDialer(), profile)
+	noRedirect := func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return &chromeClient{
+		HttpClient: base,
+		jar:        jar,
+		idle:       idle,
+		client: http.Client{
+			Transport:     transport,
+			Jar:           jar,
+			CheckRedirect: noRedirect,
+		},
+		noCookieClient: http.Client{
+			Transport:     transport,
+			CheckRedirect: noRedirect,
+		},
+	}, nil
 }
 
-// clientProfile 返回以 tls-client 的 Chrome 152 档案为底、签名算法与 trust_anchors 按该构建现场的档案；该档案的签名算法依次为 GREASE、ML-DSA 与其余算法
+// clientProfile 返回以 tls-client 的 Chrome 152 档案为底、trust_anchors 按该构建现场的档案
 func (b *chromeBuild) clientProfile() profiles.ClientProfile {
 	base := profiles.Chrome_152
 	anchors, _ := hex.DecodeString(b.anchors)
@@ -145,24 +155,11 @@ func (b *chromeBuild) clientProfile() profiles.ClientProfile {
 		if err != nil {
 			return tls.ClientHelloSpec{}, err
 		}
-		extensions := spec.Extensions[:0]
 		for _, extension := range spec.Extensions {
-			switch typed := extension.(type) {
-			case *tls.SignatureAlgorithmsExtension:
-				typed.SupportedSignatureAlgorithms = slices.DeleteFunc(typed.SupportedSignatureAlgorithms, func(scheme tls.SignatureScheme) bool {
-					return !b.grease && scheme&0x0f0f == 0x0a0a || !b.mldsa && scheme >= 0x0904 && scheme <= 0x0906
-				})
-			case *tls.GenericExtension:
-				if typed.Id == 0xca34 {
-					if len(anchors) == 0 {
-						continue
-					}
-					typed.Data = anchors
-				}
+			if typed, ok := extension.(*tls.GenericExtension); ok && typed.Id == 0xca34 {
+				typed.Data = anchors
 			}
-			extensions = append(extensions, extension)
 		}
-		spec.Extensions = extensions
 		return spec, nil
 	}
 	return profiles.NewClientProfile(hello, base.GetSettings(), base.GetSettingsOrder(), base.GetPseudoHeaderOrder(), base.GetConnectionFlow(),
@@ -207,19 +204,9 @@ func (c *Client) applyChromeHeaders(req *http.Request, google bool) {
 	req.Header.Set("x-browser-year", b.year)
 	req.Header.Set("x-browser-validation", b.validation)
 	req.Header.Set("x-browser-copyright", b.copyright)
-	if b.lowEntropy {
-		req.Header.Set("x-client-data", lowEntropyClientData(c.accountID))
-	}
 	if b.seed != "" {
 		req.Header.Set("x-sec-ch-ua-not-a-border", b.notABorder(time.Now()))
 	}
-}
-
-// lowEntropyClientData 返回只含低熵源变体 ID 的 x-client-data（protobuf 字段 1 的 varint 再 Base64）；低熵源每个 Chrome 安装随机，账号取账号 ID 的 FNV-1a 哈希除以 8000 的余数
-func lowEntropyClientData(accountID string) string {
-	hash := fnv.New32a()
-	hash.Write([]byte(accountID))
-	return base64.StdEncoding.EncodeToString(binary.AppendUvarint([]byte{0x08}, uint64(chromeLowEntropyBase+hash.Sum32()%8000)))
 }
 
 // notABorder 按 Chrome 的 GetCompaneroValue 返回 x-sec-ch-ua-not-a-border：以种子的四个大端字为状态，依次逐字节吸收 API key、User-Agent 与 Unix 毫秒除以 300000 的十进制字符串，再把四个字按小端逐字节、低半字节在前映射到 qazwsxedcrfvtgby

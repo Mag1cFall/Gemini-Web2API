@@ -110,7 +110,7 @@ func (h *handler) ping(ctx context.Context, request *logging.Request, client *ge
 		}
 		return nil
 	})
-	if client.TemporaryChats() && resolved.Feature == gemini.FeatureTask && len(createdCIDs) > 0 {
+	if client.TemporaryChats() && (resolved.Feature.SavedChatOnly() || resolved.FormatOption != 0) && len(createdCIDs) > 0 {
 		cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		level := gemini.ThinkingLevel(0)

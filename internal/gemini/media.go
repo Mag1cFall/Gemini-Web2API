@@ -28,6 +28,9 @@ const (
 // mediaPartialPollInterval 是媒体下载返回 206 时的轮询等待间隔
 var mediaPartialPollInterval = 10 * time.Second
 
+// remoteMediaHeaderTimeout 是下载客户端给出的媒体地址时等待响应头的上限，收到响应头后正文按空闲超时计
+var remoteMediaHeaderTimeout = 30 * time.Second
+
 // FetchMedia 使用账号固定身份和 Cookie 下载媒体内容，生成媒体的首跳地址带上账号在多账号 Cookie 中的序号；遇 206 转码中按间隔轮询直到 200 或达到次数上限
 func (c *Client) FetchMedia(ctx context.Context, mediaURL string) ([]byte, error) {
 	initialURL, err := url.Parse(mediaURL)
@@ -144,7 +147,9 @@ func (c *Client) FetchRemoteMedia(ctx context.Context, mediaURL string, limit in
 		return nil, err
 	}
 	for redirects := 0; redirects <= maxMediaRedirects; redirects++ {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, currentURL.String(), nil)
+		requestCtx, cancel := context.WithCancelCause(ctx)
+		defer cancel(nil)
+		req, err := http.NewRequestWithContext(requestCtx, http.MethodGet, currentURL.String(), nil)
 		if err != nil {
 			return nil, err
 		}
@@ -153,8 +158,15 @@ func (c *Client) FetchRemoteMedia(ctx context.Context, mediaURL string, limit in
 		req.Header.Set("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
 		req.Header[http.HeaderOrderKey] = xhrHeaderOrder
 		req.Header[http.PHeaderOrderKey] = pseudoHeaderOrder
+		headerTimer := time.AfterFunc(remoteMediaHeaderTimeout, func() {
+			cancel(fmt.Errorf("%s 内没有收到 %s 的响应头", remoteMediaHeaderTimeout, currentURL.Host))
+		})
 		resp, err := c.mediaClient.Do(req)
+		headerTimer.Stop()
 		if err != nil {
+			if cause := context.Cause(requestCtx); cause != nil && ctx.Err() == nil {
+				return nil, cause
+			}
 			return nil, err
 		}
 		if resp.StatusCode >= 300 && resp.StatusCode < 400 {

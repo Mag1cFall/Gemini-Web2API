@@ -1,6 +1,7 @@
 package adapter
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"sort"
@@ -29,9 +30,18 @@ type CatalogModel struct {
 
 // Catalog 汇总已就绪或已读取目录的账号并在 API 中开放的模型目录，隐藏的模型不列出
 func Catalog(pool *balancer.AccountPool) []CatalogModel {
-	all := AllCatalog(pool)
-	visible := make([]CatalogModel, 0, len(all))
-	for _, model := range all {
+	return visibleModels(AllCatalog(pool))
+}
+
+// requestCatalog 汇总请求 API key 可用账号中已就绪或已读取目录的账号并在 API 中开放的模型目录，隐藏的模型不列出
+func requestCatalog(ctx context.Context, pool *balancer.AccountPool) []CatalogModel {
+	return visibleModels(catalogOf(pool.CatalogAccountsFor(ctx)))
+}
+
+// visibleModels 返回 models 中没有在设置中关闭的模型
+func visibleModels(models []CatalogModel) []CatalogModel {
+	visible := make([]CatalogModel, 0, len(models))
+	for _, model := range models {
 		if !model.Hidden {
 			visible = append(visible, model)
 		}
@@ -41,7 +51,11 @@ func Catalog(pool *balancer.AccountPool) []CatalogModel {
 
 // AllCatalog 汇总已就绪或已读取目录的账号的全部模型目录（含在设置中关闭的模型），追加 gemini-default、MODEL_MAPPING 中指向已有模型的别名与改名前的旧 ID
 func AllCatalog(pool *balancer.AccountPool) []CatalogModel {
-	accounts := pool.CatalogAccounts()
+	return catalogOf(pool.CatalogAccounts())
+}
+
+// catalogOf 汇总 accounts 的全部模型目录（含在设置中关闭的模型），追加 gemini-default、MODEL_MAPPING 中指向已有模型的别名与改名前的旧 ID
+func catalogOf(accounts []balancer.CatalogAccount) []CatalogModel {
 	byID := make(map[string]CatalogModel)
 	hashesByID := make(map[string]map[string]bool)
 	defaultVotes := make(map[string]int)
@@ -193,8 +207,13 @@ func AllCatalog(pool *balancer.AccountPool) []CatalogModel {
 
 // findModel 在公开目录中查找模型 ID、别名或改名前的旧 ID，ID 可带 models/ 或 google/ 前缀
 func findModel(pool *balancer.AccountPool, id string) (CatalogModel, bool) {
+	return findIn(Catalog(pool), id)
+}
+
+// findIn 在 models 中查找模型 ID、别名或改名前的旧 ID，ID 可带 models/ 或 google/ 前缀
+func findIn(models []CatalogModel, id string) (CatalogModel, bool) {
 	id = gemini.NormalizeModelID(id)
-	for _, model := range Catalog(pool) {
+	for _, model := range models {
 		if strings.EqualFold(model.ID, id) {
 			return model, true
 		}
@@ -202,20 +221,20 @@ func findModel(pool *balancer.AccountPool, id string) (CatalogModel, bool) {
 	return CatalogModel{}, false
 }
 
-// lookupModel 在公开目录中查找模型 ID 或别名，找不到时按 modelKnown 返回 503 或 404 错误
-func lookupModel(pool *balancer.AccountPool, id string) (CatalogModel, error) {
-	if model, ok := findModel(pool, id); ok {
+// lookupModel 在请求 API key 可用账号的公开目录中查找模型 ID 或别名，找不到时按 modelKnown 返回 503 或 404 错误
+func lookupModel(ctx context.Context, pool *balancer.AccountPool, id string) (CatalogModel, error) {
+	if model, ok := findIn(requestCatalog(ctx, pool), id); ok {
 		return model, nil
 	}
-	if err := modelKnown(pool, id); err != nil {
+	if err := modelKnown(ctx, pool, id); err != nil {
 		return CatalogModel{}, err
 	}
-	return CatalogModel{}, &gemini.ProtocolError{HTTPStatus: http.StatusNotFound, Message: modelNotFoundMessage(pool, id)}
+	return CatalogModel{}, &gemini.ProtocolError{HTTPStatus: http.StatusNotFound, Message: modelNotFoundMessage(ctx, pool, id)}
 }
 
-// modelNotFoundMessage 返回模型不存在的说明并列出可用模型
-func modelNotFoundMessage(pool *balancer.AccountPool, id string) string {
-	models := Catalog(pool)
+// modelNotFoundMessage 返回模型不存在的说明并列出请求 API key 可用账号中的模型
+func modelNotFoundMessage(ctx context.Context, pool *balancer.AccountPool, id string) string {
+	models := requestCatalog(ctx, pool)
 	ids := make([]string, 0, len(models))
 	for _, model := range models {
 		ids = append(ids, model.ID)
@@ -275,7 +294,7 @@ func geminiModelObject(model CatalogModel) gin.H {
 // ListModelsHandler 返回 OpenAI 模型目录，带 anthropic-version 头时返回 Anthropic 格式，没有任何目录时返回 503
 func ListModelsHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		if len(pool.CatalogAccounts()) == 0 {
+		if len(pool.CatalogAccountsFor(c.Request.Context())) == 0 {
 			if c.GetHeader("anthropic-version") != "" {
 				writeClaudeError(c, http.StatusServiceUnavailable, "overloaded_error", errCatalogNotReady.Message)
 				return
@@ -283,7 +302,7 @@ func ListModelsHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 			writeOpenAIError(c, http.StatusServiceUnavailable, "upstream_error", errCatalogNotReady.Message)
 			return
 		}
-		models := Catalog(pool)
+		models := requestCatalog(c.Request.Context(), pool)
 		if c.GetHeader("anthropic-version") != "" {
 			data := make([]gin.H, 0, len(models))
 			for _, model := range models {
@@ -308,7 +327,7 @@ func ListModelsHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 func RetrieveModelHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		bindScope(c, pool, c.Param("model"))
-		model, err := lookupModel(pool, c.Param("model"))
+		model, err := lookupModel(c.Request.Context(), pool, c.Param("model"))
 		anthropic := c.GetHeader("anthropic-version") != ""
 		switch {
 		case err != nil && anthropic:
@@ -326,11 +345,11 @@ func RetrieveModelHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 // GeminiListModelsHandler 按 pageSize 与 pageToken 分页返回 Gemini 模型目录，没有任何目录时返回 503
 func GeminiListModelsHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		if len(pool.CatalogAccounts()) == 0 {
+		if len(pool.CatalogAccountsFor(c.Request.Context())) == 0 {
 			writeGeminiError(c, http.StatusServiceUnavailable, "UNAVAILABLE", errCatalogNotReady.Message)
 			return
 		}
-		models, next, err := geminiPage(c, Catalog(pool))
+		models, next, err := geminiPage(c, requestCatalog(c.Request.Context(), pool))
 		if err != nil {
 			writeGeminiError(c, http.StatusBadRequest, "INVALID_ARGUMENT", err.Error())
 			return
@@ -377,7 +396,7 @@ func geminiPage(c *gin.Context, items []CatalogModel) ([]CatalogModel, string, e
 func GeminiGetModelHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		bindScope(c, pool, c.Param("model"))
-		model, err := lookupModel(pool, c.Param("model"))
+		model, err := lookupModel(c.Request.Context(), pool, c.Param("model"))
 		if err != nil {
 			writeGeminiError(c, upstreamStatus(err), geminiUpstreamStatus(err), err.Error())
 			return

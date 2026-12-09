@@ -26,7 +26,7 @@ function isMetric(value: unknown): value is Metric {
   return value === 'requests' || value === 'tokens'
 }
 
-// colors 是结果、耗时与 token 构成图的固定序列颜色
+// colors 是结果与耗时图的固定序列颜色
 const colors = {
   primary: '#3a7bfc',
   success: '#1adb87',
@@ -68,14 +68,16 @@ function ChartCard({
   )
 }
 
-// UsageCharts 是用量页的流量、结果、耗时与 token 构成四张图
+// UsageCharts 是用量页的流量、结果与耗时三张图
 export function UsageCharts({
   report,
   stack,
+  showApiKey,
   onStack,
 }: {
   report: UsageReport
   stack: UsageDimension
+  showApiKey: boolean
   onStack: (stack: UsageDimension) => void
 }) {
   const m = useMessages(usageMessages)
@@ -84,13 +86,12 @@ export function UsageCharts({
   const trafficLegend = useLegend()
   const outcomesLegend = useLegend()
   const latencyLegend = useLegend()
-  const tokensLegend = useLegend()
   const { buckets, totals } = report
   const multiDay = new Date(report.to).getTime() - new Date(report.from).getTime() > 86_400_000
   const labels = buckets.map((bucket) => f.bucketLabel(bucket.at, report.bucket_seconds, multiDay))
   const palette = assignColors(report.series.filter((item) => !item.other).map((item) => item.key))
   const traffic: ChartSeries[] = report.series.map((item) => ({
-    name: item.other === true ? m.other : f.label(report.stack_by, item.key),
+    name: item.other === true ? m.other : f.label(report.stack_by, item.key, report.api_key_labels),
     color: item.other === true ? otherColor : (palette.get(item.key) ?? otherColor),
     kind: 'bar',
     values: metric === 'tokens' ? item.tokens : item.requests,
@@ -152,26 +153,6 @@ export function UsageCharts({
       values: buckets.map((item) => positive(item.first_event.p95_ms)),
     },
   ]
-  const tokens: ChartSeries[] = [
-    {
-      name: m.input,
-      color: colors.primary,
-      kind: 'area',
-      values: buckets.map((item) => item.input_tokens),
-    },
-    {
-      name: m.reasoning,
-      color: colors.violet,
-      kind: 'area',
-      values: buckets.map((item) => item.reasoning_tokens),
-    },
-    {
-      name: m.reply,
-      color: colors.success,
-      kind: 'area',
-      values: buckets.map((item) => item.reply_tokens),
-    },
-  ]
   const latencyRows = [
     {
       label: m.duration,
@@ -210,7 +191,10 @@ export function UsageCharts({
               label={m.stackBy}
               value={stack}
               onValueChange={onStack}
-              options={dimensions.map((item) => ({ value: item, label: f.dimensionLabels[item] }))}
+              options={(showApiKey
+                ? dimensions
+                : dimensions.filter((item) => item !== 'api_key')
+              ).map((item) => ({ value: item, label: f.dimensionLabels[item] }))}
               size="sm"
               className="min-w-[128px]"
             />
@@ -306,19 +290,6 @@ export function UsageCharts({
                 }
               : undefined
           }
-        />
-      </ChartCard>
-      <ChartCard title={m.chartTokens} className="xl:col-span-2">
-        <ChartLegend items={legendItems(tokens)} legend={tokensLegend} />
-        <TimeChart
-          label={m.chartTokens}
-          labels={labels}
-          series={tokens}
-          legend={tokensLegend}
-          height={220}
-          format={f.compact}
-          integer
-          total={m.total}
         />
       </ChartCard>
     </div>

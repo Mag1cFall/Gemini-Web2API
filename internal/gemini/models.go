@@ -144,11 +144,6 @@ type toolChoice struct {
 	count         int
 }
 
-// toolSelection 返回工具选中的默认选项，请求宽高比时 Aspect ratio 组换成比例最接近的一项；工具没有选项组时为 nil
-func (c ModelCatalog) toolSelection(feature Feature, aspectRatio string) *toolChoice {
-	return c.toolSelectionWith(feature, aspectRatio, 0, 0)
-}
-
 // toolSelectionWith 返回工具选中的选项：各组默认项，请求宽高比时 Aspect ratio 组换成比例最接近的一项，指定 formatOption 时强制选中对应格式选项，指定 imageCount 且目录含 Count 组时选中对应张数选项；工具没有选项组时为 nil
 func (c ModelCatalog) toolSelectionWith(feature Feature, aspectRatio string, formatOption int, imageCount int) *toolChoice {
 	options, ok := c.options[feature]
@@ -449,10 +444,24 @@ func parseModelCatalog(payload []any) (ModelCatalog, error) {
 			pos = fmt.Sprintf("tool/%d/%d", tool.feature, tool.formatOption)
 		}
 		entry.ID, entry.DisplayName, entry.Description, entry.Default, entry.Feature, entry.FormatOption, entry.Position = tool.id, tool.displayName, tool.description, false, tool.feature, tool.formatOption, pos
+		if tool.feature == FeatureImage || tool.feature == FeatureVideo || tool.feature == FeatureMusic {
+			entry.ThinkingLevels = nil
+		}
 		if tool.feature == FeatureVideo && tool.formatOption == 0 {
 			entry.Capabilities = append(slices.Clone(entry.Capabilities), "predictLongRunning")
 		}
 		catalog.add(entry)
+	}
+	if slices.Contains(accountCapabilities, any(float64(50))) {
+		for _, entry := range models {
+			entry.ID = entry.ID + "-deep-research"
+			entry.DisplayName = entry.DisplayName + " Deep Research"
+			entry.Description = "Gemini Web Deep Research reports"
+			entry.Default = false
+			entry.Feature = FeatureDeepResearch
+			entry.Position = "research/" + strings.TrimPrefix(entry.Position, "chat/")
+			catalog.add(entry)
+		}
 	}
 	taskPolicy := parsePolicy(payload, 2)
 	for _, entry := range models {

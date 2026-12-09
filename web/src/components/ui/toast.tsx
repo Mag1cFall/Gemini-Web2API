@@ -1,6 +1,7 @@
 import { CircleAlert, CircleCheck, X } from 'lucide-react'
 import { Toast as Primitive } from 'radix-ui'
 import { useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
+import { createPortal } from 'react-dom'
 
 import { ClampList, ClampText } from '@/components/ui/clamp'
 import { CopyButton } from '@/components/ui/copy-button'
@@ -32,17 +33,24 @@ function emit() {
   for (const listener of listeners) listener()
 }
 
-// toastDuration 是提示自动消失前的显示时长，单位毫秒，指针停在提示上与窗口失去焦点时暂停计时
+// toastDuration 是普通提示自动消失前的显示时长，单位毫秒，错误提示驻留 10 秒，指针停在提示上与窗口失去焦点时暂停计时
 const toastDuration = 5000
+const errorToastDuration = 10_000
 
-// toastLimit 是同时显示的提示条数，超出时移除最早的一条
+// toastLimit 是同时显示的提示条数，超出时优先移除最早的普通提示，保留待撤销操作
 const toastLimit = 3
 
-// toast 显示一条提示，5 秒后自动消失，最多同时显示 3 条
+// toast 显示一条提示，最多同时显示 3 条
 export function toast(item: Omit<ToastItem, 'id'>) {
   const next = [...items, { ...item, id: nextId++ }]
-  const dropped = next.slice(0, -toastLimit)
-  items = next.slice(-toastLimit)
+  const dropped: ToastItem[] = []
+  while (next.length > toastLimit) {
+    const plain = next.findIndex((entry) => !entry.action)
+    const index = plain >= 0 ? plain : 0
+    const [removed] = next.splice(index, 1)
+    if (removed) dropped.push(removed)
+  }
+  items = next
   emit()
   for (const entry of dropped) entry.onClose?.()
 }
@@ -106,6 +114,7 @@ export function Toaster({ labels }: { labels: ToastLabels }) {
       {current.map((item) => (
         <Primitive.Root
           key={item.id}
+          duration={item.tone === 'error' ? errorToastDuration : toastDuration}
           onOpenChange={(next) => {
             if (!next) dismiss(item.id, false)
           }}
@@ -118,8 +127,8 @@ export function Toaster({ labels }: { labels: ToastLabels }) {
           )}
           <ToastTitle title={item.title} />
           {item.detail !== undefined && (
-            <Primitive.Action
-              altText={labels.details}
+            <button
+              type="button"
               onClick={() => {
                 setShown(item)
                 setOpen(true)
@@ -127,7 +136,7 @@ export function Toaster({ labels }: { labels: ToastLabels }) {
               className="shrink-0 rounded-sm px-2 text-sm font-semibold text-primary hover:text-primary-hover"
             >
               {labels.details}
-            </Primitive.Action>
+            </button>
           )}
           {item.action && (
             <Primitive.Action
@@ -149,7 +158,10 @@ export function Toaster({ labels }: { labels: ToastLabels }) {
           </Primitive.Close>
         </Primitive.Root>
       ))}
-      <Primitive.Viewport className="fixed inset-x-4 top-16 z-toast mx-auto flex max-w-field flex-col gap-2 outline-none" />
+      {createPortal(
+        <Primitive.Viewport className="fixed inset-x-4 top-16 z-toast mx-auto flex max-w-field flex-col gap-2 outline-none" />,
+        document.body,
+      )}
       <Dialog open={open} onOpenChange={setOpen}>
         {shown?.detail !== undefined && (
           <DialogContent title={shown.title} closeLabel={labels.close}>

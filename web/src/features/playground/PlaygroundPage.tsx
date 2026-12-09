@@ -1,5 +1,5 @@
 import { ChevronRight, MessageSquare, Paperclip, Send, Square, X } from 'lucide-react'
-import { memo, type ReactNode, useEffect, useId, useRef, useState } from 'react'
+import { memo, type ReactNode, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { Link, useSearchParams } from 'react-router'
 
 import { appMessages } from '@/app/messages'
@@ -19,10 +19,16 @@ import { Switch } from '@/components/ui/switch'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { DisabledHint } from '@/components/ui/tooltip'
 import { useModels } from '@/features/models/queries'
-import { renderMarkdown } from '@/features/playground/markdown'
+import {
+  advanceMarkdownBlocks,
+  emptyMarkdownStream,
+  renderMarkdown,
+  splitMarkdownBlocks,
+} from '@/features/playground/markdown'
 import { playgroundMessages } from '@/features/playground/messages'
 import {
   type Attachment,
+  endpointPath,
   type FunctionDeclaration,
   imageAspectRatios,
   imageSizes,
@@ -275,10 +281,51 @@ function MediaList({ run }: { run: Run }) {
   )
 }
 
+// MarkdownBlock 渲染单个 Markdown 块，流式输出时已完成的块不重复解析
+const MarkdownBlock = memo(function MarkdownBlock({ text }: { text: string }) {
+  const html = useMemo(() => renderMarkdown(text), [text])
+  return <div className="[&>*+*]:mt-3" dangerouslySetInnerHTML={{ __html: html }} />
+})
+
+// MarkdownBody 在流式输出期间按增量块记忆渲染，结束后整篇渲染以对齐跨块引用
+const MarkdownBody = memo(function MarkdownBody({
+  text,
+  streaming,
+  streamBlocks,
+}: {
+  text: string
+  streaming: boolean
+  streamBlocks?: readonly string[] | undefined
+}) {
+  const blocks = useMemo(
+    () => (streaming ? (streamBlocks ?? splitMarkdownBlocks(text)) : []),
+    [streaming, streamBlocks, text],
+  )
+  const full = useMemo(() => (streaming ? '' : renderMarkdown(text)), [streaming, text])
+  if (streaming) {
+    return (
+      <div aria-live="off" className={markdownClass}>
+        {blocks.map((block, index) => (
+          <MarkdownBlock key={index} text={block} />
+        ))}
+      </div>
+    )
+  }
+  return (
+    <div aria-live="polite" className={markdownClass} dangerouslySetInnerHTML={{ __html: full }} />
+  )
+})
+
 // Output 是右侧的输出卡片：标题行显示状态、耗时与 token，内容为回复、原始响应与请求；run 不变时不重新渲染
 const Output = memo(function Output({ run }: { run: Run | undefined }) {
   const m = useMessages(playgroundMessages)
   const { language } = useI18n()
+  const [tab, setTab] = useState('reply')
+  const prepared = run?.request
+  const request = useMemo(
+    () => (tab === 'request' && prepared ? requestText(prepared) : ''),
+    [tab, prepared],
+  )
   if (!run) {
     return (
       <Card className="flex flex-col xl:min-h-0">
@@ -306,7 +353,6 @@ const Output = memo(function Output({ run }: { run: Run | undefined }) {
         })
       : undefined,
   ].filter(Boolean)
-  const request = requestText(run.request)
   const tools = result.tools?.trim()
   const plain = run.protocol === 'openai-transcriptions' || run.protocol === 'openai-translations'
   const empty = !result.text && !tools && !result.media?.length
@@ -346,7 +392,7 @@ const Output = memo(function Output({ run }: { run: Run | undefined }) {
             </ClampText>
           </Callout>
         )}
-        <Tabs defaultValue="reply">
+        <Tabs value={tab} onValueChange={setTab}>
           <TabsList aria-label={m.output}>
             <TabsTrigger value="reply">{m.reply}</TabsTrigger>
             <TabsTrigger value="raw">{m.raw}</TabsTrigger>
@@ -373,10 +419,10 @@ const Output = memo(function Output({ run }: { run: Run | undefined }) {
                     {result.text}
                   </div>
                 ) : (
-                  <div
-                    aria-live={phase === 'running' ? 'off' : 'polite'}
-                    className={markdownClass}
-                    dangerouslySetInnerHTML={{ __html: renderMarkdown(result.text) }}
+                  <MarkdownBody
+                    text={result.text}
+                    streaming={phase === 'running'}
+                    streamBlocks={run.markdownBlocks}
                   />
                 )}
                 {phase !== 'running' && (
@@ -554,13 +600,13 @@ export function PlaygroundPage() {
     transcriptFormat: form.transcriptFormat,
   })
   const endpoint = model
-    ? prepare(
-        input(
-          attachments.map((item) => ({ ...item, data: '' })),
-          undefined,
-          [],
-        ),
-      ).url
+    ? endpointPath({
+        mode,
+        protocol,
+        model,
+        stream: showStream && form.stream,
+        hasAttachments: rule !== undefined && attachments.length > 0,
+      })
     : ''
 
   const attach = async (list: FileList | null) => {
@@ -599,13 +645,30 @@ export function PlaygroundPage() {
     const abort = new AbortController()
     controller.current = abort
     const request = prepare(input(attachments, schema?.value, functions))
+    const streamingMarkdown =
+      request.response === 'stream' &&
+      protocol !== 'openai-transcriptions' &&
+      protocol !== 'openai-translations'
+    let mdStream = emptyMarkdownStream
     setRun({ phase: 'running', protocol, request, result: {}, raw: '' })
     const update = (change: Partial<Run>) => {
       for (const item of change.result?.media ?? []) {
         if (item.url.startsWith('blob:')) blobs.current.push(item.url)
       }
       if (abort.signal.aborted) return
-      setRun((current) => current && { ...current, ...change })
+      let markdownBlocks: readonly string[] | undefined
+      if (streamingMarkdown && change.phase !== 'done' && change.result?.text) {
+        mdStream = advanceMarkdownBlocks(mdStream, change.result.text)
+        markdownBlocks = mdStream.blocks
+      }
+      setRun(
+        (current) =>
+          current && {
+            ...current,
+            ...change,
+            ...(markdownBlocks !== undefined ? { markdownBlocks } : {}),
+          },
+      )
       if (change.phase === 'done') finished()
     }
     void execute(request, protocol, apiKey, abort.signal, update, (message) =>
@@ -643,7 +706,7 @@ export function PlaygroundPage() {
           description={m.noModelsDescription}
           action={
             <Button asChild>
-              <Link to="/accounts">{m.addAccount}</Link>
+              <Link to="/accounts/import">{m.addAccount}</Link>
             </Button>
           }
         />

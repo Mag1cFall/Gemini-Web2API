@@ -11,7 +11,7 @@ export type RangePreset =
   (typeof relativePresets)[number] | (typeof calendarPresets)[number] | 'custom'
 
 // dimensions 是可筛选与堆叠的维度
-export const dimensions: UsageDimension[] = ['model', 'account', 'protocol', 'state']
+export const dimensions: UsageDimension[] = ['model', 'account', 'api_key', 'protocol', 'state']
 
 // maxSpan 是服务端允许的最长查询范围
 export const maxSpan = 93 * 86_400_000

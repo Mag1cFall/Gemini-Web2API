@@ -2,11 +2,11 @@ import { ArrowDown, ArrowUp, type LucideIcon } from 'lucide-react'
 
 import { Tooltip } from '@/components/ui/tooltip'
 
-// KpiDelta 是相对上一周期的变化标注，tone 表示变化是好是坏
+// KpiDelta 是相对上一周期的变化标注，tone 表示变化是好是坏，flat 表示持平不画箭头
 export interface KpiDelta {
   text: string
   tone: 'good' | 'bad' | 'neutral'
-  direction: 'up' | 'down'
+  direction: 'up' | 'down' | 'flat'
   help: string
 }
 
@@ -72,9 +72,9 @@ export function KpiCard({ kpi }: { kpi: Kpi }) {
             >
               {kpi.delta.direction === 'up' ? (
                 <ArrowUp size={12} aria-hidden />
-              ) : (
+              ) : kpi.delta.direction === 'down' ? (
                 <ArrowDown size={12} aria-hidden />
-              )}
+              ) : null}
               {kpi.delta.text}
               <span className="sr-only">{kpi.delta.help}</span>
             </button>

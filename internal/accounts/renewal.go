@@ -25,21 +25,25 @@ type chromeRenewal struct {
 	bound   *auth.BoundSession
 	profile string
 	proxy   string
-	// chrome 与 language 是账号绑定的 Chrome 主版本与 Accept-Language
-	chrome   int
+	// language 是账号绑定的 Accept-Language，chrome 是当前客户端生命周期内固定的 Chrome 主版本
 	language string
+	chrome   int
 	file     *auth.File
 	// tried 是 Chrome 中已确认被拒的 refresh token 密文；noChrome 表示保存的材料被拒后本机找不到对应 Chrome 账号材料
 	tried    []byte
 	noChrome bool
 }
 
-// newChromeRenewal 返回账号的续签器
+// newChromeRenewal 返回账号的续签器，沿用客户端本次生命周期选定的 Chrome 主版本
 func newChromeRenewal(account auth.LoadedAccount) *chromeRenewal {
+	chrome := account.Source.Chrome
+	if chrome == 0 {
+		chrome = gemini.ChromeVersion(account.ID)
+	}
 	return &chromeRenewal{
 		id: account.ID, material: *account.OAuth, bound: account.BoundSession,
 		profile: account.Profile, proxy: account.ProxyURL,
-		chrome: account.Source.Chrome, language: account.Source.Language, file: account.File,
+		language: account.Source.Language, chrome: chrome, file: account.File,
 	}
 }
 

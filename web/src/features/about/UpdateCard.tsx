@@ -32,7 +32,7 @@ const updateMessages = defineMessages({
     available: '发现新版本 {version}',
     notes: '更新内容',
     updateTo: '更新到 {version}',
-    confirmHint: '下载 {version} 的发行包并校验 SHA-256，替换可执行文件后重启服务',
+    confirmHint: '下载 {version} 的发行包，替换可执行文件后重启服务',
     confirm: '确认更新',
     cancel: '取消',
     restarting: '正在重启到 {version}，服务就绪后页面自动刷新',
@@ -43,7 +43,6 @@ const updateMessages = defineMessages({
     viewRelease: '查看发布页',
     loadFailed: '无法读取更新状态',
     downloading: '正在下载新版本',
-    verifying: '正在校验发行包',
     installing: '正在安装新版本',
     progress: '下载进度',
   },
@@ -56,7 +55,7 @@ const updateMessages = defineMessages({
     available: '有新版本 {version}',
     notes: '更新內容',
     updateTo: '更新到 {version}',
-    confirmHint: '下載 {version} 的發行套件並校驗 SHA-256，替換執行檔後重新啟動服務',
+    confirmHint: '下載 {version} 的發行套件，替換執行檔後重新啟動服務',
     confirm: '確認更新',
     cancel: '取消',
     restarting: '正在重新啟動到 {version}，服務就緒後頁面自動重新整理',
@@ -67,7 +66,6 @@ const updateMessages = defineMessages({
     viewRelease: '查看發布頁面',
     loadFailed: '無法讀取更新狀態',
     downloading: '正在下載新版本',
-    verifying: '正在驗證發行套件',
     installing: '正在安裝新版本',
     progress: '下載進度',
   },
@@ -81,7 +79,7 @@ const updateMessages = defineMessages({
     notes: 'What’s new',
     updateTo: 'Update to {version}',
     confirmHint:
-      'Downloads the {version} package, verifies its SHA-256, replaces the executable and restarts the service',
+      'Downloads the {version} package, replaces the executable and restarts the service',
     confirm: 'Confirm update',
     cancel: 'Cancel',
     restarting: 'Restarting into {version}; the page reloads when the service is ready',
@@ -93,7 +91,6 @@ const updateMessages = defineMessages({
     viewRelease: 'View release',
     loadFailed: 'Could not read the update status',
     downloading: 'Downloading the new version',
-    verifying: 'Verifying the release package',
     installing: 'Installing the new version',
     progress: 'Download progress',
   },
@@ -107,7 +104,7 @@ const updateMessages = defineMessages({
     notes: '変更内容',
     updateTo: '{version} に更新',
     confirmHint:
-      '{version} のパッケージをダウンロードして SHA-256 を検証し、実行ファイルを置き換えてサービスを再起動します',
+      '{version} のパッケージをダウンロードし、実行ファイルを置き換えてサービスを再起動します',
     confirm: '更新する',
     cancel: 'キャンセル',
     restarting: '{version} で再起動しています。サービスの準備ができるとページを再読み込みします',
@@ -120,7 +117,6 @@ const updateMessages = defineMessages({
     viewRelease: 'リリースを表示',
     loadFailed: '更新状態を読み込めません',
     downloading: '新しいバージョンをダウンロードしています',
-    verifying: 'リリースパッケージを検証しています',
     installing: '新しいバージョンをインストールしています',
     progress: 'ダウンロードの進行状況',
   },
@@ -133,8 +129,7 @@ const updateMessages = defineMessages({
     available: '새 버전 {version}을(를) 사용할 수 있습니다',
     notes: '변경 내용',
     updateTo: '{version}(으)로 업데이트',
-    confirmHint:
-      '{version} 패키지를 내려받아 SHA-256을 검증하고 실행 파일을 교체한 뒤 서비스를 다시 시작합니다',
+    confirmHint: '{version} 패키지를 내려받아 실행 파일을 교체한 뒤 서비스를 다시 시작합니다',
     confirm: '업데이트',
     cancel: '취소',
     restarting: '{version}(으)로 다시 시작하는 중입니다. 서비스가 준비되면 페이지를 새로 고칩니다',
@@ -147,7 +142,6 @@ const updateMessages = defineMessages({
     viewRelease: '릴리스 보기',
     loadFailed: '업데이트 상태를 불러올 수 없습니다',
     downloading: '새 버전을 다운로드하는 중',
-    verifying: '릴리스 패키지를 확인하는 중',
     installing: '새 버전을 설치하는 중',
     progress: '다운로드 진행률',
   },
@@ -160,8 +154,7 @@ const updateMessages = defineMessages({
     available: 'La version {version} est disponible',
     notes: 'Nouveautés',
     updateTo: 'Mettre à jour vers {version}',
-    confirmHint:
-      'Télécharge le paquet {version}, vérifie son SHA-256, remplace l’exécutable et redémarre le service',
+    confirmHint: 'Télécharge le paquet {version}, remplace l’exécutable et redémarre le service',
     confirm: 'Confirmer la mise à jour',
     cancel: 'Annuler',
     restarting: 'Redémarrage en {version} ; la page se recharge quand le service est prêt',
@@ -174,7 +167,6 @@ const updateMessages = defineMessages({
     viewRelease: 'Voir la version',
     loadFailed: 'Impossible de lire l’état de mise à jour',
     downloading: 'Téléchargement de la nouvelle version',
-    verifying: 'Vérification du paquet téléchargé',
     installing: 'Installation de la nouvelle version',
     progress: 'Progression du téléchargement',
   },
@@ -188,7 +180,7 @@ const updateMessages = defineMessages({
     notes: 'Neuerungen',
     updateTo: 'Auf {version} aktualisieren',
     confirmHint:
-      'Lädt das Paket {version} herunter, prüft die SHA-256, ersetzt die ausführbare Datei und startet den Dienst neu',
+      'Lädt das Paket {version} herunter, ersetzt die ausführbare Datei und startet den Dienst neu',
     confirm: 'Update bestätigen',
     cancel: 'Abbrechen',
     restarting: 'Neustart mit {version}; die Seite lädt neu, sobald der Dienst bereit ist',
@@ -201,7 +193,6 @@ const updateMessages = defineMessages({
     viewRelease: 'Release ansehen',
     loadFailed: 'Update-Status konnte nicht gelesen werden',
     downloading: 'Neue Version wird heruntergeladen',
-    verifying: 'Heruntergeladenes Paket wird geprüft',
     installing: 'Neue Version wird installiert',
     progress: 'Download-Fortschritt',
   },
@@ -211,7 +202,7 @@ const updateMessages = defineMessages({
 const releaseNotesClass =
   'text-sm break-words [&_a]:text-primary [&_a]:underline [&_code]:rounded-sm [&_code]:bg-muted [&_code]:px-1 [&_code]:font-mono [&_h2]:font-semibold [&_h3]:font-semibold [&_li+li]:mt-1 [&_ol]:list-decimal [&_ol]:pl-6 [&_ul]:list-disc [&_ul]:pl-6 [&>*+*]:mt-2'
 
-// UpdateCard 检查 GitHub 最新发行版本，确认后下载校验并重启到新版本，重启后按版本变化刷新页面
+// UpdateCard 检查 GitHub 最新发行版本，确认后下载安装并重启到新版本，重启后按版本变化刷新页面
 export function UpdateCard() {
   const m = useMessages(updateMessages)
   const app = useMessages(appMessages)
@@ -339,13 +330,7 @@ export function UpdateCard() {
           {apply.isPending && progress && progress.stage !== 'restart' && (
             <div role="status" className="flex flex-col gap-2 px-5 py-4">
               <div className="flex justify-between gap-3 text-sm">
-                <span>
-                  {
-                    { download: m.downloading, verify: m.verifying, install: m.installing }[
-                      progress.stage
-                    ]
-                  }
-                </span>
+                <span>{{ download: m.downloading, install: m.installing }[progress.stage]}</span>
                 {progress.stage === 'download' && progress.downloaded > 0 && (
                   <span className="text-foreground-muted tabular-nums">
                     {formatBytes(progress.downloaded, language)}
@@ -385,9 +370,22 @@ export function UpdateCard() {
         <CardHeader title={m.notes} />
         <div
           className={`px-5 py-4 lg:min-h-0 lg:grow lg:overflow-y-auto ${releaseNotesClass}`}
-          dangerouslySetInnerHTML={{ __html: renderMarkdown(data.notes) }}
+          dangerouslySetInnerHTML={{ __html: renderReleaseNotes(data.notes) }}
         />
       </Card>
     </>
   )
+}
+
+// renderReleaseNotes 把 releases.atom 返回的 HTML 更新说明中的链接改为新窗口打开；纯文本与 Markdown 仍经 renderMarkdown 渲染
+function renderReleaseNotes(notes: string) {
+  if (!/<(?:p|ul|ol|li|h[1-6]|div|pre|blockquote|br|a)\b/i.test(notes)) {
+    return renderMarkdown(notes)
+  }
+  const doc = new DOMParser().parseFromString(notes, 'text/html')
+  for (const link of doc.querySelectorAll('a')) {
+    link.target = '_blank'
+    link.rel = 'noreferrer'
+  }
+  return doc.body.innerHTML
 }

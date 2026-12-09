@@ -13,9 +13,9 @@ import (
 )
 
 // recordColumns 是请求记录查询读取的列，最后一列表示是否保存了正文
-const recordColumns = `r.id, r.response_id, r.time, r.protocol, r.path, r.model, r.provider_model, r.account, r.status, r.state,
+const recordColumns = `r.id, r.response_id, r.time, r.protocol, r.path, r.model, r.provider_model, r.account, r.api_key, COALESCE(k.mask, ''), r.status, r.state,
  r.duration_ms, r.first_event_ms, r.queue_ms, r.input_tokens, r.reasoning_tokens, r.reply_tokens, r.total_tokens,
- r.tool_calls, r.error, r.attempts, r.thinking, EXISTS(SELECT 1 FROM request_bodies b WHERE b.id = r.id)`
+ r.tool_calls, r.error, r.failure_source, r.attempts, r.thinking, EXISTS(SELECT 1 FROM request_bodies b WHERE b.id = r.id)`
 
 // searchColumns 是关键字匹配的请求记录列
 var searchColumns = []string{"id", "response_id", "model", "provider_model", "account", "error"}
@@ -50,8 +50,8 @@ func scanRecord(rows *sql.Rows) (UsageRecord, error) {
 	var at int64
 	var attempts string
 	err := rows.Scan(&record.ID, &record.ResponseID, &at, &record.Protocol, &record.Path, &record.Model, &record.ProviderModel,
-		&record.Account, &record.Status, &record.State, &record.DurationMS, &record.FirstEventMS, &record.QueueMS, &record.InputTokens,
-		&record.ReasoningTokens, &record.ReplyTokens, &record.TotalTokens, &record.ToolCalls, &record.Error, &attempts, &record.Thinking, &record.HasBody)
+		&record.Account, &record.APIKey, &record.APIKeyLabel, &record.Status, &record.State, &record.DurationMS, &record.FirstEventMS, &record.QueueMS, &record.InputTokens,
+		&record.ReasoningTokens, &record.ReplyTokens, &record.TotalTokens, &record.ToolCalls, &record.Error, &record.FailureSource, &attempts, &record.Thinking, &record.HasBody)
 	if err != nil {
 		return record, err
 	}
@@ -90,7 +90,7 @@ func (store *Store) recordPage(ctx context.Context, query UsageRecordQuery) (Usa
 		clause += ` AND (r.time < ? OR r.id < ?)`
 		args = append(args, before.Time.UnixMilli(), before.ID)
 	}
-	rows, err := store.reads.QueryContext(ctx, `SELECT `+recordColumns+` FROM requests r`+clause+
+	rows, err := store.reads.QueryContext(ctx, `SELECT `+recordColumns+` FROM requests r LEFT JOIN api_keys k ON k.id = r.api_key`+clause+
 		` ORDER BY r.time DESC, r.id DESC LIMIT ?`, append(args, query.Limit+1)...)
 	if err != nil {
 		return UsageRecordPage{}, err
@@ -116,7 +116,7 @@ func (store *Store) recordPage(ctx context.Context, query UsageRecordQuery) (Usa
 
 // csvHeader 是导出文件的列名
 var csvHeader = []string{
-	"time", "id", "response_id", "protocol", "path", "model", "provider_model", "thinking", "account", "status", "state", "duration_ms",
+	"time", "id", "response_id", "protocol", "path", "model", "provider_model", "thinking", "account", "api_key", "status", "state", "duration_ms",
 	"first_event_ms", "queue_ms", "input_tokens", "reasoning_tokens", "reply_tokens", "total_tokens", "tool_calls", "error", "attempts",
 }
 
@@ -152,7 +152,7 @@ func (store *Store) ExportRecords(ctx context.Context, query UsageRecordQuery, o
 			}
 			if err := writer.Write([]string{
 				record.Time.Format(time.RFC3339Nano), record.ID, record.ResponseID, record.Protocol, csvText(record.Path),
-				csvText(record.Model), csvText(record.ProviderModel), record.Thinking, csvText(record.Account), strconv.Itoa(record.Status), record.State,
+				csvText(record.Model), csvText(record.ProviderModel), record.Thinking, csvText(record.Account), csvText(record.APIKeyLabel), strconv.Itoa(record.Status), record.State,
 				integer(record.DurationMS), integer(record.FirstEventMS), integer(record.QueueMS), integer(record.InputTokens),
 				integer(record.ReasoningTokens), integer(record.ReplyTokens), integer(record.TotalTokens), strconv.Itoa(record.ToolCalls),
 				csvText(record.Error), string(attempts),

@@ -1,10 +1,9 @@
 import { ChevronRight } from 'lucide-react'
 import { type ReactNode, useId, useState } from 'react'
 
-import { ClampText } from '@/components/ui/clamp'
 import { Collapse } from '@/components/ui/collapse'
 import { type LogRow, logText } from '@/features/logs/filter'
-import { timeFormat } from '@/features/logs/format'
+import { averageSpeed, cardReason, timeFormat } from '@/features/logs/format'
 import { LogField } from '@/features/logs/LogField'
 import { logsMessages } from '@/features/logs/messages'
 import { runningElapsed } from '@/features/requests/Elapsed'
@@ -25,18 +24,26 @@ const stateClass: Record<RequestState, string> = {
   cancelled: 'border-warning text-warning-text bg-warning-soft',
 }
 
-// Disclosure 是可展开的一节，首次展开后才渲染内容
+// Disclosure 是可展开的一节，首次展开后才渲染内容；受控传入 open/rendered/onToggle 时由外层行统一切换
 function Disclosure({
   summary,
   nested = false,
+  open: controlledOpen,
+  rendered: controlledRendered,
+  onToggle,
   children,
 }: {
   summary: ReactNode
   nested?: boolean
+  open?: boolean
+  rendered?: boolean
+  onToggle?: () => void
   children: () => ReactNode
 }) {
-  const [open, setOpen] = useState(false)
-  const [rendered, setRendered] = useState(false)
+  const [localOpen, setLocalOpen] = useState(false)
+  const [localRendered, setLocalRendered] = useState(false)
+  const open = controlledOpen ?? localOpen
+  const rendered = controlledRendered ?? localRendered
   const id = useId()
   return (
     <div className={nested ? 'mt-1' : ''}>
@@ -45,8 +52,12 @@ function Disclosure({
         aria-expanded={open}
         aria-controls={id}
         onClick={() => {
-          setOpen(!open)
-          setRendered(true)
+          if (onToggle) {
+            onToggle()
+            return
+          }
+          setLocalOpen(!localOpen)
+          setLocalRendered(true)
         }}
         className="max-w-full text-left font-sans text-sm text-foreground-muted hover:text-foreground pointer-coarse:min-h-touch"
       >
@@ -61,7 +72,11 @@ function Disclosure({
         {summary}
       </button>
       <Collapse open={open} id={id}>
-        {rendered && <div className="flex flex-col gap-2 pt-2 pb-1 font-sans">{children()}</div>}
+        {rendered && (
+          <div data-card-body className="flex flex-col gap-2 pt-2 pb-1 font-sans">
+            {children()}
+          </div>
+        )}
       </Collapse>
     </div>
   )
@@ -84,13 +99,13 @@ function AttemptList({ title, attempts }: { title: string; attempts: Attempt[] }
       <ol className="flex flex-col gap-[2px]">
         {attempts.map((attempt, index) => (
           <li key={index}>
-            <ClampText className="wrap-anywhere text-foreground">
+            <span className="line-clamp-2 wrap-anywhere text-foreground">
               {fill(m.attemptLine, {
                 account: attempt.account,
                 reason: attempt.superseded
                   ? m.attemptSuperseded
                   : attempt.error
-                    ? serverText(attempt.error)
+                    ? cardReason(attempt.error, m)
                     : attempt.status
                       ? 'HTTP ' + String(attempt.status)
                       : m.attemptNoResponse,
@@ -100,7 +115,7 @@ function AttemptList({ title, attempts }: { title: string; attempts: Attempt[] }
                   {m.hedge}
                 </span>
               )}
-            </ClampText>
+            </span>
           </li>
         ))}
       </ol>
@@ -109,7 +124,19 @@ function AttemptList({ title, attempts }: { title: string; attempts: Attempt[] }
 }
 
 // RequestLogCard 把一个请求的生命周期日志显示为一组行：来源、状态、模型、耗时与用量，换号时按顺序列出账号与原因，展开后为详情、时间线、原始 JSON 与正文；account 为日志页筛选的账号，卡片显示该账号参与的尝试
-export function RequestLogCard({ row, account }: { row: LogRow; account: string }) {
+export function RequestLogCard({
+  row,
+  account,
+  open,
+  rendered,
+  onToggle,
+}: {
+  row: LogRow
+  account: string
+  open: boolean
+  rendered: boolean
+  onToggle: () => void
+}) {
   const m = useMessages(logsMessages)
   const body = useMessages(bodyMessages)
   const finish: Record<string, string> = useMessages(finishMessages)
@@ -119,9 +146,10 @@ export function RequestLogCard({ row, account }: { row: LogRow; account: string 
   const number = (value: number, digits = 0) =>
     formatNumber(Math.round(value * 10 ** digits) / 10 ** digits, language)
   const usage = request.usage
-  const seconds =
-    request.first_event_ms === undefined ? 0 : (request.duration_ms - request.first_event_ms) / 1000
   const attempts = request.attempts ?? []
+  const speedStart =
+    request.attempt_first_event_ms ?? (attempts.length > 0 ? undefined : request.first_event_ms)
+  const speed = averageSpeed(usage, speedStart, request.duration_ms)
   const filtered =
     account && request.account !== account
       ? attempts.filter((attempt) => attempt.account === account)
@@ -147,6 +175,7 @@ export function RequestLogCard({ row, account }: { row: LogRow; account: string 
       ? [{ label: m.attempts, value: number(request.attempts.length) }]
       : []),
     ...(finishLabel ? [{ label: m.finishReason, value: finishLabel }] : []),
+    ...(request.error ? [{ label: m.errorDetail, value: serverText(request.error) }] : []),
   ]
   return (
     <div className="flex min-w-0 flex-col gap-1">
@@ -180,11 +209,8 @@ export function RequestLogCard({ row, account }: { row: LogRow; account: string 
           <LogField label={m.reasoning} value={number(usage.reasoning_tokens)} />
           <LogField label={m.reply} value={number(usage.reply_tokens)} />
           <LogField label={m.outputTotal} value={`${number(usage.output_tokens)} tokens`} />
-          {seconds > 0 && (
-            <LogField
-              label={m.averageSpeed}
-              value={`${number(usage.output_tokens / seconds, 1)} tokens/s`}
-            />
+          {speed !== undefined && (
+            <LogField label={m.averageSpeed} value={`${number(speed, 1)} tokens/s`} />
           )}
           {request.first_event_ms !== undefined && (
             <LogField
@@ -200,11 +226,14 @@ export function RequestLogCard({ row, account }: { row: LogRow; account: string 
         attempts.length > 0 && <AttemptList title={m.switches} attempts={attempts} />
       )}
       {request.error && (
-        <ClampText className="font-sans text-sm break-words whitespace-pre-wrap text-error-text">
-          {serverText(request.error)}
-        </ClampText>
+        <p className="line-clamp-2 font-sans text-sm break-words text-error-text">
+          {cardReason(request.error, m)}
+        </p>
       )}
       <Disclosure
+        open={open}
+        rendered={rendered}
+        onToggle={onToggle}
         summary={
           <>
             {m.details}{' '}
@@ -221,7 +250,7 @@ export function RequestLogCard({ row, account }: { row: LogRow; account: string 
               {details.map((item) => (
                 <div key={item.label} className="contents">
                   <dt className="text-foreground-muted">{item.label}</dt>
-                  <dd className="break-all">{item.value}</dd>
+                  <dd className="break-words whitespace-pre-wrap">{item.value}</dd>
                 </div>
               ))}
             </dl>

@@ -2,6 +2,7 @@ import { createBrowserRouter, useLocation } from 'react-router'
 
 import { Layout } from '@/app/Layout'
 import { NotFound, RouteError } from '@/app/RouteError'
+import { routeLoaders } from '@/app/routes'
 import { basePath } from '@/lib/api'
 
 // CatchAll 渲染未匹配路径的空状态
@@ -14,7 +15,7 @@ export const router = createBrowserRouter(
   [
     {
       path: '/login',
-      lazy: async () => ({ Component: (await import('@/features/login/LoginPage')).LoginPage }),
+      lazy: routeLoaders['/login'],
       errorElement: <RouteError />,
     },
     {
@@ -24,78 +25,18 @@ export const router = createBrowserRouter(
         {
           errorElement: <RouteError />,
           children: [
-            {
-              index: true,
-              lazy: async () => ({
-                Component: (await import('@/features/dashboard/DashboardPage')).DashboardPage,
-              }),
-            },
-            {
-              path: 'connect',
-              lazy: async () => ({
-                Component: (await import('@/features/connect/ConnectPage')).ConnectPage,
-              }),
-            },
-            {
-              path: 'logs',
-              lazy: async () => ({
-                Component: (await import('@/features/logs/LogsPage')).LogsPage,
-              }),
-            },
-            {
-              path: 'requests',
-              lazy: async () => ({
-                Component: (await import('@/features/requests/RequestsPage')).RequestsPage,
-              }),
-            },
-            {
-              path: 'usage',
-              lazy: async () => ({
-                Component: (await import('@/features/usage/UsagePage')).UsagePage,
-              }),
-            },
-            {
-              path: 'accounts',
-              lazy: async () => ({
-                Component: (await import('@/features/accounts/AccountsPage')).AccountsPage,
-              }),
-            },
-            {
-              path: 'accounts/import',
-              lazy: async () => ({
-                Component: (await import('@/features/accounts/ImportPage')).ImportPage,
-              }),
-            },
-            {
-              path: 'accounts/:id',
-              lazy: async () => ({
-                Component: (await import('@/features/accounts/AccountPage')).AccountPage,
-              }),
-            },
-            {
-              path: 'models',
-              lazy: async () => ({
-                Component: (await import('@/features/models/ModelsPage')).ModelsPage,
-              }),
-            },
-            {
-              path: 'playground',
-              lazy: async () => ({
-                Component: (await import('@/features/playground/PlaygroundPage')).PlaygroundPage,
-              }),
-            },
-            {
-              path: 'settings/:section?',
-              lazy: async () => ({
-                Component: (await import('@/features/settings/SettingsPage')).SettingsPage,
-              }),
-            },
-            {
-              path: 'about',
-              lazy: async () => ({
-                Component: (await import('@/features/about/AboutPage')).AboutPage,
-              }),
-            },
+            { index: true, lazy: routeLoaders['/'] },
+            { path: 'connect', lazy: routeLoaders['/connect'] },
+            { path: 'logs', lazy: routeLoaders['/logs'] },
+            { path: 'requests', lazy: routeLoaders['/requests'] },
+            { path: 'usage', lazy: routeLoaders['/usage'] },
+            { path: 'accounts', lazy: routeLoaders['/accounts'] },
+            { path: 'accounts/import', lazy: routeLoaders['/accounts/import'] },
+            { path: 'accounts/:id', lazy: routeLoaders['/accounts/:id'] },
+            { path: 'models', lazy: routeLoaders['/models'] },
+            { path: 'playground', lazy: routeLoaders['/playground'] },
+            { path: 'settings/:section?', lazy: routeLoaders['/settings'] },
+            { path: 'about', lazy: routeLoaders['/about'] },
             { path: '*', Component: CatchAll },
           ],
         },

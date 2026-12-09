@@ -9,6 +9,8 @@ export type AccountSource = 'chrome' | 'cookie' | 'guest'
 export interface UsageWindow {
   used_ratio: number
   reset_at: string
+  // remaining 是官网下发的该窗口剩余点数
+  remaining?: number
 }
 
 // AccountUsage 对应 internal/gemini 的 UsageInfo，current 为五小时窗口
@@ -48,6 +50,8 @@ export interface Account {
   proxy_source?: 'fixed' | 'direct' | 'pool' | 'system'
   // fixed_proxy 是账号固定代理的原文，direct 表示直连，从代理池或系统代理分配时没有
   fixed_proxy?: string
+  // fixed_proxy_id 是账号固定代理命中代理池条目时的唯一标识
+  fixed_proxy_id?: string
   tier?: string
   context_window?: number
   models: string[]
@@ -91,6 +95,7 @@ export interface ChromeProfile {
 
 // ChromeProfiles 对应 GET /api/accounts/import/chrome 的响应
 export interface ChromeProfiles {
+  supported?: boolean
   profiles: ChromeProfile[]
 }
 
@@ -110,7 +115,7 @@ export interface AccountTaskItem {
 // AccountTask 对应 GET /api/accounts/tasks 的 task
 export interface AccountTask {
   id: string
-  kind: 'chrome' | 'cookie'
+  kind: 'chrome' | 'browser' | 'cookie'
   state: 'running' | 'done' | 'failed'
   items: AccountTaskItem[]
   started_at: string
@@ -122,6 +127,20 @@ export interface CookieAccount {
   email: string
   id: string
   imported: boolean
+}
+
+// CookieDiscovery 对应 POST /api/accounts/import/cookie/discover 的响应
+export interface CookieDiscovery {
+  accounts: CookieAccount[]
+  device_bound?: boolean
+}
+
+// BrowserDiscovery 对应 POST /api/accounts/import/browser/discover 的响应，Cookie 留在服务端并凭短期 token 引用
+export interface BrowserDiscovery {
+  token: string
+  product: string
+  device_bound?: boolean
+  accounts: CookieAccount[]
 }
 
 // WarmupResult 对应 POST /api/warmup 的返回，request 是请求记录 ID

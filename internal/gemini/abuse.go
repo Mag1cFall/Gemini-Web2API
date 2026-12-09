@@ -19,8 +19,8 @@ func (c *Client) AbuseStatus() *AbuseStatus {
 }
 
 // fetchAbuseStatus 按官网页面加载时的 GPRiHf 请求读取账号异常状态
-func (c *Client) fetchAbuseStatus(ctx context.Context, bootstrap Bootstrap) (AbuseStatus, error) {
-	payload, err := c.batchExecute(ctx, bootstrap, batchRequest{rpcID: "GPRiHf", payload: "[]", sourcePath: "/app", language: bootstrap.Language, extension: "[]"})
+func (c *Client) fetchAbuseStatus(ctx context.Context, bootstrap Bootstrap, reqID int64) (AbuseStatus, error) {
+	payload, err := c.batchExecute(ctx, bootstrap, batchRequest{rpcID: "GPRiHf", payload: "[]", sourcePath: "/app", language: bootstrap.Language, extension: "[]", reqID: reqID})
 	if err != nil {
 		return AbuseStatus{}, err
 	}

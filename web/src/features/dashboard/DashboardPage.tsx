@@ -108,7 +108,8 @@ export function DashboardPage() {
   }
   const imported = (accounts?.total ?? 0) > 0
   const tried = hadRequests.data === true || (totals?.requests ?? 0) > 0
-  const showSteps = !imported || ((accounts?.available ?? 0) > 0 && !tried)
+  const knownTried = hadRequests.isSuccess || (totals?.requests ?? 0) > 0
+  const showSteps = !imported || ((accounts?.available ?? 0) > 0 && knownTried && !tried)
   const command = cliCommand + ' setup'
   const clients = [
     { name: 'OpenAI', url: base + '/v1' },

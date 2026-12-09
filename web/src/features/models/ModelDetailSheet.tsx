@@ -1,5 +1,6 @@
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 
+import { CopyButton } from '@/components/ui/copy-button'
 import { Dialog, DialogContent } from '@/components/ui/dialog'
 import { toast } from '@/components/ui/toast'
 import { useAccountLabel } from '@/features/accounts/queries'
@@ -98,7 +99,12 @@ export function ModelDetailSheet({ model, onClose }: { model: Model | null; onCl
         focusContent
         closeLabel={m.close}
         title={model.display_name || model.id}
-        description={<code className="font-mono">{model.id}</code>}
+        description={
+          <span className="inline-flex items-center gap-1">
+            <code className="font-mono select-text">{model.id}</code>
+            <CopyButton value={model.id} label={m.copyId} copiedLabel={m.copied} />
+          </span>
+        }
       >
         <div className="flex flex-col gap-6">
           <DetailSection title={m.summary}>

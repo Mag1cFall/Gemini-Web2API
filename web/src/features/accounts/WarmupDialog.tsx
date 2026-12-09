@@ -1,6 +1,6 @@
 import { useQueryClient } from '@tanstack/react-query'
 import { Flame, LoaderCircle } from 'lucide-react'
-import { type ReactNode, useState } from 'react'
+import { type ReactNode, useEffect, useRef, useState } from 'react'
 import { Link } from 'react-router'
 
 import { Badge } from '@/components/ui/badge'
@@ -20,6 +20,7 @@ import type { Account, WarmupResult } from '@/features/accounts/types'
 import { stateTone } from '@/features/accounts/usage'
 import { useModels } from '@/features/models/queries'
 import { api } from '@/lib/api'
+import { useKeepPage } from '@/lib/desktop'
 import { formatDuration, formatPercent } from '@/lib/format'
 import { fill, serverText, useI18n, useMessages } from '@/lib/i18n'
 
@@ -115,7 +116,15 @@ export function WarmupDialog({ accounts, selected }: { accounts: Account[]; sele
   const [pickedAccounts, setPickedAccounts] = useState<ReadonlySet<string>>(new Set())
   const [pickedModels, setPickedModels] = useState<ReadonlySet<string>>(new Set())
   const [runs, setRuns] = useState<Run[]>()
+  const controllerRef = useRef<AbortController>(undefined)
   const running = runs?.some((run) => !run.result) ?? false
+  useKeepPage(running)
+  useEffect(
+    () => () => {
+      controllerRef.current?.abort()
+    },
+    [],
+  )
 
   const onOpenChange = (next: boolean) => {
     if (running) return
@@ -155,23 +164,52 @@ export function WarmupDialog({ accounts, selected }: { accounts: Account[]; sele
   const ids = models.filter((model) => pickedModels.has(model.id)).map((model) => model.id)
   const total = targets.length * ids.length
 
+  const cancel = () => {
+    controllerRef.current?.abort()
+    setRuns((current) =>
+      current?.map((run) =>
+        run.result
+          ? run
+          : {
+              ...run,
+              running: false,
+              result: {
+                account: run.account,
+                model: run.model,
+                ok: false,
+                duration_ms: 0,
+                error: m.cancel,
+                request: '',
+              },
+            },
+      ),
+    )
+  }
+
   const start = async () => {
+    controllerRef.current?.abort()
+    const controller = new AbortController()
+    controllerRef.current = controller
+    const aborted = () => controller.signal.aborted
     setRuns(targets.flatMap((account) => ids.map((model) => ({ account, model, running: false }))))
     await Promise.all(
       targets.map(async (account) => {
         for (const model of ids) {
+          if (aborted()) break
           update(account, model, { running: true })
           const result = await api<WarmupResult>('/api/warmup', {
             method: 'POST',
             json: { account, model },
+            signal: controller.signal,
           }).catch((error: unknown): WarmupResult => ({
             account,
             model,
             ok: false,
             duration_ms: 0,
-            error: error instanceof Error ? error.message : String(error),
+            error: aborted() ? m.cancel : error instanceof Error ? error.message : String(error),
             request: '',
           }))
+          if (aborted()) break
           update(account, model, { running: false, result })
         }
       }),
@@ -209,14 +247,19 @@ export function WarmupDialog({ accounts, selected }: { accounts: Account[]; sele
               >
                 {m.back}
               </Button>
-              <Button
-                loading={running}
-                onClick={() => {
-                  void start()
-                }}
-              >
-                {m.rerun}
-              </Button>
+              {running ? (
+                <Button variant="destructive" onClick={cancel}>
+                  {m.cancel}
+                </Button>
+              ) : (
+                <Button
+                  onClick={() => {
+                    void start()
+                  }}
+                >
+                  {m.rerun}
+                </Button>
+              )}
             </>
           ) : (
             <>

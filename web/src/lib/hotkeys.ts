@@ -1,5 +1,7 @@
 import { type RefObject, useEffect } from 'react'
 
+import { hasOpenModal } from '@/components/ui/dialog'
+
 // isTyping 判断焦点是否在可输入的元素上
 function isTyping(target: EventTarget | null) {
   return (
@@ -8,7 +10,7 @@ function isTyping(target: EventTarget | null) {
   )
 }
 
-// useFocusShortcut 在未输入时按 / 聚焦指定输入框
+// useFocusShortcut 在未输入且没有打开模态层时按 / 聚焦指定输入框
 export function useFocusShortcut(ref: RefObject<HTMLInputElement | null>) {
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -17,6 +19,7 @@ export function useFocusShortcut(ref: RefObject<HTMLInputElement | null>) {
         event.ctrlKey ||
         event.metaKey ||
         event.altKey ||
+        hasOpenModal() ||
         isTyping(event.target)
       )
         return

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 )
 
 // toolQuotaClaims 匹配声称工具调用次数用尽、为零或工具无法调用的句子：用尽、零或否定标记与工具名词出现在同一句
@@ -37,9 +38,9 @@ func misreportsTools(text string) bool {
 	return len([]rune(text)) <= toolRefusalMaxRunes && toolRefusalPredicate.MatchString(text) && toolRefusalTarget.MatchString(text)
 }
 
-// toolExcuseOpening 报告正文开头是否出现了声称或拒答的谓语，出现时扣住正文直到回答结束再判定
-func toolExcuseOpening(text string) bool {
-	return matches(toolQuotaClaims, text) || toolRefusalPredicate.MatchString(text)
+// toolRefusalOpening 报告不超过 toolRefusalMaxRunes 个字符的正文开头是否出现了拒答的谓语
+func toolRefusalOpening(text string) bool {
+	return utf8.RuneCountInString(text) <= toolRefusalMaxRunes && toolRefusalPredicate.MatchString(text)
 }
 
 // toolCorrection 返回重新生成时附在提示词末尾的纠正说明，列出本次请求的真实工具名

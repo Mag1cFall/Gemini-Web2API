@@ -2,17 +2,22 @@ import { splitPairs } from '@/features/settings/validate'
 
 // firstApiKey 返回以逗号分隔的 PROXY_API_KEY 中的第一个 key，未设置时为空串
 export function firstApiKey(value: string): string {
-  return (
-    value
-      .split(',')
-      .map((key) => key.trim())
-      .find(Boolean) ?? ''
-  )
+  return splitApiKeys(value)[0] ?? ''
 }
 
-// maskKey 返回显示用的 API key：不超过 12 个字符时完整显示，更长时只显示首尾各 4 个字符
+// splitApiKeys 返回逗号分隔的 PROXY_API_KEY 中去掉首尾空白的各个非空 key
+export function splitApiKeys(value: string): string[] {
+  return value
+    .split(',')
+    .map((key) => key.trim())
+    .filter(Boolean)
+}
+
+// maskKey 返回显示用的 API key：圆点加末 4 位，不足 8 个字符的 key 只取后一半
 export function maskKey(key: string) {
-  return key.length <= 12 ? key : key.slice(0, 4) + '…' + key.slice(-4)
+  const chars = Array.from(key)
+  const tail = Math.min(4, Math.floor(chars.length / 2))
+  return '••••' + (tail > 0 ? chars.slice(-tail).join('') : '')
 }
 
 // parseAccountBindings 解析 API_KEY_ACCOUNTS 与 MODEL_ACCOUNTS 的 名称:账号|账号 写法，返回各名称绑定的账号

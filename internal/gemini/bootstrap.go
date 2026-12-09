@@ -1,10 +1,12 @@
 package gemini
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -29,9 +31,28 @@ type Bootstrap struct {
 	// APIKey、ServerToken 为首页 d2zJAe、PI9WOb 给出的生成会话 API key 与服务端令牌
 	APIKey      string
 	ServerToken string
+	// Telemetry 为首页 HTML 提供的统计上报与界面事件令牌，供页面统计上报使用
+	Telemetry   TelemetryTokens
 	Catalog     ModelCatalog
 	AccountTier AccountTier
 	Preferences Preferences
+}
+
+// TelemetryTokens 表示从首页 HTML 提取的统计上报与界面事件参数
+type TelemetryTokens struct {
+	// ExperimentToken 是首页 TSDtV 中的 Clearcut 实验令牌（logSource 2060、1957）
+	ExperimentToken string
+	// ProductID 是首页 S6lZl 的产品标识
+	ProductID int64
+	// HashedUID 是首页 eVVd6e 的账号匿名标识（GA4 ep.hashed_uid）
+	HashedUID string
+	// WizBundleKey 是首页脚本 URL 中的 k= 参数（logSource 1957）
+	WizBundleKey string
+	// OGCountry、OGBuild、OGEventID、OGExpIDs 是首页 OneGoogleBar 配置（logSource 373）
+	OGCountry string
+	OGBuild   string
+	OGEventID string
+	OGExpIDs  []int
 }
 
 var (
@@ -48,6 +69,11 @@ var (
 	termsPattern  = regexp.MustCompile(`"45725082\\?":(\d+)`)
 	apiKeyPattern = regexp.MustCompile(`"d2zJAe":"([^"]+)"`)
 	tokenPattern  = regexp.MustCompile(`"PI9WOb":"([^"]+)"`)
+	tsdtvPattern  = regexp.MustCompile(`"TSDtV":"((?:\\.|[^"\\])+)"`)
+	s6lzlPattern  = regexp.MustCompile(`"S6lZl":(\d+)`)
+	evvd6ePattern = regexp.MustCompile(`"eVVd6e":"([^"]+)"`)
+	wizKeyPattern = regexp.MustCompile(`k=(boq-gemini-web-uiserver\.BardChatUi\.[^/"]+)`)
+	ogCfgPattern  = regexp.MustCompile(`"([A-Z]{3})","([^"]+)","(\d+\.\d+)",\d+,null,\d+,\d+,null,null,null,null,"([^"]*)",null,null,null,"([^"]+)"`)
 )
 
 // ErrSignedOut 表示账号会话已失效且未能续签，需要重新导入
@@ -71,6 +97,7 @@ func parseBootstrap(html string) (Bootstrap, error) {
 		TermsToken:          firstMatch(html, thykhdPattern),
 		APIKey:              firstMatch(html, apiKeyPattern),
 		ServerToken:         firstMatch(html, tokenPattern),
+		Telemetry:           parseTelemetryTokens(html),
 	}
 	if seconds, err := strconv.ParseInt(firstMatch(html, termsPattern), 10, 64); err == nil {
 		bootstrap.UploadTermsWindow = time.Duration(seconds) * time.Second
@@ -108,4 +135,39 @@ func firstMatch(value string, patterns ...*regexp.Regexp) string {
 		}
 	}
 	return ""
+}
+
+// parseTelemetryTokens 从首页原始 HTML 提取 Clearcut、OGB 与第一方 GA4 上报令牌，缺失字段保持零值
+func parseTelemetryTokens(html string) TelemetryTokens {
+	tokens := TelemetryTokens{
+		HashedUID:    firstMatch(html, evvd6ePattern),
+		WizBundleKey: firstMatch(html, wizKeyPattern),
+	}
+	if match := tsdtvPattern.FindStringSubmatch(html); len(match) > 1 {
+		var decoded string
+		if err := json.Unmarshal([]byte(`"`+match[1]+`"`), &decoded); err == nil {
+			var envelope struct {
+				Token string `json:"token"`
+			}
+			if err := json.Unmarshal([]byte(decoded), &envelope); err == nil {
+				tokens.ExperimentToken = envelope.Token
+			}
+		}
+	}
+	if raw := firstMatch(html, s6lzlPattern); raw != "" {
+		tokens.ProductID, _ = strconv.ParseInt(raw, 10, 64)
+	}
+	if match := ogCfgPattern.FindStringSubmatch(html); len(match) > 5 {
+		tokens.OGCountry = match[1]
+		tokens.OGBuild = match[3]
+		tokens.OGEventID = match[5]
+		if match[4] != "" {
+			for _, part := range strings.Split(match[4], ",") {
+				if id, err := strconv.Atoi(strings.TrimSpace(part)); err == nil && id > 0 {
+					tokens.OGExpIDs = append(tokens.OGExpIDs, id)
+				}
+			}
+		}
+	}
+	return tokens
 }

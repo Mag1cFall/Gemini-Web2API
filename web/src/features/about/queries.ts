@@ -22,7 +22,7 @@ export interface UpdateStatus {
 
 // UpdateProgress 对应 internal/admin 的 UpdateProgress
 export interface UpdateProgress {
-  stage: 'download' | 'verify' | 'install' | 'restart'
+  stage: 'download' | 'install' | 'restart'
   downloaded: number
   total: number
 }
@@ -46,7 +46,7 @@ export function useCheckUpdate() {
   })
 }
 
-// useApplyUpdate 下载、校验并安装最新发行版本，成功后服务重启
+// useApplyUpdate 下载并安装最新发行版本，成功后服务重启
 export function useApplyUpdate() {
   const client = useQueryClient()
   return useMutation({

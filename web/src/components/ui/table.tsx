@@ -14,7 +14,7 @@ export function Table({ label, children }: { label: string; children: ReactNode 
           cell.dataset.label = heads[index] ?? ''
       }
     }
-  })
+  }, [children])
   return (
     <div className="relative max-w-full overflow-x-auto [container:data-table/inline-size]">
       <table ref={table} aria-label={label} className="data-table w-full border-collapse text-base">

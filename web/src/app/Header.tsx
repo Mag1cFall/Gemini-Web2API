@@ -5,6 +5,7 @@ import { Link, useNavigate } from 'react-router'
 
 import { appMessages } from '@/app/messages'
 import { Button } from '@/components/ui/button'
+import { Dialog, DialogContent } from '@/components/ui/dialog'
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -16,6 +17,8 @@ import { toast } from '@/components/ui/toast'
 import { Tooltip } from '@/components/ui/tooltip'
 import type { AccountsUsage } from '@/features/accounts/types'
 import { sessionKey, useSession, useStatus } from '@/features/service/queries'
+import { discardSettings, useSettingsDirty } from '@/features/settings/dirty'
+import { settingsMessages } from '@/features/settings/messages'
 import { api, appURL } from '@/lib/api'
 import { isDesktop, maximisedEvent, nativeTitleBar, windowControl } from '@/lib/desktop'
 import {
@@ -145,7 +148,10 @@ function WindowControls() {
 // Header 是 48px 标题栏：左侧产品名，右侧异常提示与图标操作，桌面窗口中整条可拖动
 export function Header({ minimal = false, onMenu }: { minimal?: boolean; onMenu?: () => void }) {
   const m = useMessages(appMessages)
+  const settingsText = useMessages(settingsMessages)
   const { language, setLanguage } = useI18n()
+  const settingsDirty = useSettingsDirty()
+  const [confirmLogout, setConfirmLogout] = useState(false)
   const client = useQueryClient()
   const navigate = useNavigate()
   const session = useSession()
@@ -177,8 +183,17 @@ export function Header({ minimal = false, onMenu }: { minimal?: boolean; onMenu?
   const logout = useMutation({
     mutationFn: () => api('/api/auth/logout', { method: 'POST' }),
     onSuccess: async () => {
+      discardSettings()
+      setConfirmLogout(false)
       await client.invalidateQueries({ queryKey: sessionKey })
       void navigate('/login')
+    },
+    onError: (error) => {
+      toast({
+        tone: 'error',
+        title: fill(m.actionFailed, { action: m.logout }),
+        detail: error.message,
+      })
     },
   })
   const canLogout = session.data?.enabled === true && session.data.authenticated
@@ -266,6 +281,11 @@ export function Header({ minimal = false, onMenu }: { minimal?: boolean; onMenu?
           <HeaderAction
             label={m.logout}
             onClick={() => {
+              if (logout.isPending) return
+              if (settingsDirty) {
+                setConfirmLogout(true)
+                return
+              }
               logout.mutate()
             }}
           >
@@ -273,6 +293,42 @@ export function Header({ minimal = false, onMenu }: { minimal?: boolean; onMenu?
           </HeaderAction>
         )}
       </div>
+      {canLogout && (
+        <Dialog
+          open={confirmLogout}
+          onOpenChange={(next) => {
+            if (!logout.isPending) setConfirmLogout(next)
+          }}
+        >
+          <DialogContent
+            title={settingsText.leaveTitle}
+            description={settingsText.leaveHint}
+            closeLabel={settingsText.stay}
+            footer={
+              <>
+                <Button
+                  variant="secondary"
+                  disabled={logout.isPending}
+                  onClick={() => {
+                    setConfirmLogout(false)
+                  }}
+                >
+                  {settingsText.stay}
+                </Button>
+                <Button
+                  variant="destructive"
+                  loading={logout.isPending}
+                  onClick={() => {
+                    logout.mutate()
+                  }}
+                >
+                  {settingsText.leave}
+                </Button>
+              </>
+            }
+          />
+        </Dialog>
+      )}
       {isDesktop && !nativeTitleBar && <WindowControls />}
     </header>
   )

@@ -57,9 +57,9 @@ export function DirectoryDialog({
             </DialogClose>
             <Button
               variant="primary"
-              disabled={!current}
+              disabled={!current?.path}
               onClick={() => {
-                if (current) onChoose(current.path)
+                if (current?.path) onChoose(current.path)
               }}
             >
               {m.browseChoose}
@@ -95,7 +95,11 @@ export function DirectoryDialog({
                 type="button"
                 className="flex w-full items-center gap-2 rounded-sm px-2 py-2 text-left text-sm hover:bg-hover"
                 onClick={() => {
-                  setPath(current.path.replace(/[\\/]$/, '') + separator(current.path) + name)
+                  setPath(
+                    current.path
+                      ? current.path.replace(/[\\/]$/, '') + separator(current.path) + name
+                      : name,
+                  )
                 }}
               >
                 <Folder size={16} aria-hidden className="text-foreground-muted" />

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"sync/atomic"
 
 	"github.com/Mag1cFall/Gemini-Web2API/internal/desktop"
 )
@@ -63,17 +64,25 @@ func runDefault(args []string) error {
 	if err != nil {
 		return fmt.Errorf("定位用户缓存目录: %w", err)
 	}
+	var counts atomic.Pointer[func() (int, int)]
 	return desktop.Run(desktop.Options{
-		Title:   appName,
-		DataDir: filepath.Join(cache, appName, "WebView2"),
-		Hidden:  hidden,
+		Title:     appName,
+		DataDir:   filepath.Join(cache, appName, "WebView2"),
+		StatePath: filepath.Join(dataDir, "window.json"),
+		Hidden:    hidden,
+		AccountCounts: func() (int, int) {
+			if fn := counts.Load(); fn != nil {
+				return (*fn)()
+			}
+			return 0, 0
+		},
 		Serve: func(ctx context.Context, ready func(string)) error {
 			instance, err := Start(cfg, nil, true)
 			if err != nil {
 				return err
 			}
-			instance.executable, instance.restart = executable, desktopRestart
-			ready(AdminURL(instance.Address()))
+			instance.executable, instance.restart, instance.pickPath, instance.onReady = executable, desktopRestart, desktop.PickPath, ready
+			instance.onCounts = func(fn func() (int, int)) { counts.Store(&fn) }
 			return instance.Serve(ctx)
 		},
 	})

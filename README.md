@@ -4,19 +4,6 @@
 
 将 Google Gemini Web 网页版转换为 OpenAI、Claude 和 Gemini 兼容 API。
 
-<table>
-  <tr>
-    <td width="33%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/dashboard-dark.webp"><img src="docs/images/dashboard-light.webp" alt="概览"></picture><br><b>概览</b><br>服务状态与接入</td>
-    <td width="33%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/logs-dark.webp"><img src="docs/images/logs-light.webp" alt="日志"></picture><br><b>日志</b><br>请求与速度</td>
-    <td width="33%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/usage-dark.webp"><img src="docs/images/usage-light.webp" alt="用量"></picture><br><b>用量</b><br>请求与费用</td>
-  </tr>
-  <tr>
-    <td width="33%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/accounts-dark.webp"><img src="docs/images/accounts-light.webp" alt="账号"></picture><br><b>账号</b><br>状态与用量</td>
-    <td width="33%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/settings-dark.webp"><img src="docs/images/settings-light.webp" alt="设置"></picture><br><b>设置</b><br>页面改配置</td>
-    <td width="33%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/playground-dark.webp"><img src="docs/images/playground-light.webp" alt="API 试用"></picture><br><b>API 试用</b><br>四种协议发请求</td>
-  </tr>
-</table>
-
 ## 特性
 
 - **OpenAI 兼容**：`/v1/chat/completions`、`/v1/completions`、`/v1/responses`、`/v1/files`、`/v1/audio/*`、`/v1/videos`、`/v1/models`
@@ -53,7 +40,7 @@
 | `gemini-video` | Video | 视频生成 |  |  |
 | `gemini-music` | Music | 音乐生成 |  |  |
 | `gemini-canvas` | Canvas | 文档与代码（默认关闭，可在模型页开启） |  |  |
-| `gemini-deep-research` | Deep Research | 研究报告 |  |  |
+| `gemini-deep-research`、`gemini-<模型>-deep-research` | Deep Research | 研究报告（可按账号目录选用底层模型） |  |  |
 | `gemini-guided-learning` | Guided Learning | 引导式学习（默认关闭，可在模型页开启） |  |  |
 
 - **模型目录**：服务启动时读取各账号的 Gemini Web 模型目录与官网工具，运行后以 `/v1/models` 为准；模型 ID 由官网菜单的型号名生成，官网的用途说明作为 `description`，账号收到新模型后自动公开；模型 ID 可带 `models/` 或 `google/` 前缀
@@ -64,8 +51,8 @@
 - **工具模型**：工具 ID 只在账号具备对应官网工具时出现，由该账号的官网默认模型执行
 - **图片**：图片 ID 用于对话生图和 `/v1/images/*`（`n` 支持 1 至 10 张），`size` 与 `imageConfig.aspectRatio` 支持 1:1、9:16、3:4、4:3、16:9、2:3、21:9、1:8、8:1（`gemini-gif` 与 `gemini-video-gif` 动图对齐到官网 16:9 或 9:16）
 - **视频**：视频 ID 的 `imageConfig.aspectRatio` 支持横向 16:9 与竖向 9:16
-- **会话历史**：Task、Deep Research、GIF 动图与视频请求使用普通会话；Deep Research、GIF 与视频的对话保存在账号历史中，`GEMINI_SAVE_HISTORY=false`（默认）时，Task 的会话在生成结束超过一分钟且没有续接后或服务停止时，连同任务记录从账号中删除
-- **Deep Research**：研究计划与进度作为思考内容返回，报告作为正文返回，报告中的引用以各协议的引用字段给出网页来源；一次通常需要十几分钟，客户端请求超时要设得更长
+- **会话历史**：Task、Deep Research、GIF 动图、音乐与视频请求使用普通会话；`GEMINI_SAVE_HISTORY=false`（默认）时，这些请求新建的会话在生成结束超过一分钟且没有续接后或服务停止时自动从账号历史中删除（Task 会话同时删除关联任务记录）
+- **Deep Research**：研究计划与进度作为思考内容返回，报告作为正文返回，报告中的引用以各协议的引用字段给出网页来源；一次通常需要十几分钟，客户端请求超时要设得更长；`/v1beta/interactions` 中的 `deep-research*` 代理映射到 `gemini-deep-research`（网页端没有独立的 Deep Research Max 档位）
 - **配额**：上下文窗口、模型权限和配额由账号的套餐与地区决定，账号用量在管理端账号页查看
 - **token usage**：文本输入、可见输出和思考摘要按 Gemini tokenizer 计算；计数接口中的图片、音频、视频与 PDF 按 Gemini API 计数规则估算
 
@@ -86,7 +73,7 @@
 - 管理端在桌面窗口中打开，窗口使用系统的 WebView2 运行时；关闭窗口后留在托盘，托盘菜单可复制 API 地址、设置开机启动
 - 窗口在独立进程中运行，窗口出错退出时 API 与托盘照常运行，从托盘可重新打开窗口
 - 再次双击 `gemini-web2api.exe` 唤回已运行的窗口
-- 账号在管理端的“导入账号”页从本机 Chrome、Cookie 或远程配对导入
+- 账号在管理端的“导入账号”页从本机 Chrome、指纹浏览器、Cookie 或远程配对导入
 - `.env`、`auth/` 与 `data/` 都在 `gemini-web2api.exe` 所在目录
 
 在 cmd 或 PowerShell 中运行命令时写作 `cmd /c start /wait gemini-web2api.exe <参数>`，命令行等程序结束后返回：
@@ -109,7 +96,7 @@ cmd /c start /wait gemini-web2api.exe setup --email "name@example.com"
 - macOS 应用使用 ad-hoc 签名，首次打开被系统拦截时，在“系统设置 → 隐私与安全性”中点击“仍要打开”，或在终端执行 `xattr -dr com.apple.quarantine Gemini-Web2API.app` 后再打开
 - 桌面版在窗口中打开管理端；macOS 关闭窗口后只留菜单栏图标，Dock 图标随之隐藏，菜单栏图标或再次打开应用唤回窗口；Linux 关闭窗口即退出
 - 托盘与菜单栏菜单可复制 API 地址、设置开机启动，菜单文字随管理端的界面语言切换
-- 账号在管理端的“导入账号”页从本机 Chrome、Cookie 或远程配对导入
+- 账号在管理端的“导入账号”页从本机 Chrome、指纹浏览器、Cookie 或远程配对导入
 - `.env`、`auth/` 与 `data/` 都在上表的数据目录中
 
 ### 手动启动
@@ -152,16 +139,22 @@ Windows 首次使用时，运行交互式配置，从本机 Chrome 选择已登�
 .\gemini-web2api.exe setup --cookie "SAPISID=...; __Secure-1PSID=..."
 ```
 
-Playwright `storage-state.json`、浏览器扩展导出的 Cookie JSON 与 Netscape `cookies.txt` 文件用 `--cookie-file` 导入，也可以直接粘贴到管理端“从 Cookie 导入”：
+Playwright `storage-state.json`、浏览器扩展导出的 Cookie JSON 与 Netscape `cookies.txt` 文件用 `--cookie-file` 导入，也可以在管理端“从 Cookie 导入”中粘贴、选择文件或把文件拖进输入框，开发者工具的 Copy as cURL 命令同样可以直接粘贴：
 
 ```powershell
 .\gemini-web2api.exe setup --cookie-file storage-state.json
 ```
 
-- `--cookie` 与 `--cookie-file` 不带 `--id` 时，按首页邮箱自动生成账号名
+从开启远程调试端口的浏览器（Chromium CDP 或 Firefox WebDriver BiDi，如指纹浏览器）直接导入，只读取 Google 的 Cookie，地址支持 `host:port`、`http(s)://` 或 `ws(s)://`：
+
+```powershell
+.\gemini-web2api.exe setup --cdp 127.0.0.1:9222
+```
+
+- `--cookie`、`--cookie-file` 与 `--cdp` 不带 `--id` 时，按首页邮箱自动生成账号名
 - 包含 `accounts.google.com` 登录 Cookie 的 `storage-state.json` 在初始化时自动补齐 `gemini.google.com` 的 `OSID`
 
-Cookie 来自登录了多个 Google 账号的浏览器时，用 `--authuser` 指定要使用的账号，取值为官网地址 `gemini.google.com/u/N/app` 中的 `N`，默认 0；管理端 Cookie 导入在粘贴后自动列出其中登录的账号：
+Cookie 来自登录了多个 Google 账号的浏览器时，用 `--authuser` 指定要使用的账号，取值为官网地址 `gemini.google.com/u/N/app` 中的 `N`，默认 0；管理端指纹浏览器与 Cookie 导入自动列出其中登录的账号：
 
 ```powershell
 .\gemini-web2api.exe setup --cookie-file cookies.txt --id account-name --authuser 1
@@ -209,6 +202,7 @@ docker compose up -d
 ## 账号与登录状态
 
 - **Chrome 导入**：`setup` 扫描本机 Chrome 账号，并短暂启动独立的临时 Chrome 进程读取 App-Bound 主密钥，现有 Chrome 窗口与 Profile 保持原状；导入时保存浏览器退出后续签所需的 OAuth 续签材料与设备绑定会话参数，账号在登录态失效时自动续签
+- **指纹浏览器导入**：连接开启远程调试端口的 Chromium 或 Firefox 内核浏览器，只读取 Google 的 Cookie；在现有 Cookie 有效期内使用，不具备 OAuth 续签能力，失效后重新导入
 - **Cookie 导入**：在现有 Cookie 有效期内使用，不具备 OAuth 续签能力，失效后重新导入
 - **Cookie 轮换**：服务运行期间每 10 分钟为每个账号轮换一次登录 Cookie，与 Gemini 网页相同；Chrome 导入的账号另在设备绑定 Cookie 到期前用本机设备密钥刷新设备绑定会话。响应中变化的 Cookie 写回 `auth/<账号>/storage-state.json`，重启后直接沿用
 - **Linux 与 macOS**：可以使用已经生成的 `auth` 目录。`storage-state.json` 带 `wrappedBindingKey`（续签材料绑定在原设备上）的账号在现有 Cookie 有效期内使用，可由原 Windows 设备经 `setup --remote` 持续续签；其余 Chrome 导入的账号在任何系统上自动续签
@@ -338,7 +332,7 @@ agy
 POST   /mcp
 ```
 
-MCP 客户端以 Streamable HTTP 连接 `http://127.0.0.1:8007/mcp`，认证方式与 API 相同。工具：`web_search`（Google 搜索后作答并列出来源）、`generate_image`（生成或修改图片）、`generate_music`、`create_video_task` 与 `get_video_status`、`start_deep_research` 与 `get_deep_research`；各工具的 `model` 参数可选模型目录中对应功能的模型。
+MCP 客户端以 Streamable HTTP 连接 `http://127.0.0.1:8007/mcp`，认证方式与 API 相同。工具：`web_search`（Google 搜索后作答并列出来源）、`generate_image`（生成或修改图片）、`generate_music`、`create_video_task` 与 `get_video_status`、`start_deep_research` 与 `get_deep_research`；各工具的 `model` 参数可选模型目录中对应功能的模型；Deep Research 的两个工具在调用带 `progressToken` 时等到报告完成再返回，期间推送进度通知。
 
 ### 服务状态
 
@@ -356,18 +350,19 @@ GET  /readyz
 
 浏览器打开 `http://127.0.0.1:8007/` 进入管理端，页面使用 `/api/*` 接口。
 
-- **接入**：“接入”页列出三种协议的 base URL，并按所选模型给出 Claude Code、Codex、OpenCode、OpenClaw、omp、Magpie、Cherry Studio、SillyTavern 与 curl 的现成配置；“连通测试”用所选 API key 读取模型列表并向所选模型发一条最短的请求，逐条显示结果、耗时与错误原因
-- **导入账号**：粘贴 Cookie 后自动识别其中登录的账号，勾选后导入；导入在服务端后台运行，离开页面后继续，页面显示每个账号的进度与失败原因；已导入的账号重新导入时沿用停用状态，代理一栏留空时沿用原有固定代理
+- **接入**：“接入”页列出三种协议的 base URL，并按所选模型给出 Claude Code、Codex、OpenCode、OpenClaw、omp、Magpie、Cherry Studio、SillyTavern 与 curl 的现成配置，以及可以直接复制给 Claude Code、Codex 等 AI 代理的接入指令；“连通测试”用所选 API key 读取模型列表并向所选模型发一条最短的请求，逐条显示结果、耗时与错误原因
+- **导入账号**：支持从本机 Chrome、开启远程调试端口的指纹浏览器（自动扫描本机端口或手动填写地址，兼容 Chromium CDP 与 Firefox WebDriver BiDi，只读取 Google 的 Cookie）、粘贴 Cookie 或远程配对导入；指纹浏览器与 Cookie 导入自动识别其中登录的账号，勾选后导入；导入在服务端后台运行，离开页面后继续，页面显示每个账号的进度与失败原因；已导入的账号重新导入时沿用停用状态，代理一栏留空时沿用原有固定代理
 - **预热**：“全部账号”页的“预热”对选中的账号与模型各发一条最小生成请求，逐行显示结果、耗时与失败原因，请求计入请求记录；停用的账号也可预热，预热后仍为停用
 - **监听端口**：配置的端口落在 Windows 的系统保留端口段（Hyper-V、WSL2、Docker）时，服务改用其后第一个可用端口，管理端顶部显示实际地址
 - **远程访问**：默认只接受本机访问；设置 `ADMIN_AUTH_ENABLED=true` 与 `ADMIN_PASSWORD`，并让 `LISTEN_ADDR` 监听对外地址后，可从其他设备登录；同一客户端登录连续失败 5 次后，60 秒内它的登录返回 429 并带 `Retry-After`
-- **反向代理**：代理需把浏览器请求的原始 `Host` 头透传给服务，并以 `X-Forwarded-For` 转发客户端地址；本机反向代理转发的客户端地址用于本机访问判定、登录限流与请求记录。也可挂在子路径下，管理端从该子路径打开，客户端的 Base URL 带上同一前缀，nginx 示例：
+- **反向代理**：代理需把浏览器请求的原始 `Host` 头透传给服务，并以 `X-Forwarded-For` 转发客户端地址；本机反向代理转发的客户端地址用于本机访问判定、登录限流与请求记录。也可挂在子路径下，管理端从该子路径打开，客户端的 Base URL 带上同一前缀；代理以 `X-Forwarded-Prefix` 声明子路径后，文件地址、视频下载地址与上传地址带上这段前缀，nginx 示例：
 
   ```nginx
   location /gemini/ {
       proxy_pass http://127.0.0.1:8007/;
       proxy_set_header Host $http_host;
       proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+      proxy_set_header X-Forwarded-Prefix /gemini;
       proxy_buffering off;
   }
   ```
@@ -378,7 +373,7 @@ GET  /readyz
   - `.env` 中取值无效的项按默认值运行并在设置页顶部列出
   - 由进程环境变量或 `--auth`、`--listen` 决定的项在设置页标出来源且不可修改
 - **在线更新**：
-  - “关于”页显示 GitHub 最新发行版本与更新内容，命令行版与桌面版确认后下载当前平台的发行包、校验 SHA-256、替换可执行文件并重启到新版本，更新期间显示下载进度，新版本启动时删除被替换的旧文件
+  - “关于”页显示 GitHub 最新发行版本与更新内容，命令行版与桌面版确认后下载当前平台的发行包、替换可执行文件并重启到新版本，更新期间显示下载进度，新版本启动时删除被替换的旧文件
   - 下载经 `PROXY` 的第一个代理发出，未设置时使用系统代理
   - Docker 部署随镜像更新
 
@@ -408,6 +403,7 @@ OpenAI SDK 的 base URL 使用 `http://127.0.0.1:8007/v1`；Claude 和 Google Ge
 | `FAKE_STREAM` | 流式请求收齐完整结果后再按流式输出 | `false` |
 | `GEMINI_AUTH_STATES` | 认证文件或目录，多个路径用逗号分隔 | `auth` |
 | `LISTEN_ADDR` | 服务监听地址 | `127.0.0.1:8007` |
+| `OPEN_UI` | 命令行版启动后是否用系统浏览器打开管理页（`true` 或 `false`，显式 `--open-ui` 优先） | 未设置（无启动参数时打开） |
 | `PROXY_API_KEY` | 本地 2API 访问密钥，多个 key 用逗号分隔 | 空 |
 | `PROXY` | 代理池，多个代理用逗号分隔 | 空 |
 | `MODEL_MAPPING` | 外部模型名到当前模型 ID 的映射 | 空 |
@@ -428,18 +424,38 @@ OpenAI SDK 的 base URL 使用 `http://127.0.0.1:8007/v1`；Claude 和 Google Ge
 | `API_KEY_ACCOUNTS` | API key 可用的账号，每项 `key:账号\|账号`，多项用逗号分隔 | 空 |
 | `ACCOUNT_ORDER` | `fill-first` 在上下文窗口相同的账号中依次使用的账号 ID，多个用逗号分隔 | 空 |
 | `MODEL_ACCOUNTS` | 模型可用的账号，每项 `模型 ID:账号\|账号`，多项用逗号分隔 | 空 |
-| `FIRST_EVENT_HEDGE` | 首个输出备用请求：`auto`、等待秒数或 `off` | `auto` |
+| `FIRST_EVENT_HEDGE` | 首个输出备用请求：`auto`、等待秒数或 `off` | `off` |
 | `FIRST_EVENT_HEDGE_MODELS` | 发起首个输出备用请求的模型 ID，多个用逗号分隔 | `gemini-4-carbon` |
+| `FIRST_EVENT_TIMEOUT` | 单次尝试从取得账号起等待首个上游事件的最长时间，到时取消并换号：`off` 或正整数秒 | `off` |
+| `MAX_ACCOUNT_SWITCHES` | 上游返回 5xx、断流等非额度错误时一个请求最多换几次账号，`0` 为不换号 | 空（每个可用账号各试一次） |
+| `MAX_QUOTA_SWITCHES` | 同一请求内因额度用尽或频率限制（429）切换账号的次数上限：`off` 不限、`0` 不换号或正整数 | `off` |
+| `ACCOUNT_SWITCH_INTERVAL` | 同一请求内前一个账号失败后，换到下一个账号前从上次失败起等待的最短秒数：`off` 或正整数秒 | `off` |
 
 - `MODEL_MAPPING` 的格式为 `别名:模型 ID`，多项用逗号分隔
 - 启动初始化失败的账号按 `ACCOUNT_COOLDOWN` 间隔重试
 - `ROUTING_STRATEGY` 为 `round-robin` 时从随机位置开始在账号间轮流分配；为 `fill-first` 时优先使用排在前面的空闲账号：先用上下文窗口最大的账号，窗口相同的账号按 `ACCOUNT_ORDER` 的顺序使用，未列出的账号按导入顺序排在后面
 - `API_KEY_ACCOUNTS` 未列出的 key 可用全部账号，列出的 key 只用指定账号且不使用访客会话
 - `MODEL_ACCOUNTS` 未列出的模型可用全部账号，列出的模型只在指定账号中选号，与 `API_KEY_ACCOUNTS` 同时生效；也可在管理端“模型”页的模型详情中勾选
+- `MAX_ACCOUNT_SWITCHES` 不计额度用尽与频率限制（由 `MAX_QUOTA_SWITCHES` 单独控制，默认不限）；换号次数用尽后，首个输出之前的断流与 5xx 仍在同一账号上最多重新生成 3 次
+- `ACCOUNT_SWITCH_INTERVAL` 仅在切换到另一个账号前生效，等待期间客户端断开即结束，同号重新生成不等待
 - `FIRST_EVENT_HEDGE` 在原请求迟迟没有首个输出时用另一个空闲账号发出同一请求，采用先返回的一个；`auto` 按各模型近 24 小时首个输出等待的 p95 发起
+- `FIRST_EVENT_TIMEOUT` 每次尝试从取得账号起独立计时，收到首个内容事件即停止；到时取消本次尝试并换号，计入 `MAX_ACCOUNT_SWITCHES`、不冷却账号，没有可换账号或换号用尽时返回 504；排除 `background: true` 后台请求，与 `FIRST_EVENT_HEDGE` 同开时原请求与备用请求各自计时，建议大于备用请求等待秒数
 
-命令行 `--auth` 和 `--listen` 可以覆盖认证路径与监听地址；`--open-ui` 控制启动后是否在浏览器中打开管理端，不带参数启动时默认打开。
+命令行 `--auth` 和 `--listen` 可以覆盖认证路径与监听地址；`--open-ui` 优先于 `OPEN_UI`，控制启动后是否在浏览器中打开管理端，两者都未设置时不带参数启动默认打开。
 
-## 文档
+## 详细文档
 
-开发与贡献见 [docs/development.md](docs/development.md)，认证、请求载荷和流式解码原理见 [docs/protocol.md](docs/protocol.md)，官网变化后的采集与对齐步骤见 [docs/upstream.md](docs/upstream.md)，日志与请求账本见 [docs/logging.md](docs/logging.md)。
+- [开发与贡献](docs/development.md)
+- [Gemini Web 协议参考](docs/protocol.md)
+- [官网采集与重新对齐](docs/upstream.md)
+- [运行日志与请求账本](docs/logging.md)
+
+## 📈 Star History
+
+<a href="https://star-history.com/#Mag1cFall/Gemini-Web2API&Date">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=Mag1cFall/Gemini-Web2API&type=Date&theme=dark" />
+    <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=Mag1cFall/Gemini-Web2API&type=Date" />
+    <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=Mag1cFall/Gemini-Web2API&type=Date" />
+  </picture>
+</a>

@@ -13,3 +13,20 @@ export function useNow(interval: number) {
   }, [interval])
   return now
 }
+
+// useElapsed 在操作持续超过 1 秒后每秒返回已用秒数，未进行时返回 0
+export function useElapsed(active: boolean) {
+  const [seconds, setSeconds] = useState(0)
+  useEffect(() => {
+    if (!active) return
+    const started = Date.now()
+    const timer = setInterval(() => {
+      setSeconds(Math.floor((Date.now() - started) / 1000))
+    }, 1000)
+    return () => {
+      clearInterval(timer)
+      setSeconds(0)
+    }
+  }, [active])
+  return active ? seconds : 0
+}
