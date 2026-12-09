@@ -117,6 +117,7 @@ jobs:
           retention-days: 7
 
   desktop-windows:
+    if: ${{ !contains(github.ref_name, '-docker.') }}
     needs: [web, version]
     runs-on: ubuntu-24.04
     env:
@@ -166,6 +167,7 @@ jobs:
           retention-days: 7
 
   desktop-macos:
+    if: ${{ !contains(github.ref_name, '-docker.') }}
     needs: [web, version]
     runs-on: macos-15
     env:
@@ -226,6 +228,7 @@ jobs:
           retention-days: 7
 
   desktop-linux:
+    if: ${{ !contains(github.ref_name, '-docker.') }}
     needs: [web, version]
     strategy:
       matrix:
@@ -282,7 +285,7 @@ jobs:
           retention-days: 7
 
   release:
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') && !contains(github.ref_name, '-docker.')
     needs: [checks, headless, desktop-windows, desktop-macos, desktop-linux]
     runs-on: ubuntu-24.04
     permissions:

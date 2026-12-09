@@ -3,13 +3,13 @@ package adapter
 import (
 	"bytes"
 	"cmp"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
-	"time"
 
 	"github.com/Mag1cFall/Gemini-Web2API/internal/balancer"
 	"github.com/Mag1cFall/Gemini-Web2API/internal/claude"
@@ -17,6 +17,9 @@ import (
 	"github.com/Mag1cFall/Gemini-Web2API/internal/logging"
 	"github.com/gin-gonic/gin"
 )
+
+// newClaudeMessageID 不依赖系统时钟，避免并行 Claude 请求共用一条响应记录。
+func newClaudeMessageID() string { return "msg_" + rand.Text() }
 
 // ClaudeMessagesHandler 处理 Anthropic Messages
 func ClaudeMessagesHandler(pool *balancer.AccountPool) gin.HandlerFunc {
@@ -69,7 +72,7 @@ func ClaudeMessagesHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 			return
 		}
 		setUnsupportedParameters(c, unsupportedClaudeParameters(request))
-		responseID := fmt.Sprintf("msg_%d", time.Now().UnixNano())
+		responseID := newClaudeMessageID()
 		if contextResult.compacting {
 			if contextResult.compaction, err = compactClaude(c, pool, &request, responseID, thinkingLevel); err != nil {
 				writeClaudeError(c, upstreamStatus(err), claudeUpstreamType(err), err.Error())
@@ -538,6 +541,7 @@ func claudeToolBridge(request claude.ClaudeRequest) (ToolBridge, error) {
 		}
 		bridge.JSONSchema = format.Schema
 	}
+	bridge.readRequested = claudeReadAction(request, bridge)
 	if bridge.hasTool(bridge.explicitTool()) {
 		return bridge, nil
 	}

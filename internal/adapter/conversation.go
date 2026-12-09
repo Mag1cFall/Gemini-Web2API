@@ -3,6 +3,7 @@ package adapter
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -96,6 +97,22 @@ func (r *conversationRegistry) isLatest(snapshot gemini.ConversationSnapshot) bo
 	defer r.mu.Unlock()
 	latest, ok := r.states[snapshot.CID]
 	return !ok || latest.snapshot.RCID == snapshot.RCID
+}
+
+// rememberWinner 在请求成功后登记最终被采用的回答。显式线性会话名每轮前移，历史键和前序响应 ID 仍指向原快照。
+func (r *conversationRegistry) rememberWinner(pool *balancer.AccountPool, result generationResult, accountID, alias string) {
+	if result.ConversationID == "" { // 续接关闭、访客或上游未给会话 ID
+		return
+	}
+	keys := []string{result.ResponseID, result.ConversationID}
+	if alias != "" {
+		keys = append(keys, alias)
+	}
+	usage := result.Accumulator.Usage
+	r.put(gemini.NewConversationStateFrom(result.Accumulator.Session), accountID, usage.PromptTokens+usage.CompletionTokens+1, keys...)
+	for _, key := range keys {
+		pool.BindSession(key, accountID)
+	}
 }
 
 func (r *conversationRegistry) put(state *gemini.ConversationState, accountID string, contextTokens int, keys ...string) {
@@ -398,6 +415,29 @@ func continuationInputError(fields ...string) error {
 	return nil
 }
 
+// 使用内部命名空间，避免同名的可变别名覆盖不可变的响应快照。
+const sessionAliasPrefix = "\x1falias:"
+
+// resolveAlias 返回本次读取的键与成功后更新的别名。旧版本的裸键只作为迁移起点；真实 CID 始终读写其原键。
+func (r *conversationRegistry) resolveAlias(key string) (lookup, alias string) {
+	raw, isAlias := strings.CutPrefix(key, sessionAliasPrefix)
+	if !isAlias {
+		return key, ""
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	now := time.Now()
+	if old, ok := r.states[raw]; ok && now.Before(old.expiresAt) && !strings.HasPrefix(raw, sessionAliasPrefix) {
+		if old.snapshot.CID == raw {
+			return raw, ""
+		}
+		if current, ok := r.states[key]; !ok || !now.Before(current.expiresAt) {
+			return raw, key
+		}
+	}
+	return key, key
+}
+
 // conversationKey 返回请求续接的网页会话键，续接官网会话开关关闭时为空
 func conversationKey(previousResponseID string, conversationID string, headerValue string) string {
 	if !continueSession.Load() {
@@ -407,7 +447,10 @@ func conversationKey(previousResponseID string, conversationID string, headerVal
 		return previousResponseID
 	}
 	if conversationID != "" {
-		return conversationID
+		return sessionAliasPrefix + conversationID
 	}
-	return headerValue
+	if headerValue != "" {
+		return sessionAliasPrefix + headerValue
+	}
+	return ""
 }

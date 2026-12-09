@@ -64,11 +64,15 @@ func (e *accountContextError) Unwrap() error { return e.err }
 type outputMismatchError struct {
 	err        *gemini.ProtocolError
 	validation bool
-	correction bool
+	correction toolCorrectionKind
 }
 
 // correctableKey 是请求上下文中报告本次回答能否作废并带纠正说明重新生成的函数
 type correctableKey struct{}
+
+func canCorrectBeforeOutput(visible bool, regenerated int, key string, newSession, rebuildable bool) bool {
+	return !visible && regenerated < regenerations && (key == "" || newSession || rebuildable)
+}
 
 // toolOpeningHoldBytes 是带工具的回答开头扣住正文的字节数，期间没有出现声称或拒答的谓语才开始实时输出
 const toolOpeningHoldBytes = 600
@@ -399,6 +403,10 @@ func runGenerationAttempts(
 		}
 	}
 	defer releaseSession()
+	var alias string
+	if policy == sessionCreate {
+		sessionKey, alias = conversations.resolveAlias(sessionKey)
+	}
 	newSession := policy == sessionCreate || sessionKey == ""
 	if policy == sessionCreate && sessionKey != "" {
 		_, _, _, exists := conversations.get(sessionKey)
@@ -412,7 +420,7 @@ func runGenerationAttempts(
 	regenerated, regenerating := 0, false
 	// 声称工具不可用的回答只在首个可见输出前、还能在新会话重新生成时作废
 	ctx = context.WithValue(ctx, correctableKey{}, func() bool {
-		return !visibleOutput() && regenerated < regenerations && (sessionKey == "" || newSession || rebuildable)
+		return canCorrectBeforeOutput(visibleOutput(), regenerated, sessionKey, newSession, rebuildable)
 	})
 	availableAccounts := pool.Size()
 	if availableAccounts == 0 {
@@ -484,6 +492,9 @@ func runGenerationAttempts(
 		if err != nil {
 			return generationResult{}, accountID, err
 		}
+		if client == nil && bridge.correction == correctReadPromise {
+			return generationResult{}, lastAccountID, lastErr
+		}
 		if client == nil && regenerating {
 			regenerating = false
 			clear(excludedAccountIDs)
@@ -523,7 +534,7 @@ func runGenerationAttempts(
 			return runGenerationWithClient(ctx, pool, client, accountID, attemptSessionKey, attemptNewSession, requestedModel, responseID, media, thinkingLevel, bridge, prepare, emit)
 		}
 		var target *hedgeTarget
-		if delay, ok := hedgeDelay(requestedModel); ok && (newSession || rebuildable) {
+		if delay, ok := hedgeDelay(requestedModel); ok && bridge.correction != correctReadPromise && (newSession || rebuildable) {
 			hedgeSessionKey := ""
 			if newSession {
 				hedgeSessionKey = sessionKey
@@ -535,6 +546,7 @@ func runGenerationAttempts(
 		result, winnerID, err := raceFirstEvent(ctx, pool, requestedModel, client, accountID, releaseRequest, run, onEvent, target)
 		accountID = winnerID
 		if err == nil {
+			conversations.rememberWinner(pool, result, accountID, alias)
 			result.Model = cmp.Or(result.Model, requestedModel)
 			if projection != nil {
 				projection.keepSentText(result.Accumulator.candidate(0))
@@ -553,8 +565,19 @@ func runGenerationAttempts(
 			return generationResult{}, accountID, err
 		}
 		var mismatch *outputMismatchError
-		if errors.As(err, &mismatch) && mismatch.correction {
-			bridge.Corrected = true
+		if bridge.correction == correctReadPromise { // never loop a failed repair
+			return generationResult{}, accountID, err
+		}
+		if errors.As(err, &mismatch) && mismatch.correction != noToolCorrection {
+			bridge.correction = mismatch.correction
+			if mismatch.correction == correctReadPromise {
+				// No visible output or tool execution. Rebuild from the caller's full input on the same account.
+				trace.AttemptFailed(accountID, upstreamStatus(err), err)
+				pinned, sessionKey, newSession = accountID, "", true
+				regenerated++
+				regenerating, retryPending = true, true
+				continue
+			}
 		}
 		if errors.Is(err, gemini.ErrConversationLost) && rebuildable && !newSession && !visibleOutput() {
 			trace.AttemptFailed(accountID, upstreamStatus(err), err)
@@ -777,7 +800,7 @@ func runGenerationWithClient(
 		}
 		return generationResult{}, &gemini.ProtocolError{HTTPStatus: 400, Message: err.Error()}
 	}
-	if bridge.Corrected {
+	if bridge.correction != noToolCorrection {
 		prompt = correctedPrompt(prompt, bridge.toolCorrection())
 	}
 	promptTokens := contextTokens + tokencount.Content(prompt) + mediaTokens(files)
@@ -959,8 +982,15 @@ func runGenerationWithClient(
 			return generationResult{}, &outputMismatchError{err: &gemini.ProtocolError{HTTPStatus: 502, Message: err.Error(), Retryable: true}, validation: len(bridge.Definitions) == 0}
 		}
 		correctable, _ := ctx.Value(correctableKey{}).(func() bool)
-		if len(bridge.Definitions) > 0 && len(calls) == 0 && !strings.EqualFold(strings.TrimSpace(bridge.Choice), "none") && correctable != nil && correctable() && misreportsTools(primary.Text) {
-			return generationResult{}, &outputMismatchError{err: &gemini.ProtocolError{HTTPStatus: 502, Message: "回答声称工具调用次数用尽或无法使用工具", Retryable: true}, correction: true}
+		if correctable != nil && correctable() && ctx.Err() == nil {
+			switch kind := bridge.missingToolCorrection(primary.Text, calls); kind {
+			case correctToolRefusal:
+				return generationResult{}, &outputMismatchError{err: &gemini.ProtocolError{HTTPStatus: 502, Message: "回答声称工具调用次数用尽或无法使用工具", Retryable: true}, correction: kind}
+			case correctReadPromise:
+				if (cutter == nil || cutter.matched == "") && len(primary.Codes)+len(primary.Media)+len(primary.Citations) == 0 {
+					return generationResult{}, &outputMismatchError{err: &gemini.ProtocolError{HTTPStatus: 502, Message: "模型只承诺读取文件，未发出工具调用", Retryable: true}, correction: kind}
+				}
+			}
 		}
 		if err != nil {
 			return generationResult{}, &outputMismatchError{err: &gemini.ProtocolError{HTTPStatus: 502, Message: err.Error(), Retryable: true}}
@@ -969,7 +999,6 @@ func runGenerationWithClient(
 	if accumulator.Usage == nil {
 		accumulator.Usage = estimatedUsage(accumulator, promptTokens)
 	}
-	nextContextTokens := accumulator.Usage.PromptTokens + accumulator.Usage.CompletionTokens + 1
 
 	if conversation == nil && accumulator.Session.CID != "" {
 		session := accumulator.Session
@@ -977,25 +1006,10 @@ func runGenerationWithClient(
 		conversation = gemini.NewConversationStateFrom(session)
 	}
 	if conversation != nil {
-		snapshot := conversation.Snapshot()
 		if accumulator.Session.CID != "" {
 			conversation.Update(accumulator.Session)
-			snapshot = conversation.Snapshot()
 		}
-		if continueSession.Load() && !client.Guest() {
-			keys := []string{responseID, snapshot.CID}
-			remember := allowNewSession && sessionKey != "" && !isHistoryKey(sessionKey)
-			if remember {
-				keys = append(keys, sessionKey)
-			}
-			conversations.put(conversation, accountID, nextContextTokens, keys...)
-			pool.BindSession(responseID, accountID)
-			pool.BindSession(snapshot.CID, accountID)
-			if remember {
-				pool.BindSession(sessionKey, accountID)
-			}
-		}
-		accumulator.Session = snapshot
+		accumulator.Session = conversation.Snapshot()
 	}
 
 	providerModel := actualProviderModel(client, model, accumulator.Metadata)

@@ -717,6 +717,9 @@ func ResponsesInputTokensHandler(pool *balancer.AccountPool, store *requestdb.St
 		}
 		contextTokens, continuation := 0, false
 		if key := conversationKey(request.PreviousResponseID, conversationID, c.GetHeader("X-Conversation-ID")); key != "" {
+			if request.PreviousResponseID == "" {
+				key, _ = conversations.resolveAlias(key)
+			}
 			if _, _, tokens, ok := conversations.get(key); ok {
 				contextTokens, continuation = tokens, true
 			} else if request.PreviousResponseID != "" {
