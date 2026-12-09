@@ -65,9 +65,13 @@ var videoRefusalPhrases = []string{
 const maxVideoResetHorizon = 7*24*time.Hour + time.Hour
 
 var (
-	videoResetRelativePattern = regexp.MustCompile(`(?i)\bin\s+(\d+)\s*(seconds?|secs?|minutes?|mins?|hours?|hrs?)\b`)
-	videoResetMonthDayPattern = regexp.MustCompile(`(?i)\b(?:on\s+)?(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+(\d{1,2})(?:,\s*|\s+at\s+)(\d{1,2}:\d{2}\s*(?:AM|PM))\b`)
-	videoResetClockPattern    = regexp.MustCompile(`(?i)\b(?:at|until)\s+(\d{1,2}:\d{2}\s*(?:AM|PM))\b`)
+	videoResetRelativePattern   = regexp.MustCompile(`(?i)\bin\s+(\d+)\s*(seconds?|secs?|minutes?|mins?|hours?|hrs?)\b`)
+	videoResetMonthDayPattern   = regexp.MustCompile(`(?i)\b(?:on\s+)?(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?\s+(\d{1,2})(?:,\s*|\s+at\s+|\s+)(\d{1,2}:\d{2})(?:\s*(AM|PM)\b|(?:[^0-9A-Za-z:]|$))`)
+	videoResetDayMonthPattern   = regexp.MustCompile(`(?i)\b(?:on\s+)?(\d{1,2})\s+(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?(?:,\s*|\s+at\s+|\s+)(\d{1,2}:\d{2})(?:\s*(AM|PM)\b|(?:[^0-9A-Za-z:]|$))`)
+	videoResetViDayMonthPattern = regexp.MustCompile(`(?i)(?:^|[\s,(:])(?:(?:on|vào|ngày)\s+)?(\d{1,2})\s+(?:thg|tháng)\.?\s*(\d{1,2})(?:,?\s*(?:at|lúc)\s+|,\s*|\s+)(\d{1,2}:\d{2})(?:\s*(AM|PM)\b|(?:[^0-9A-Za-z:]|$))`)
+	videoResetViTimeDayPattern  = regexp.MustCompile(`(?i)(?:^|[\s,(:])(?:(?:vào|lúc|at)\s+)?(\d{1,2}:\d{2})(?:\s*(AM|PM)\b)?(?:,?\s*ngày\s+|,\s*|\s+)(\d{1,2})\s+(?:thg|tháng)\.?\s*(\d{1,2})(?:[^0-9]|$)`)
+	videoResetCJKMonthPattern   = regexp.MustCompile(`(?i)(\d{1,2})月(\d{1,2})日\s*(上午|下午)?\s*(\d{1,2}:\d{2})(?:\s*(AM|PM)\b)?`)
+	videoResetClockPattern      = regexp.MustCompile(`(?i)(?:^|[\s,(:])(?:at|until|lúc|vào|đến)\s+(\d{1,2}:\d{2})(?:\s*(AM|PM)\b|(?:[^0-9A-Za-z:]|$))`)
 )
 
 // isVideoQuotaText 判断视频请求的文字回复是否属于额度用尽或限流拒答
@@ -115,21 +119,15 @@ func parseVideoResetTime(now time.Time, texts ...string) time.Time {
 				}
 			}
 		}
-		if match := videoResetMonthDayPattern.FindStringSubmatch(text); match != nil {
-			month := strings.ToUpper(match[1][:1]) + strings.ToLower(match[1][1:3])
-			stamp := fmt.Sprintf("%d %s %s %s", now.Year(), month, match[2], normalizeMeridiemClock(match[3]))
-			if parsed, err := time.ParseInLocation("2006 Jan 2 3:04 PM", stamp, now.Location()); err == nil {
-				if !parsed.After(now) && now.Month() == time.December && parsed.Month() == time.January {
-					parsed = parsed.AddDate(1, 0, 0)
-				}
-				if validVideoReset(now, parsed) {
-					return parsed
-				}
+		if parsed, matched := parseExplicitDateReset(now, text); matched {
+			if !parsed.IsZero() {
+				return parsed
 			}
+			continue
 		}
 		if match := videoResetClockPattern.FindStringSubmatch(text); match != nil {
-			stamp := fmt.Sprintf("%s %s", now.Format("2006-01-02"), normalizeMeridiemClock(match[1]))
-			if parsed, err := time.ParseInLocation("2006-01-02 3:04 PM", stamp, now.Location()); err == nil {
+			if hour, min, ok := parseResetClock(match[1], match[2]); ok {
+				parsed := time.Date(now.Year(), now.Month(), now.Day(), hour, min, 0, 0, now.Location())
 				if !parsed.After(now) {
 					parsed = parsed.AddDate(0, 0, 1)
 				}
@@ -142,12 +140,141 @@ func parseVideoResetTime(now time.Time, texts ...string) time.Time {
 	return time.Time{}
 }
 
-// normalizeMeridiemClock 把 12 小时制时间字符串规范为 "3:04 PM" 形式
-func normalizeMeridiemClock(raw string) string {
-	cleaned := strings.ToUpper(strings.TrimSpace(raw))
-	suffix := cleaned[len(cleaned)-2:]
-	clock := strings.TrimSpace(cleaned[:len(cleaned)-2])
-	return clock + " " + suffix
+// parseExplicitDateReset 解析带明确月日的重置时刻，matched 为 true 表示文本已含明确日期，避免回退为无日期时钟误推到次日
+func parseExplicitDateReset(now time.Time, text string) (time.Time, bool) {
+	if match := videoResetMonthDayPattern.FindStringSubmatch(text); match != nil {
+		if month, ok := parseEnglishMonth(match[1]); ok {
+			return resolveMonthDayReset(now, month, match[2], match[3], match[4]), true
+		}
+	}
+	if match := videoResetDayMonthPattern.FindStringSubmatch(text); match != nil {
+		if month, ok := parseEnglishMonth(match[2]); ok {
+			return resolveMonthDayReset(now, month, match[1], match[3], match[4]), true
+		}
+	}
+	if match := videoResetViDayMonthPattern.FindStringSubmatch(text); match != nil {
+		if month, err := strconv.Atoi(match[2]); err == nil && month >= 1 && month <= 12 {
+			return resolveMonthDayReset(now, time.Month(month), match[1], match[3], match[4]), true
+		}
+	}
+	if match := videoResetViTimeDayPattern.FindStringSubmatch(text); match != nil {
+		if month, err := strconv.Atoi(match[4]); err == nil && month >= 1 && month <= 12 {
+			return resolveMonthDayReset(now, time.Month(month), match[3], match[1], match[2]), true
+		}
+	}
+	if match := videoResetCJKMonthPattern.FindStringSubmatch(text); match != nil {
+		if month, err := strconv.Atoi(match[1]); err == nil && month >= 1 && month <= 12 {
+			meridiem := match[5]
+			if meridiem == "" {
+				meridiem = match[3]
+			}
+			return resolveMonthDayReset(now, time.Month(month), match[2], match[4], meridiem), true
+		}
+	}
+	return time.Time{}, false
+}
+
+// parseEnglishMonth 把英文月份简称转换为 time.Month
+func parseEnglishMonth(raw string) (time.Month, bool) {
+	if len(raw) < 3 {
+		return 0, false
+	}
+	switch strings.ToLower(raw[:3]) {
+	case "jan":
+		return time.January, true
+	case "feb":
+		return time.February, true
+	case "mar":
+		return time.March, true
+	case "apr":
+		return time.April, true
+	case "may":
+		return time.May, true
+	case "jun":
+		return time.June, true
+	case "jul":
+		return time.July, true
+	case "aug":
+		return time.August, true
+	case "sep":
+		return time.September, true
+	case "oct":
+		return time.October, true
+	case "nov":
+		return time.November, true
+	case "dec":
+		return time.December, true
+	}
+	return 0, false
+}
+
+// parseResetClock 解析 12 小时制或 24 小时制时钟为 (hour, minute)
+func parseResetClock(rawClock, meridiem string) (int, int, bool) {
+	parts := strings.Split(strings.TrimSpace(rawClock), ":")
+	if len(parts) != 2 {
+		return 0, 0, false
+	}
+	hour, errH := strconv.Atoi(parts[0])
+	min, errM := strconv.Atoi(parts[1])
+	if errH != nil || errM != nil || min < 0 || min > 59 {
+		return 0, 0, false
+	}
+	switch strings.ToUpper(strings.TrimSpace(meridiem)) {
+	case "":
+		if hour < 0 || hour > 23 {
+			return 0, 0, false
+		}
+		return hour, min, true
+	case "AM", "上午":
+		if hour < 1 || hour > 12 {
+			if meridiem == "上午" && hour == 0 {
+				return 0, min, true
+			}
+			return 0, 0, false
+		}
+		if hour == 12 {
+			hour = 0
+		}
+		return hour, min, true
+	case "PM", "下午":
+		if hour >= 1 && hour <= 11 {
+			return hour + 12, min, true
+		}
+		if hour == 12 {
+			return 12, min, true
+		}
+		if meridiem == "下午" && hour >= 13 && hour <= 23 {
+			return hour, min, true
+		}
+		return 0, 0, false
+	}
+	return 0, 0, false
+}
+
+// resolveMonthDayReset 组合月日与时钟并处理跨年，超出合理未来窗口时返回零值
+func resolveMonthDayReset(now time.Time, month time.Month, rawDay, rawClock, meridiem string) time.Time {
+	day, err := strconv.Atoi(rawDay)
+	if err != nil || day < 1 || day > 31 {
+		return time.Time{}
+	}
+	hour, min, ok := parseResetClock(rawClock, meridiem)
+	if !ok {
+		return time.Time{}
+	}
+	parsed := time.Date(now.Year(), month, day, hour, min, 0, 0, now.Location())
+	if parsed.Month() != month || parsed.Day() != day {
+		return time.Time{}
+	}
+	if !parsed.After(now) && now.Month() == time.December && month == time.January {
+		next := time.Date(now.Year()+1, month, day, hour, min, 0, 0, now.Location())
+		if next.Month() == month && next.Day() == day {
+			parsed = next
+		}
+	}
+	if validVideoReset(now, parsed) {
+		return parsed
+	}
+	return time.Time{}
 }
 
 // validVideoReset 判断候选重置时刻是否位于未来合理窗口内

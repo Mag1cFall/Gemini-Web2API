@@ -817,9 +817,12 @@ func failureScope(err error) (bool, string) {
 	return false, "upstream_error"
 }
 
-// usageReset 返回用量上限与模型降级对应的冷却截止时刻：视频额度错误优先使用回答给出的重置时刻，其余用量上限与模型降级取官网已用满窗口的重置时刻
+// usageReset 返回用量上限与模型降级对应的冷却截止时刻：优先使用上游回答给出的重置时刻，其余取官网已用满窗口的重置时刻
 func usageReset(client *gemini.Client, err error) time.Time {
 	if reset := gemini.VideoQuotaReset(err); reset.After(time.Now()) {
+		return reset
+	}
+	if reset := gemini.ModelMismatchReset(err); reset.After(time.Now()) {
 		return reset
 	}
 	var protocolErr *gemini.ProtocolError

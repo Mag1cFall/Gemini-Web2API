@@ -50,3 +50,29 @@ func TestCooldownRules(t *testing.T) {
 		t.Fatalf("成功后 1060 冷却 %v，应复位为 2m0s", got)
 	}
 }
+
+func TestModelMismatchCooldownUsesNoticeReset(t *testing.T) {
+	pool := NewAccountPool(2*time.Minute, time.Minute)
+	pool.Register("acct", AccountInfo{}, false)
+	pool.MarkReady("acct")
+
+	resetAt := time.Now().Add(2 * time.Hour).Round(time.Second)
+	err := &gemini.ProtocolError{
+		HTTPStatus: 429,
+		Code:       429,
+		Retryable:  true,
+		Cause:      &gemini.ModelMismatchError{ResetAt: resetAt},
+	}
+	pool.ReportFailure("acct", "target-model", err)
+
+	mc := pool.entry("acct").ModelCooldowns["target-model"]
+	if mc.reason != "model_mismatch" {
+		t.Fatalf("cooldown reason = %q, want model_mismatch", mc.reason)
+	}
+	if !mc.until.Equal(resetAt) {
+		t.Fatalf("model cooldown until = %v, want %v", mc.until, resetAt)
+	}
+	if !pool.entry("acct").Cooldown.until.IsZero() {
+		t.Fatalf("expected account-level cooldown to remain zero, got %v", pool.entry("acct").Cooldown.until)
+	}
+}
