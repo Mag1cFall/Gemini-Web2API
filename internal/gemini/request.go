@@ -70,10 +70,13 @@ type GenerateRequest struct {
 	ModelMode     int
 	ThinkingLevel ThinkingLevel
 	Feature       Feature
+	FormatOption  int
 	// Gem 为在 Gem 中对话时的 Gem ID
 	Gem string
 	// AspectRatio 为生成媒体请求的宽高比，例如 16:9 或 1536x1024，空值使用官网默认
 	AspectRatio string
+	// ImageCount 为 Create image 一次生成的张数，取值 1 至 10，0 表示未指定
+	ImageCount int
 	// tools 为工具选中的选项，工具没有选项组时为 nil
 	tools *toolChoice
 	// researchConfirm 表示本轮确认 Deep Research 计划

@@ -48,6 +48,8 @@ Convert Google Gemini Web into OpenAI, Claude, and Gemini compatible APIs.
 | `gemini-4-hydrogen-task`, `gemini-4-carbon-task`, `gemini-4-neon-task` | Task | Tasks performed on your behalf |  |  |
 | `gemini-default` | Default | Each account's official default model |  |  |
 | `gemini-3.1-flash-image` | Nano Banana 2 | Image generation and editing |  |  |
+| `gemini-gif` | GIF | Animated GIF generation and editing (Create image) |  |  |
+| `gemini-video-gif` | Video GIF | Animated GIF generation (Create video) |  |  |
 | `gemini-video` | Video | Video generation |  |  |
 | `gemini-music` | Music | Music generation |  |  |
 | `gemini-canvas` | Canvas | Documents and code (hidden by default; toggle on Models page) |  |  |
@@ -60,9 +62,9 @@ Convert Google Gemini Web into OpenAI, Claude, and Gemini compatible APIs.
 - **Subscription tiers**: a model that only a higher subscription tier offers returns 403 with the required tier and the current accounts' tiers
 - **Catalog fields**: `available_account_count` is the number of usable accounts, `default` marks the default model, and `thinking_levels` lists the available thinking levels
 - **Tool models**: tool IDs appear only for accounts that have the corresponding official tool and run on that account's official default model
-- **Images**: the image ID works with conversational image requests and `/v1/images/*`; `size` and `imageConfig.aspectRatio` support 1:1, 9:16, 3:4, 4:3, 16:9, 2:3, 21:9, 1:8, and 8:1
+- **Images**: the image IDs work with conversational image requests and `/v1/images/*` (`n` up to 10); `size` and `imageConfig.aspectRatio` support 1:1, 9:16, 3:4, 4:3, 16:9, 2:3, 21:9, 1:8, and 8:1 (`gemini-gif` and `gemini-video-gif` snap to 16:9 or 9:16)
 - **Video**: for video IDs, `imageConfig.aspectRatio` supports landscape 16:9 and portrait 9:16
-- **Chat history**: Task, Deep Research, and video requests use saved chats; Deep Research and video chats remain in the account history, and with `GEMINI_SAVE_HISTORY=false` (the default) a Task chat is deleted from the account together with its task record once generation has ended for over a minute without a follow-up, or when the service stops
+- **Chat history**: Task, Deep Research, animated GIF, and video requests use saved chats; Deep Research, animated GIF, and video chats remain in the account history, and with `GEMINI_SAVE_HISTORY=false` (the default) a Task chat is deleted from the account together with its task record once generation has ended for over a minute without a follow-up, or when the service stops
 - **Deep Research**: the research plan and progress are returned as reasoning and the report as text, with the report's citations returned as web sources in each protocol's citation fields; a run usually takes over ten minutes, so set the client request timeout longer than that
 - **Quotas**: context windows, model access, and quotas depend on the account's plan and region; account usage is shown on the admin Accounts page
 - **Token usage**: text input, visible output, and reasoning summaries are counted with a local Gemini tokenizer; the token counting endpoints estimate images, audio, video, and PDFs with the Gemini API counting rules

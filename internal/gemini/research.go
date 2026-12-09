@@ -128,7 +128,7 @@ func (c *Client) awaitTurn(ctx context.Context, state *ConversationState, decode
 		}()
 	}
 	session := state.Snapshot()
-	request, err := json.Marshal([]any{session.CID, 10, nil, 1, []any{0}, []any{4}, nil, 1})
+	request, err := json.Marshal([]any{session.CID, 10, nil, 1, []any{0}, []any{4, 12}, nil, 1})
 	if err != nil {
 		return err
 	}

@@ -22,7 +22,30 @@ func buildGeneratePayload(request GenerateRequest, language string, preferences 
 		if request.tools != nil && request.tools.durationOrder > 0 {
 			duration = request.tools.durationOrder
 		}
-		message = append(message, nil, nil, []any{nil, nil, nil, nil, nil, nil, []any{[]any{nil, nil, duration, orientation}}})
+		if request.FormatOption == 66 {
+			videoOpt := []any{nil, nil, nil, orientation, 1}
+			mediaBox := []any{videoOpt, nil, nil, nil, nil, nil, nil, nil, nil, nil, 3}
+			message = append(message, nil, nil, []any{nil, nil, nil, nil, nil, nil, mediaBox})
+		} else {
+			message = append(message, nil, nil, []any{nil, nil, nil, nil, nil, nil, []any{[]any{nil, nil, duration, orientation}}})
+		}
+	case request.Feature == FeatureImage && (request.FormatOption == 64 || request.tools != nil && request.tools.count > 0):
+		var ratio, format, count any
+		if request.tools != nil && request.tools.aspectRatio != "" {
+			ratio = request.tools.aspectRatio
+		}
+		if request.FormatOption == 64 {
+			format = 1
+		}
+		if request.tools != nil && request.tools.count > 0 {
+			count = request.tools.count
+		}
+		imageOpt := []any{nil, ratio, format}
+		if count != nil {
+			imageOpt = append(imageOpt, count)
+		}
+		mediaBox := []any{nil, imageOpt, nil, nil, nil, nil, nil, nil, nil, nil, 3}
+		message = append(message, nil, nil, []any{nil, nil, nil, nil, nil, nil, mediaBox})
 	case request.Feature == FeatureDeepResearch:
 		message = append(message, nil, nil, []any{nil, nil, nil, nil, nil, nil, []any{}})
 	case request.tools != nil && request.tools.aspectRatio != "":
@@ -81,7 +104,7 @@ func buildGeneratePayload(request GenerateRequest, language string, preferences 
 	inner[61] = []any{}
 	if request.personalIntelligence {
 		inner[67] = 1
-		if temporaryChat {
+		if temporaryChat || request.FormatOption != 0 || request.tools != nil && request.tools.count > 0 {
 			inner[67] = 0
 		}
 	}

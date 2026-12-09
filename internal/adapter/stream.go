@@ -27,6 +27,8 @@ type generationMedia struct {
 	requireImage bool
 	// aspectRatio 为生成媒体的宽高比
 	aspectRatio string
+	// imageCount 为 Create image 一次生成的张数
+	imageCount int
 }
 
 type generationResult struct {
@@ -815,6 +817,7 @@ func runGenerationWithClient(
 		ThinkingLevel: thinkingLevel,
 		Feature:       feature,
 		AspectRatio:   media.aspectRatio,
+		ImageCount:    media.imageCount,
 		Files:         files,
 		Conversation:  conversation,
 		Branch:        branch,

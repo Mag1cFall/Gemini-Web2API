@@ -47,6 +47,9 @@ var videoQuotaPhrases = []string{
 	"too many requests",
 	"try again later",
 	"try again in",
+	"at full capacity",
+	"达到容量上限",
+	"已達容量上限",
 }
 
 // videoRefusalPhrases 是官网拒绝生成视频但未给出固定失败文字时的拒答短语（小写匹配）

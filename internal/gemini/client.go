@@ -422,10 +422,13 @@ func (c *Client) stream(ctx context.Context, request GenerateRequest, emit func(
 	if model.Feature != 0 {
 		request.Feature = model.Feature
 	}
+	if model.FormatOption != 0 {
+		request.FormatOption = model.FormatOption
+	}
 	request.Gem = model.Gem
-	request.tools = bootstrap.Catalog.toolSelection(request.Feature, request.AspectRatio)
+	request.tools = bootstrap.Catalog.toolSelectionWith(request.Feature, request.AspectRatio, request.FormatOption, request.ImageCount)
 	request.personalIntelligence = bootstrap.Catalog.personalIntelligence
-	temporaryChat := c.TemporaryChats() && !request.Feature.savedChatOnly() && !request.ClientTools
+	temporaryChat := c.TemporaryChats() && !request.Feature.savedChatOnly() && request.FormatOption == 0 && !request.ClientTools
 	if request.Conversation.Snapshot().Saved {
 		temporaryChat = false
 	}

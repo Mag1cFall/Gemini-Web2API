@@ -160,8 +160,8 @@ func handleImageRequest(c *gin.Context, pool *balancer.AccountPool, request Imag
 	if request.N == 0 {
 		request.N = 1
 	}
-	if request.N < 1 || request.N > 4 {
-		writeOpenAIError(c, http.StatusBadRequest, "invalid_request", "n must be between 1 and 4")
+	if request.N < 1 || request.N > 10 {
+		writeOpenAIError(c, http.StatusBadRequest, "invalid_request", "n must be between 1 and 10")
 		return
 	}
 	if request.ResponseFormat == "" {
@@ -171,7 +171,11 @@ func handleImageRequest(c *gin.Context, pool *balancer.AccountPool, request Imag
 		writeOpenAIError(c, http.StatusBadRequest, "invalid_request", "response_format must be b64_json or url")
 		return
 	}
-	setUnsupportedParameters(c, nonEmptyImageParameters(request))
+	isGIF := false
+	if resolved, ok := findModel(pool, request.Model); ok && resolved.FormatOption != 0 {
+		isGIF = true
+	}
+	setUnsupportedParameters(c, nonEmptyImageParameters(request, isGIF))
 
 	if !request.Stream {
 		defer startNonstreamKeepalive(c)()
@@ -179,9 +183,14 @@ func handleImageRequest(c *gin.Context, pool *balancer.AccountPool, request Imag
 	prompt := request.Prompt
 	images := make([][]byte, 0, request.N)
 	for index := 0; index < request.N && len(images) < request.N; index++ {
+		remaining := request.N - len(images)
+		imageCount := 0
+		if !isGIF {
+			imageCount = remaining
+		}
 		responseID := fmt.Sprintf("img_%d_%d", time.Now().UnixNano(), index)
 		result, accountID, err := runGeneration(
-			c.Request.Context(), pool, "", sessionContinue, request.Model, responseID, generationMedia{requireImage: true, aspectRatio: aspectRatio}, gemini.ThinkingLow, ToolBridge{},
+			c.Request.Context(), pool, "", sessionContinue, request.Model, responseID, generationMedia{requireImage: true, aspectRatio: aspectRatio, imageCount: imageCount}, gemini.ThinkingLow, ToolBridge{},
 			func(*gemini.Client, bool) (string, []gemini.FileData, error) {
 				files := make([]gemini.FileData, 0, len(inputs))
 				for _, input := range inputs {
@@ -303,7 +312,7 @@ func defaultImageModel(pool *balancer.AccountPool) string {
 	return ""
 }
 
-func nonEmptyImageParameters(request ImageGenerationRequest) []string {
+func nonEmptyImageParameters(request ImageGenerationRequest, isGIF bool) []string {
 	var result []string
 	if request.Quality != "" {
 		result = append(result, "quality")
@@ -314,7 +323,7 @@ func nonEmptyImageParameters(request ImageGenerationRequest) []string {
 	if request.PartialImages != nil {
 		result = append(result, "partial_images")
 	}
-	if request.OutputFormat != "" {
+	if request.OutputFormat != "" && !(isGIF && strings.EqualFold(strings.TrimSpace(request.OutputFormat), "gif")) {
 		result = append(result, "output_format")
 	}
 	if request.OutputCompression != nil {

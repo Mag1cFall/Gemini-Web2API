@@ -48,6 +48,8 @@
 | `gemini-4-hydrogen-task`、`gemini-4-carbon-task`、`gemini-4-neon-task` | Task | 代为执行任务 |  |  |
 | `gemini-default` | Default | 各账号的官方默认模型 |  |  |
 | `gemini-3.1-flash-image` | Nano Banana 2 | 图片生成与编辑 |  |  |
+| `gemini-gif` | GIF | 动图生成与编辑（Create image） |  |  |
+| `gemini-video-gif` | Video GIF | 动图生成（Create video） |  |  |
 | `gemini-video` | Video | 视频生成 |  |  |
 | `gemini-music` | Music | 音乐生成 |  |  |
 | `gemini-canvas` | Canvas | 文档与代码（默认关闭，可在模型页开启） |  |  |
@@ -60,9 +62,9 @@
 - **订阅层级**：只有更高订阅层级才有的模型返回 403，写明所需层级与当前账号的层级
 - **目录字段**：`available_account_count` 是可用账号数，`default` 标出默认模型，`thinking_levels` 列出可选思考强度
 - **工具模型**：工具 ID 只在账号具备对应官网工具时出现，由该账号的官网默认模型执行
-- **图片**：图片 ID 用于对话生图和 `/v1/images/*`，`size` 与 `imageConfig.aspectRatio` 支持 1:1、9:16、3:4、4:3、16:9、2:3、21:9、1:8、8:1
+- **图片**：图片 ID 用于对话生图和 `/v1/images/*`（`n` 支持 1 至 10 张），`size` 与 `imageConfig.aspectRatio` 支持 1:1、9:16、3:4、4:3、16:9、2:3、21:9、1:8、8:1（`gemini-gif` 与 `gemini-video-gif` 动图对齐到官网 16:9 或 9:16）
 - **视频**：视频 ID 的 `imageConfig.aspectRatio` 支持横向 16:9 与竖向 9:16
-- **会话历史**：Task、Deep Research 与视频请求使用普通会话；Deep Research 与视频的对话保存在账号历史中，`GEMINI_SAVE_HISTORY=false`（默认）时，Task 的会话在生成结束超过一分钟且没有续接后或服务停止时，连同任务记录从账号中删除
+- **会话历史**：Task、Deep Research、GIF 动图与视频请求使用普通会话；Deep Research、GIF 与视频的对话保存在账号历史中，`GEMINI_SAVE_HISTORY=false`（默认）时，Task 的会话在生成结束超过一分钟且没有续接后或服务停止时，连同任务记录从账号中删除
 - **Deep Research**：研究计划与进度作为思考内容返回，报告作为正文返回，报告中的引用以各协议的引用字段给出网页来源；一次通常需要十几分钟，客户端请求超时要设得更长
 - **配额**：上下文窗口、模型权限和配额由账号的套餐与地区决定，账号用量在管理端账号页查看
 - **token usage**：文本输入、可见输出和思考摘要按 Gemini tokenizer 计算；计数接口中的图片、音频、视频与 PDF 按 Gemini API 计数规则估算

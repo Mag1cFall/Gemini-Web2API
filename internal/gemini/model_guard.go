@@ -30,11 +30,15 @@ func newModelGuard(expected Model, emit func(Event) error) *modelGuard {
 	return &modelGuard{expected: expected, emit: emit}
 }
 
+func (g *modelGuard) expectsMedia() bool {
+	return g.expected.Feature == FeatureVideo || g.expected.FormatOption != 0
+}
+
 func (g *modelGuard) Emit(event Event) error {
-	if g.expected.Feature == FeatureVideo && !g.videoChecked {
+	if g.expectsMedia() && !g.videoChecked {
 		g.observeVideoEvent(event)
 	}
-	if g.validated && (g.expected.Feature != FeatureVideo || g.videoChecked) {
+	if g.validated && (!g.expectsMedia() || g.videoChecked) {
 		g.emitted = true
 		return g.emit(event)
 	}
@@ -44,7 +48,7 @@ func (g *modelGuard) Emit(event Event) error {
 		}
 		g.validated = true
 	}
-	if g.expected.Feature != FeatureVideo {
+	if !g.expectsMedia() {
 		g.pending = append(g.pending, event)
 		if !g.validated {
 			return nil
@@ -87,7 +91,9 @@ func (g *modelGuard) observeVideoEvent(event Event) {
 			g.limitNotice = event.Metadata.LimitNotice
 		}
 		g.failureReply = event.Metadata.FailureReply
-	case event.Kind == EventMedia && event.Candidate == 0 && event.Media != nil && event.Media.Type == MediaGeneratedVideo:
+	case event.Kind == EventMedia && event.Candidate == 0 && event.Media != nil &&
+		((g.expected.FormatOption == 0 && event.Media.Type == MediaGeneratedVideo) ||
+			(g.expected.FormatOption != 0 && event.Media.Type == MediaGeneratedImage && strings.EqualFold(event.Media.MIMEType, "image/gif"))):
 		g.hasVideo = true
 	}
 }
@@ -99,6 +105,12 @@ func (g *modelGuard) checkVideoReply() error {
 		return nil
 	case g.limitNotice != "" || isVideoQuotaText(g.text):
 		return videoQuotaError(g.text, g.limitNotice, parseVideoResetTime(time.Now(), g.limitNotice, g.text))
+	case g.expected.FormatOption != 0:
+		message := "官网未返回生成的 GIF 动图，请稍后重试"
+		if trimmed := strings.TrimSpace(g.text); trimmed != "" {
+			message = "官网未生成 GIF 动图，返回了文字回复：" + trimmed
+		}
+		return &ProtocolError{HTTPStatus: 502, Code: 502, Message: message, Retryable: true, Cause: ErrUpstreamFailureText}
 	case isVideoRefusalText(g.text):
 		return videoRefusalError(g.text)
 	}
@@ -119,7 +131,7 @@ func (g *modelGuard) flush() error {
 }
 
 func (g *modelGuard) Complete() error {
-	if g.expected.Feature == FeatureVideo && !g.videoChecked && !g.hasVideo {
+	if g.expectsMedia() && !g.videoChecked && !g.hasVideo {
 		if err := g.checkVideoReply(); err != nil {
 			return err
 		}
@@ -132,7 +144,7 @@ func (g *modelGuard) Complete() error {
 			Retryable:  true,
 		}
 	}
-	if g.expected.Feature == FeatureVideo && !g.videoChecked {
+	if g.expectsMedia() && !g.videoChecked {
 		g.videoChecked = true
 		return g.flush()
 	}
