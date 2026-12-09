@@ -4,6 +4,11 @@ on:
   push:
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      publish_docker:
+        description: 'Publish only the Docker image for a -docker.N tag'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -307,7 +312,7 @@ jobs:
           gh release create "$RELEASE_TAG" dist/* --verify-tag --generate-notes --title "$RELEASE_TAG" "${flags[@]}"
 
   docker:
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+    if: startsWith(github.ref, 'refs/tags/') && (github.event_name == 'push' || (inputs.publish_docker && contains(github.ref_name, '-docker.')))
     needs: [checks, headless]
     strategy:
       matrix:
