@@ -10,6 +10,30 @@ import (
 // ErrModelMismatch 表示上游实际回答的模型与请求的模型不同，常见于该模型额度用尽后的降级
 var ErrModelMismatch = errors.New("官网改用了其他模型回答")
 
+// ModelMismatchError 携带上游在降级提示中给出的额度重置时刻，ResetAt 为零时回退到账号用量或默认冷却时长
+type ModelMismatchError struct {
+	ResetAt time.Time
+}
+
+// Error 返回模型降级的说明
+func (e *ModelMismatchError) Error() string {
+	return ErrModelMismatch.Error()
+}
+
+// Is 把 ModelMismatchError 匹配到 ErrModelMismatch
+func (e *ModelMismatchError) Is(target error) bool {
+	return target == ErrModelMismatch
+}
+
+// ModelMismatchReset 返回模型降级错误携带的重置时刻，未携带时为零值
+func ModelMismatchReset(err error) time.Time {
+	var mismatchErr *ModelMismatchError
+	if errors.As(err, &mismatchErr) {
+		return mismatchErr.ResetAt
+	}
+	return time.Time{}
+}
+
 // modelGuard 在公开任何上游事件前确认实际回答的模型，视频生成在未收到成品视频前同时暂存事件以识别额度用尽、文字拒答与没有视频的文字回答
 type modelGuard struct {
 	expected     Model
@@ -182,6 +206,9 @@ func modelMismatchError(expected Model, actual EventMetadataData) *ProtocolError
 	if actual.LimitNotice != "" {
 		err.HTTPStatus, err.Code = 429, 429
 		err.Message += ": " + actual.LimitNotice
+		if resetAt := parseVideoResetTime(time.Now(), actual.LimitNotice); !resetAt.IsZero() {
+			err.Cause = &ModelMismatchError{ResetAt: resetAt}
+		}
 	}
 	return err
 }
