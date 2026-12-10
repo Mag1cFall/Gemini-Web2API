@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Mag1cFall/Gemini-Web2API/internal/balancer"
 	"github.com/Mag1cFall/Gemini-Web2API/internal/fieldorder"
@@ -414,8 +415,70 @@ func buildOpenAIChatPrompt(c *gin.Context, client *gemini.Client, request ChatRe
 	if request.TruncateTo > 0 {
 		turns, turnFiles = truncateTurns(turns, turnFiles, suffix, request.TruncateTo)
 	}
+	if !continuation {
+		prompt, files := chatReplayPrompt(turns, turnFiles, suffix)
+		return prompt, files, nil
+	}
 	prompt, files := transcriptPrompt(turns, suffix, slices.Concat(turnFiles...))
 	return prompt, files, nil
+}
+
+// The web request carries one flat array of attachments, even when Chat is
+// replaying hundreds of turns. Bind their ordinal positions back to their
+// originating messages, not to the last user/tool message by implication.
+func chatReplayPrompt(turns []transcriptTurn, turnFiles [][]gemini.FileData, suffix string) (string, []gemini.FileData) {
+	lastUser := -1
+	for i := range turns {
+		if turns[i].Role == "user" {
+			lastUser = i
+		}
+	}
+	files := slices.Concat(turnFiles...)
+	first := 1
+	historicalMedia := false
+	for i, group := range turnFiles {
+		if i == lastUser && historicalMedia {
+			turns[i].Text = "[Current user request]\n" + turns[i].Text
+		}
+		if len(group) == 0 {
+			continue
+		}
+		if i < lastUser {
+			historicalMedia = true
+		}
+		if i < lastUser || historicalMedia {
+			ref := fmt.Sprintf("Attachment %d belongs", first)
+			if len(group) > 1 {
+				ref = fmt.Sprintf("Attachments %d–%d belong", first, first+len(group)-1)
+			}
+			owner := turns[i].Role
+			if i < lastUser {
+				owner = "historical " + owner
+			}
+			turns[i].Text = fmt.Sprintf("[%s to this %s message]\n%s", ref, owner, turns[i].Text)
+		}
+		first += len(group)
+	}
+	prompt := renderTranscript(turns, suffix)
+	if utf8.RuneCountInString(prompt) <= gemini.MaxPromptLength {
+		return prompt, files
+	}
+	archive := func(body string) []gemini.FileData {
+		return append(files, gemini.FileData{Data: []byte(body), FileName: "message.txt", MimeType: "text/plain"})
+	}
+	// Keep the entire active task, its intervening calls/results and the
+	// protocol in-band if possible. Never split or truncate a tool result.
+	if lastUser > 0 {
+		inline := fmt.Sprintf("Earlier conversation history is in attachment %d (message.txt). Continue with the following messages.\n\n", len(files)+1) + renderTranscript(turns[lastUser:], suffix)
+		if utf8.RuneCountInString(inline) <= gemini.MaxPromptLength {
+			return inline, archive(renderTranscript(turns[:lastUser], ""))
+		}
+	}
+	inline := fmt.Sprintf("The complete input is in attachment %d (message.txt). Follow the latest request in that transcript.", len(files)+1)
+	if suffix != "" && utf8.RuneCountInString(inline+suffix) <= gemini.MaxPromptLength {
+		return inline + suffix, archive(renderTranscript(turns, ""))
+	}
+	return inline, archive(prompt)
 }
 
 // truncateTurns 在提示词超过 limit 个 token 时从最早的一轮起整轮删除，每删一轮减去其角色块的 token 数：一轮从系统消息之后第一条消息开始，到下一条 user 消息之前，最后一条 user 消息所在的轮次保留
