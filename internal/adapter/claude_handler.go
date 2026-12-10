@@ -49,6 +49,10 @@ func ClaudeMessagesHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 			writeClaudeError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 			return
 		}
+		sessionKey := conversationKey(request.PreviousResponseID, request.ConversationID, c.GetHeader("X-Conversation-ID"))
+		if sessionKey == "" {
+			bindClientSession(c, request.Metadata.UserID)
+		}
 		if err := awaitModel(c, pool, request.Model); err != nil {
 			writeClaudeError(c, upstreamStatus(err), claudeUpstreamType(err), err.Error())
 			return
@@ -83,7 +87,6 @@ func ClaudeMessagesHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 				return
 			}
 		}
-		sessionKey := conversationKey(request.PreviousResponseID, request.ConversationID, c.GetHeader("X-Conversation-ID"))
 		var system string
 		var turns []historyTurn
 		if sessionKey == "" {

@@ -15,10 +15,49 @@ import (
 	"github.com/Mag1cFall/Gemini-Web2API/internal/claude"
 	"github.com/Mag1cFall/Gemini-Web2API/internal/gemini"
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 )
 
 // historyKeyPrefix 是按对话历史续接网页会话的会话键前缀
 const historyKeyPrefix = "hist_"
+
+type clientSessionKey struct{}
+
+// A client session identifies an account routing group, not an upstream parent.
+func bindClientSession(c *gin.Context, userID string) {
+	if !continueSession.Load() {
+		return
+	}
+	id := c.GetHeader("X-Claude-Code-Session-Id")
+	if id == "" && len(userID) <= 1024 {
+		if strings.HasPrefix(userID, "{") {
+			var metadata struct {
+				SessionID string `json:"session_id"`
+			}
+			if json.Unmarshal([]byte(userID), &metadata) == nil {
+				id = metadata.SessionID
+			}
+		} else if strings.HasPrefix(userID, "user_") {
+			if at := strings.LastIndex(userID, "_session_"); at >= 0 {
+				id = userID[at+len("_session_"):]
+			}
+		}
+	}
+	session, err := uuid.Parse(id)
+	if err != nil || session == uuid.Nil {
+		return
+	}
+	ctx := c.Request.Context()
+	sum := sha256.Sum256([]byte(balancer.HistoryPrincipal(ctx) + "\x00" + session.String()))
+	c.Request = c.Request.WithContext(context.WithValue(ctx, clientSessionKey{}, "client_"+hex.EncodeToString(sum[:])))
+}
+
+func historyPrincipal(ctx context.Context) string {
+	if clientSession, _ := ctx.Value(clientSessionKey{}).(string); clientSession != "" {
+		return clientSession
+	}
+	return balancer.HistoryPrincipal(ctx)
+}
 
 // historyTurn 是参与历史会话键的一条消息：角色、去掉首尾空白的正文与工具调用，思考、工具调用 ID 与缓存标记不参与
 type historyTurn struct {
@@ -79,7 +118,7 @@ func continuedHistoryKey(ctx context.Context, system string, bridge ToolBridge, 
 		if turns[index].Role != "assistant" {
 			continue
 		}
-		key := historyKeys(balancer.HistoryPrincipal(ctx), system, bridge, turns[:index], turns[index])[0]
+		key := historyKeys(historyPrincipal(ctx), system, bridge, turns[:index], turns[index])[0]
 		if _, _, _, ok := conversations.get(key); ok {
 			return key
 		}
@@ -125,7 +164,7 @@ func rememberHistory(ctx context.Context, pool *balancer.AccountPool, result gen
 	for _, text := range structuredHistoryTexts(content, primary, projection) {
 		addReply(text)
 	}
-	keys := historyKeys(balancer.HistoryPrincipal(ctx), system, bridge, turns, replies...)
+	keys := historyKeys(historyPrincipal(ctx), system, bridge, turns, replies...)
 	conversations.put(state, accountID, contextTokens, keys...)
 	for _, key := range keys {
 		pool.BindSession(key, accountID)

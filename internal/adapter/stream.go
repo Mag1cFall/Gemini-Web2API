@@ -388,6 +388,7 @@ func runGenerationAttempts(
 	if err := modelKnown(ctx, pool, modelName); err != nil {
 		return generationResult{}, "", err
 	}
+	clientSession, _ := ctx.Value(clientSessionKey{}).(string)
 	rebuildable := policy == sessionRebuild || isHistoryKey(sessionKey)
 	if _, _, _, exists := conversations.get(sessionKey); policy == sessionRebuild && !exists {
 		if sessionKey != "" {
@@ -480,7 +481,7 @@ func runGenerationAttempts(
 		requiredAccount := rebuildOnAccount
 		sameAccountRebuild := rebuildOnAccount != ""
 		if newSession {
-			selectionKey = ""
+			selectionKey = clientSession
 		} else if sessionKey != "" {
 			_, owner, _, ok := conversations.get(sessionKey)
 			if !ok || owner == "" {
@@ -514,6 +515,10 @@ func runGenerationAttempts(
 		rebuildOnAccount = ""
 		if client == nil && sameAccountRebuild && !visibleOutput() {
 			trace.Progress("INFO", accountID, "原会话账号不可用，重新选择账号并发送完整历史")
+			continue
+		}
+		if client == nil && clientSession != "" && selectionKey == clientSession && accountID != "" {
+			pool.ClearSessionIfBound(clientSession, accountID)
 			continue
 		}
 		if client == nil && bridge.correction == correctReadPromise {
@@ -561,7 +566,7 @@ func runGenerationAttempts(
 		}
 		var target *hedgeTarget
 		// A slow continuation must not race an unrelated account or a fresh web chat.
-		if delay, ok := hedgeDelay(requestedModel); ok && bridge.correction != correctReadPromise && newSession && !sameAccountRebuild {
+		if delay, ok := hedgeDelay(requestedModel); ok && bridge.correction != correctReadPromise && newSession && !sameAccountRebuild && clientSession == "" {
 			hedgeSessionKey := sessionKey
 			target = &hedgeTarget{delay: delay, excluded: excludedAccountIDs, run: func(ctx context.Context, client *gemini.Client, accountID string, emit func(gemini.Event) error) (generationResult, error) {
 				return runGenerationWithClient(ctx, pool, client, accountID, hedgeSessionKey, true, requestedModel, responseID, media, thinkingLevel, bridge, prepare, emit)
@@ -571,6 +576,9 @@ func runGenerationAttempts(
 		accountID = winnerID
 		if err == nil {
 			conversations.rememberWinner(pool, result, accountID, alias)
+			if clientSession != "" {
+				pool.BindSession(clientSession, accountID)
+			}
 			result.Model = cmp.Or(result.Model, requestedModel)
 			if projection != nil {
 				projection.keepSentText(result.Accumulator.candidate(0))

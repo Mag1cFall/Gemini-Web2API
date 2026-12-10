@@ -15,6 +15,97 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+func TestClaudeClientSessionPinsAccountButNotAnUnmatchedParent(t *testing.T) {
+	prev := continueSession.Swap(true)
+	t.Cleanup(func() { continueSession.Store(prev) })
+	const id = "89ed479b-a1f2-4d10-8ee2-c34fb7083e6e"
+	const otherID = "87cd9180-a863-46ad-99de-a518557ddfd0"
+	emptyPool := balancer.NewAccountPool(time.Minute, time.Hour)
+	contextFor := func(apiKey, header, userID string) *gin.Context {
+		t.Helper()
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		body := fmt.Sprintf("{\"model\":\"fixture-model\",\"messages\":[{\"role\":\"user\",\"content\":\"sample\"}],\"metadata\":{\"user_id\":%q}}", userID)
+		c.Request = httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+		c.Request = c.Request.WithContext(balancer.ContextWithAPIKey(c.Request.Context(), apiKey))
+		c.Request.Header.Set("X-Claude-Code-Session-Id", header)
+		if userID != "" {
+			ClaudeMessagesHandler(emptyPool)(c)
+		} else {
+			ChatCompletionHandler(emptyPool)(c)
+		}
+		return c
+	}
+	scope := func(c *gin.Context) string {
+		v, _ := c.Request.Context().Value(clientSessionKey{}).(string)
+		return v
+	}
+	native := contextFor("fixture-key-a", "", fmt.Sprintf("{\"session_id\":%q}", id))
+	chat := contextFor("fixture-key-a", id, "")
+	legacy := contextFor("fixture-key-a", "", "user_device_account__session_"+id)
+	route := scope(native)
+	if route == "" || scope(chat) != route || scope(legacy) != route {
+		t.Fatal("native metadata, legacy metadata and forwarded header must identify the same client session")
+	}
+	for _, bad := range []string{"", "username", "00000000-0000-0000-0000-000000000000"} {
+		if scope(contextFor("fixture-key-a", bad, "")) != "" {
+			t.Fatal("a missing or invalid UUID acquired account affinity")
+		}
+	}
+
+	turns := []historyTurn{{Role: "user", Text: "current task"}, {Role: "assistant", Text: "verified parent"}, {Role: "user", Text: "continue"}}
+	previous := historyKeys(historyPrincipal(native.Request.Context()), "", ToolBridge{}, turns[:1], turns[1])[0]
+	const cid = "c_client_session_fixture"
+	conversations.mu.Lock()
+	conversations.temporary[cid] = temporaryChat{}
+	conversations.mu.Unlock()
+	t.Cleanup(func() {
+		conversations.mu.Lock()
+		defer conversations.mu.Unlock()
+		delete(conversations.states, previous)
+		delete(conversations.temporary, cid)
+	})
+	conversations.put(gemini.NewConversationStateFrom(gemini.ConversationSnapshot{CID: cid, RID: "r_test", RCID: "rc_test"}), "a", 42, previous)
+	if key := continuedHistoryKey(chat.Request.Context(), "", ToolBridge{}, turns); key != previous {
+		t.Fatal("an exact parent under the same stable session should still continue")
+	}
+	for _, c := range []*gin.Context{contextFor("fixture-key-a", otherID, ""), contextFor("fixture-key-b", id, "")} {
+		if scope(c) == route || continuedHistoryKey(c.Request.Context(), "", ToolBridge{}, turns) != "" {
+			t.Fatal("another session or API key must not inherit the parent or account affinity")
+		}
+	}
+
+	turns[0].Text = "rebuilt input with a changed prefix"
+	if key := continuedHistoryKey(chat.Request.Context(), "", ToolBridge{}, turns); key != "" {
+		t.Fatal("a stable session must not make an unverified parent eligible for delta continuation")
+	}
+	pool := balancer.NewAccountPool(time.Minute, time.Hour)
+	for _, account := range []string{"a", "b"} {
+		client, err := gemini.NewClient(gemini.AccountSource{ID: account, Concurrency: 1, DisableTelemetry: true}, "", false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pool.Add(client, account)
+	}
+	pool.BindSession(route, "a")
+	c, account, release, err := pool.AcquireForModel(chat.Request.Context(), route, "", nil)
+	if err != nil || c == nil || account != "a" {
+		t.Fatalf("full replay did not use original account: %q %v", account, err)
+	}
+	release()
+	excluded := map[string]struct{}{"a": {}}
+	if c, account := pool.NextForModelExcluding(route, "", excluded); c != nil || account != "a" {
+		t.Fatal("pinned but unusable account was not reported")
+	}
+	pool.ClearSessionIfBound(route, "a")
+	if c, account := pool.NextForModelExcluding(route, "", excluded); c == nil || account != "b" {
+		t.Fatal("a genuinely unavailable account did not allow a fresh full replay on another account")
+	}
+	pool.ClearSessionIfBound(route, "a")
+	if _, account := pool.NextForModelExcluding(route, "", nil); account != "b" {
+		t.Fatal("a stale failure cleared the newer account binding")
+	}
+}
+
 func TestHistoryToolResultIdentity(t *testing.T) {
 	key := func(turns []historyTurn) string {
 		return historyKeys("", "", ToolBridge{}, turns, historyTurn{Role: "assistant", Text: "same answer"})[0]

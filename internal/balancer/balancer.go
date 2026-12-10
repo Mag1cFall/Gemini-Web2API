@@ -935,6 +935,15 @@ func (p *AccountPool) ClearSession(sessionKey string) {
 	delete(p.sessions, sessionKey)
 }
 
+// ClearSessionIfBound does not remove a newer binding made by another request.
+func (p *AccountPool) ClearSessionIfBound(sessionKey, accountID string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if binding, ok := p.sessions[sessionKey]; ok && binding.AccountID == accountID {
+		delete(p.sessions, sessionKey)
+	}
+}
+
 // Size 返回当前可接收请求的账号与访客会话数量
 func (p *AccountPool) Size() int {
 	status := p.Status()

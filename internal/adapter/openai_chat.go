@@ -165,6 +165,9 @@ func ChatCompletionHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 			writeOpenAIError(c, http.StatusBadRequest, "invalid_request", "n > 1 不能与显式会话续接一起使用；请设为 n=1，或移除续接 ID 并发送完整历史")
 			return
 		}
+		if n == 1 && sessionKey == "" {
+			bindClientSession(c, "")
+		}
 		if err := awaitModel(c, pool, request.Model); err != nil {
 			writeOpenAIError(c, upstreamStatus(err), openAIUpstreamCode(err), err.Error())
 			return
