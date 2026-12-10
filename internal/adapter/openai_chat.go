@@ -188,9 +188,10 @@ func ChatCompletionHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 		}
 
 		var turns []historyTurn
+		var toolsChanged bool
 		if sessionKey == "" {
 			turns = chatHistoryTurns(request.Messages)
-			sessionKey = continuedHistoryKey(c.Request.Context(), "", bridge, turns)
+			sessionKey, toolsChanged = continuedHistoryMatch(c.Request.Context(), "", bridge, turns)
 		}
 		policy := previousResponsePolicy(request.PreviousResponseID)
 		responseID := "chatcmpl_" + rand.Text()
@@ -204,7 +205,7 @@ func ChatCompletionHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 			result, accountID, err := runGeneration(
 				c.Request.Context(), pool, key, keyPolicy, request.Model, choiceSessionResponseID(responseID, choice), generationMedia{}, thinkingLevel, bridge,
 				func(client *gemini.Client, continuation bool) (string, []gemini.FileData, error) {
-					return buildOpenAIChatPrompt(c, client, request, continuation, bridge.declared(continuation && isHistoryKey(key)))
+					return buildOpenAIChatPrompt(c, client, request, continuation, bridge.declared(historyToolsDeclared(continuation, key, toolsChanged)))
 				},
 				onEvent, projection,
 			)
@@ -463,19 +464,37 @@ func chatReplayPrompt(turns []transcriptTurn, turnFiles [][]gemini.FileData, suf
 		first += len(group)
 	}
 	prompt := renderTranscript(turns, suffix)
-	if utf8.RuneCountInString(prompt) <= gemini.MaxPromptLength {
+	if utf8.RuneCountInString(prompt) <= replayInlineLimit {
 		return prompt, files
 	}
 	archive := func(body string) []gemini.FileData {
 		return append(files, gemini.FileData{Data: []byte(body), FileName: "message.txt", MimeType: "text/plain"})
 	}
+	systemEnd := 0
+	for systemEnd < len(turns) && turns[systemEnd].Role == "system" {
+		systemEnd++
+	}
 	// Keep the entire active task, its intervening calls/results and the
 	// protocol in-band if possible. Never split or truncate a tool result.
-	if lastUser > 0 {
-		inline := fmt.Sprintf("Earlier conversation history is in attachment %d (message.txt). Continue with the following messages.\n\n", len(files)+1) + renderTranscript(turns[lastUser:], suffix)
+	if lastUser > systemEnd {
+		note := fmt.Sprintf("Earlier conversation history is in attachment %d (message.txt). Continue with the following messages.\n\n", len(files)+1)
+		if systemEnd > 0 {
+			inlineTurns := make([]transcriptTurn, 0, systemEnd+len(turns)-lastUser)
+			inlineTurns = append(inlineTurns, turns[:systemEnd]...)
+			inlineTurns = append(inlineTurns, turns[lastUser:]...)
+			inlineTurns[systemEnd].Text = note + inlineTurns[systemEnd].Text
+			inline := renderTranscript(inlineTurns, suffix)
+			if utf8.RuneCountInString(inline) <= gemini.MaxPromptLength {
+				return inline, archive(renderTranscript(turns[systemEnd:lastUser], ""))
+			}
+		}
+		inline := note + renderTranscript(turns[lastUser:], suffix)
 		if utf8.RuneCountInString(inline) <= gemini.MaxPromptLength {
 			return inline, archive(renderTranscript(turns[:lastUser], ""))
 		}
+	}
+	if utf8.RuneCountInString(prompt) <= gemini.MaxPromptLength {
+		return prompt, files
 	}
 	inline := fmt.Sprintf("The complete input is in attachment %d (message.txt). Follow the latest request in that transcript.", len(files)+1)
 	if suffix != "" && utf8.RuneCountInString(inline+suffix) <= gemini.MaxPromptLength {

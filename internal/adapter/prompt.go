@@ -414,6 +414,10 @@ func renderTranscript(turns []transcriptTurn, suffix string) string {
 	return builder.String()
 }
 
+// replayInlineLimit 是全量重建时正文内联的字符上限；超过后把更早历史归档到 message.txt，
+// 避免超长单轮内联提示词在官网 Task 模式下丢失尾部当前任务与工具协议。
+const replayInlineLimit = 250_000
+
 // transcriptPrompt 把转录与协议说明写成提示词；超过官网输入上限时转录写入 message.txt 附件，工具与输出格式的协议说明留在提示词正文
 func transcriptPrompt(turns []transcriptTurn, suffix string, files []gemini.FileData) (string, []gemini.FileData) {
 	prompt := renderTranscript(turns, suffix)

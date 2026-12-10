@@ -90,10 +90,11 @@ func ClaudeMessagesHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 		}
 		var system string
 		var turns []historyTurn
+		var toolsChanged bool
 		if sessionKey == "" {
 			system, _ = claude.ParseSystemPrompt(request.System)
 			turns = claudeHistoryTurns(request.Messages)
-			sessionKey = continuedHistoryKey(c.Request.Context(), system, bridge, turns)
+			sessionKey, toolsChanged = continuedHistoryMatch(c.Request.Context(), system, bridge, turns)
 		}
 
 		if request.Stream {
@@ -128,7 +129,7 @@ func ClaudeMessagesHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 			result, accountID, err := runGeneration(
 				c.Request.Context(), pool, sessionKey, previousResponsePolicy(request.PreviousResponseID), request.Model, responseID, generationMedia{}, thinkingLevel, bridge,
 				func(client *gemini.Client, continuation bool) (string, []gemini.FileData, error) {
-					return buildClaudePrompt(c, client, request, continuation, bridge.declared(continuation && isHistoryKey(sessionKey)))
+					return buildClaudePrompt(c, client, request, continuation, bridge.declared(historyToolsDeclared(continuation, sessionKey, toolsChanged)))
 				}, func(event gemini.Event) error {
 					if !usageOnly(event) {
 						stream.release()
@@ -256,7 +257,7 @@ func ClaudeMessagesHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 		result, accountID, err := runGeneration(
 			c.Request.Context(), pool, sessionKey, previousResponsePolicy(request.PreviousResponseID), request.Model, responseID, generationMedia{}, thinkingLevel, bridge,
 			func(client *gemini.Client, continuation bool) (string, []gemini.FileData, error) {
-				return buildClaudePrompt(c, client, request, continuation, bridge.declared(continuation && isHistoryKey(sessionKey)))
+				return buildClaudePrompt(c, client, request, continuation, bridge.declared(historyToolsDeclared(continuation, sessionKey, toolsChanged)))
 			}, nil, nil,
 		)
 		c.Set("account_id", accountID)
@@ -486,20 +487,18 @@ func isClaudeToolResultMessage(raw json.RawMessage) bool {
 	return false
 }
 
-// claudeReplayPrompt 在全量重建时标出当前用户任务；超长时把更早历史归档到 message.txt，将当前任务与后续工具结果保留在正文
+// claudeReplayPrompt 在全量重建时标出当前用户任务；超过内联上限时把更早历史归档到 message.txt，将系统提示、当前任务与后续工具结果保留在正文
 func claudeReplayPrompt(turns []transcriptTurn, activeUserTurn int, suffix string, files []gemini.FileData) (string, []gemini.FileData) {
-	hasPriorHistory := false
-	for i := 0; i < activeUserTurn; i++ {
-		if turns[i].Role != "system" {
-			hasPriorHistory = true
-			break
-		}
+	systemEnd := 0
+	for systemEnd < len(turns) && turns[systemEnd].Role == "system" {
+		systemEnd++
 	}
+	hasPriorHistory := activeUserTurn > systemEnd
 	if hasPriorHistory && activeUserTurn >= 0 && activeUserTurn < len(turns) {
 		turns[activeUserTurn].Text = "[Current user request]\n" + turns[activeUserTurn].Text
 	}
 	prompt := renderTranscript(turns, suffix)
-	if utf8.RuneCountInString(prompt) <= gemini.MaxPromptLength {
+	if utf8.RuneCountInString(prompt) <= replayInlineLimit {
 		return prompt, files
 	}
 	archive := func(body string) []gemini.FileData {
@@ -507,11 +506,25 @@ func claudeReplayPrompt(turns []transcriptTurn, activeUserTurn int, suffix strin
 		file.Data = []byte(body)
 		return append(files, file)
 	}
-	if hasPriorHistory && activeUserTurn > 0 {
-		inline := fmt.Sprintf("Earlier conversation history is in attachment %d (message.txt). Continue with the following messages.\n\n", len(files)+1) + renderTranscript(turns[activeUserTurn:], suffix)
+	if hasPriorHistory && activeUserTurn > systemEnd {
+		note := fmt.Sprintf("Earlier conversation history is in attachment %d (message.txt). Continue with the following messages.\n\n", len(files)+1)
+		if systemEnd > 0 {
+			inlineTurns := make([]transcriptTurn, 0, systemEnd+len(turns)-activeUserTurn)
+			inlineTurns = append(inlineTurns, turns[:systemEnd]...)
+			inlineTurns = append(inlineTurns, turns[activeUserTurn:]...)
+			inlineTurns[systemEnd].Text = note + inlineTurns[systemEnd].Text
+			inline := renderTranscript(inlineTurns, suffix)
+			if utf8.RuneCountInString(inline) <= gemini.MaxPromptLength {
+				return inline, archive(renderTranscript(turns[systemEnd:activeUserTurn], ""))
+			}
+		}
+		inline := note + renderTranscript(turns[activeUserTurn:], suffix)
 		if utf8.RuneCountInString(inline) <= gemini.MaxPromptLength {
 			return inline, archive(renderTranscript(turns[:activeUserTurn], ""))
 		}
+	}
+	if utf8.RuneCountInString(prompt) <= gemini.MaxPromptLength {
+		return prompt, files
 	}
 	return transcriptPrompt(turns, suffix, files)
 }

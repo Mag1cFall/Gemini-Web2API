@@ -201,3 +201,115 @@ func TestClaudeRebuildOmitsStaleHistoricalImagesAndAnchorsCurrentTask(t *testing
 		t.Fatalf("archived history did not separate cleanly from active task")
 	}
 }
+
+func TestClaudeRebuildArchivesHistoryAboveReplayInlineLimitAndKeepsSystemInline(t *testing.T) {
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest("POST", "/v1/messages", nil)
+
+	mustJSON := func(v any) json.RawMessage {
+		b, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+
+	// Exceeds replayInlineLimit (250K runes) but stays well below gemini.MaxPromptLength (1M runes).
+	req := claude.ClaudeRequest{
+		System: mustJSON("core-system-instructions"),
+		Messages: []claude.Message{
+			{Role: "user", Content: mustJSON("early-turn-" + strings.Repeat("a", replayInlineLimit+1000))},
+			{Role: "assistant", Content: mustJSON("early-reply")},
+			{Role: "user", Content: mustJSON("current-active-task")},
+		},
+	}
+	bridge := ToolBridge{
+		Definitions: []ToolDefinition{{Name: "Read", Parameters: json.RawMessage(`{"type":"object"}`)}},
+	}
+
+	prompt, files, err := buildClaudePrompt(c, nil, req, false, bridge)
+	if err != nil {
+		t.Fatalf("buildClaudePrompt failed: %v", err)
+	}
+	if len(files) != 1 || files[0].FileName != "message.txt" {
+		t.Fatalf("expected earlier history archived to message.txt above replayInlineLimit, got %d files", len(files))
+	}
+	if !strings.Contains(prompt, "core-system-instructions") || !strings.Contains(prompt, "[Current user request]\ncurrent-active-task") || !strings.Contains(prompt, `"name":"Read"`) {
+		t.Fatalf("expected system prompt, active task, and tool definitions inline")
+	}
+	if strings.Contains(prompt, "early-turn-") {
+		t.Fatalf("expected early history moved out of inline prompt")
+	}
+	archived := string(files[0].Data)
+	if !strings.Contains(archived, "early-turn-") || strings.Contains(archived, "core-system-instructions") || strings.Contains(archived, "current-active-task") {
+		t.Fatalf("unexpected archived message.txt contents")
+	}
+}
+
+func TestHistoryContinuationRedeclaresToolsAtHighContextAndOnToolChanges(t *testing.T) {
+	prev := continueSession.Swap(true)
+	t.Cleanup(func() { continueSession.Store(prev) })
+
+	baseBridge := ToolBridge{
+		Definitions: []ToolDefinition{{Name: "Read", Parameters: json.RawMessage(`{"type":"object"}`)}},
+	}
+	expandedBridge := ToolBridge{
+		Definitions: []ToolDefinition{
+			{Name: "Read", Parameters: json.RawMessage(`{"type":"object"}`)},
+			{Name: "Grep", Parameters: json.RawMessage(`{"type":"object"}`)},
+		},
+	}
+
+	userTurn := historyTurn{Role: "user", Text: "inspect repo"}
+	replyTurn := historyTurn{Role: "assistant", Text: "checked"}
+	exactKey := historyKeys("client_tools", "sys", baseBridge, []historyTurn{userTurn}, replyTurn)[0]
+	flexKey := historyFlexibleKeys("client_tools", "sys", baseBridge, []historyTurn{userTurn}, replyTurn)[0]
+
+	const cidLow = "c_low_context_fixture"
+	const cidHigh = "c_high_context_fixture"
+	conversations.mu.Lock()
+	conversations.temporary[cidLow] = temporaryChat{}
+	conversations.temporary[cidHigh] = temporaryChat{}
+	conversations.mu.Unlock()
+	t.Cleanup(func() {
+		conversations.mu.Lock()
+		defer conversations.mu.Unlock()
+		delete(conversations.states, exactKey)
+		delete(conversations.states, flexKey)
+		delete(conversations.temporary, cidLow)
+		delete(conversations.temporary, cidHigh)
+	})
+
+	conversations.put(gemini.NewConversationStateFrom(gemini.ConversationSnapshot{CID: cidLow, RID: "r_1", RCID: "rc_1"}), "acc", 50_000, exactKey, flexKey)
+
+	turns := []historyTurn{userTurn, replyTurn, {Role: "user", Text: "next"}}
+	ctx := context.WithValue(context.Background(), clientSessionKey{}, "client_tools")
+
+	// Same tools at low context: exact hit, tools remain declared.
+	key, changed := continuedHistoryMatch(ctx, "sys", baseBridge, turns)
+	if key != exactKey || changed {
+		t.Fatalf("expected exact match with toolsChanged=false, got key=%q changed=%v", key, changed)
+	}
+	if !historyToolsDeclared(true, key, changed) {
+		t.Fatalf("expected declared=true for low-context unchanged continuation")
+	}
+
+	// ToolSearch adds a tool: flexible hit keeps continuation and forces tool re-declaration.
+	key, changed = continuedHistoryMatch(ctx, "sys", expandedBridge, turns)
+	if key != flexKey || !changed {
+		t.Fatalf("expected flexible match with toolsChanged=true, got key=%q changed=%v", key, changed)
+	}
+	if historyToolsDeclared(true, key, changed) {
+		t.Fatalf("expected declared=false when tool definitions changed")
+	}
+
+	// High context (>= redeclareToolsThreshold): even unchanged tools must re-declare.
+	conversations.put(gemini.NewConversationStateFrom(gemini.ConversationSnapshot{CID: cidHigh, RID: "r_2", RCID: "rc_2"}), "acc", redeclareToolsThreshold, exactKey, flexKey)
+	key, changed = continuedHistoryMatch(ctx, "sys", baseBridge, turns)
+	if key != exactKey || changed {
+		t.Fatalf("expected exact match at high context, got key=%q changed=%v", key, changed)
+	}
+	if historyToolsDeclared(true, key, changed) {
+		t.Fatalf("expected declared=false when contextTokens >= redeclareToolsThreshold")
+	}
+}
