@@ -2,6 +2,7 @@ package adapter
 
 import (
 	"cmp"
+	"crypto/rand"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -158,6 +159,11 @@ func ChatCompletionHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 			writeOpenAIError(c, http.StatusBadRequest, "invalid_request", err.Error())
 			return
 		}
+		sessionKey := conversationKey(request.PreviousResponseID, request.ConversationID, c.GetHeader("X-Conversation-ID"))
+		if n > 1 && sessionKey != "" {
+			writeOpenAIError(c, http.StatusBadRequest, "invalid_request", "n > 1 不能与显式会话续接一起使用；请设为 n=1，或移除续接 ID 并发送完整历史")
+			return
+		}
 		if err := awaitModel(c, pool, request.Model); err != nil {
 			writeOpenAIError(c, upstreamStatus(err), openAIUpstreamCode(err), err.Error())
 			return
@@ -177,14 +183,13 @@ func ChatCompletionHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 			return
 		}
 
-		sessionKey := conversationKey(request.PreviousResponseID, request.ConversationID, c.GetHeader("X-Conversation-ID"))
 		var turns []historyTurn
 		if sessionKey == "" {
 			turns = chatHistoryTurns(request.Messages)
-			sessionKey = continuedHistoryKey("", bridge, turns)
+			sessionKey = continuedHistoryKey(c.Request.Context(), "", bridge, turns)
 		}
 		policy := previousResponsePolicy(request.PreviousResponseID)
-		responseID := fmt.Sprintf("chatcmpl_%d", time.Now().UnixNano())
+		responseID := "chatcmpl_" + rand.Text()
 		created := time.Now().Unix()
 
 		generate := func(choice int, onEvent func(gemini.Event) error, projection *streamProjection) (generationResult, error) {
@@ -193,7 +198,7 @@ func ChatCompletionHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 				key, keyPolicy = "", sessionCreate
 			}
 			result, accountID, err := runGeneration(
-				c.Request.Context(), pool, key, keyPolicy, request.Model, responseID, generationMedia{}, thinkingLevel, bridge,
+				c.Request.Context(), pool, key, keyPolicy, request.Model, choiceSessionResponseID(responseID, choice), generationMedia{}, thinkingLevel, bridge,
 				func(client *gemini.Client, continuation bool) (string, []gemini.FileData, error) {
 					return buildOpenAIChatPrompt(c, client, request, continuation, bridge.declared(continuation && isHistoryKey(key)))
 				},
@@ -261,7 +266,7 @@ func ChatCompletionHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 					return
 				}
 				if choice == 0 {
-					rememberHistory(pool, result, "", bridge, turns, projection)
+					rememberHistory(c.Request.Context(), pool, result, "", bridge, turns, projection)
 				}
 				if err := writeOpenAIFinish(c.Writer, responseID, created, streamModel, choice, result, bridge); err != nil {
 					return
@@ -296,7 +301,7 @@ func ChatCompletionHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 				return
 			}
 			if choice == 0 {
-				rememberHistory(pool, result, "", bridge, turns, nil)
+				rememberHistory(c.Request.Context(), pool, result, "", bridge, turns, nil)
 				c.Header("X-Conversation-ID", result.ConversationID)
 				c.Header("X-Provider-Model", result.ProviderModel)
 			}
@@ -313,6 +318,14 @@ func ChatCompletionHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 		response["usage"] = openAIUsage(usage)
 		c.JSON(http.StatusOK, fieldorder.Official("chat", response))
 	}
+}
+
+// All choices share one public response ID, but only choice zero can own its continuation.
+func choiceSessionResponseID(publicID string, choice int) string {
+	if choice == 0 {
+		return publicID
+	}
+	return fmt.Sprintf("%s_choice_%d", publicID, choice)
 }
 
 // choiceCount 返回请求的 n，缺省为 1；小于 1 时与 OpenAI 一样返回 400 并报告 false

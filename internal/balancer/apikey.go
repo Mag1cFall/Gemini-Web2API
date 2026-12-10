@@ -3,6 +3,8 @@ package balancer
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"maps"
 	"slices"
 	"sync/atomic"
@@ -17,6 +19,18 @@ type apiKeyContextKey struct{}
 // ContextWithAPIKey 返回带有请求所用 API key 的上下文，账号池只在该 key 绑定的账号中选号
 func ContextWithAPIKey(ctx context.Context, key string) context.Context {
 	return context.WithValue(ctx, apiKeyContextKey{}, key)
+}
+
+// HistoryPrincipal isolates implicit history lookup by authenticated API key.
+// It never returns the credential itself; requests without key auth share the
+// default local namespace.
+func HistoryPrincipal(ctx context.Context) string {
+	key, _ := ctx.Value(apiKeyContextKey{}).(string)
+	if key == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte("gemini-web2api/history/v1:" + key))
+	return hex.EncodeToString(sum[:])
 }
 
 // promptTokensContextKey 是请求上下文中请求输入 token 数的键

@@ -124,7 +124,7 @@ func ResponsesHandler(pool *balancer.AccountPool, store *requestdb.Store) gin.Ha
 		var turns []historyTurn
 		if sessionKey == "" {
 			turns = responsesHistoryTurns(request.Input)
-			sessionKey = continuedHistoryKey(request.Instructions, bridge, turns)
+			sessionKey = continuedHistoryKey(c.Request.Context(), request.Instructions, bridge, turns)
 		}
 		rebuilt, instructionsChanged := rebuiltResponsesRequest(c.Request.Context(), store, request, conversationID)
 		if rebuilt == nil && request.PreviousResponseID != "" && sessionKey == "" {
@@ -211,7 +211,7 @@ func ResponsesHandler(pool *balancer.AccountPool, store *requestdb.Store) gin.Ha
 				saveFailedResponse(ctx, store, request, responseID, created, writer.fail(c, err))
 				return
 			}
-			rememberHistory(pool, result, request.Instructions, bridge, turns, projection)
+			rememberHistory(c.Request.Context(), pool, result, request.Instructions, bridge, turns, projection)
 			applyRequestFields(response, request)
 			err = writer.settleOutput(response, result.Accumulator, projection)
 			if !finishResponseJob(responseID) {
@@ -246,7 +246,7 @@ func ResponsesHandler(pool *balancer.AccountPool, store *requestdb.Store) gin.Ha
 			writeOpenAIError(c, http.StatusBadGateway, "output_validation_error", err.Error())
 			return
 		}
-		rememberHistory(pool, result, request.Instructions, bridge, turns, nil)
+		rememberHistory(c.Request.Context(), pool, result, request.Instructions, bridge, turns, nil)
 		applyRequestFields(response, request)
 		saveResponse(ctx, store, request, responseID, created, response)
 		c.Header("X-Response-ID", responseID)

@@ -1,6 +1,7 @@
 package adapter
 
 import (
+	"errors"
 	"path/filepath"
 	"testing"
 	"time"
@@ -93,4 +94,49 @@ func TestFixedConversationAliasAdvancesEachTurn(t *testing.T) {
 		}
 	}
 	t.Fatal("missing persisted alias")
+}
+
+func TestContinuationRequiresConfirmedParent(t *testing.T) {
+	r := conversationRegistry{states: make(map[string]conversationEntry), active: make(map[string]int), ttl: time.Hour,
+		temporary: map[string]temporaryChat{"c_A": {}, "c_B": {}}, // keep the unit test entirely in memory
+	}
+	a := gemini.ConversationSnapshot{CID: "c_A", RID: "r_A", RCID: "rc_A"}
+	b := gemini.ConversationSnapshot{CID: "c_B", RID: "r_B", RCID: "rc_B"}
+	put := func(s gemini.ConversationSnapshot, claim *tipClaim) {
+		r.putClaim(gemini.NewConversationStateFrom(s), "test", 0, claim, s.CID)
+	}
+	begin := func(s gemini.ConversationSnapshot, wantBranch bool) *tipClaim {
+		t.Helper()
+		branch, claim, err := r.beginContinuation(s)
+		if err != nil || branch != wantBranch {
+			t.Fatalf("begin %s/%s: branch=%t err=%v; want branch=%t", s.CID, s.RID, branch, err, wantBranch)
+		}
+		return claim
+	}
+	put(a, nil)
+	put(b, nil)
+	first := begin(a, false)
+	begin(b, false)         // a different session is independent
+	retry := begin(a, true) // no successful answer for first (cancelled)
+	if retry == first {
+		t.Fatal("retry reused a previous send ticket")
+	}
+	next := a
+	next.RID, next.RCID = "r_next", "rc_next"
+	put(next, retry)
+	linear := begin(next, false) // normal linear fast path is restored
+	lagging := next
+	lagging.RID, lagging.RCID = "r_late", "rc_late"
+	r.active[next.CID] = 2
+	overlap := begin(next, true)
+	delete(r.active, next.CID)
+	put(lagging, linear) // a tardy completion must not erase the newer pending send
+	begin(lagging, true)
+	put(next, overlap) // even a successful overlapping turn is not proof of the final tip
+	begin(next, true)
+	sparse := next
+	sparse.RCID = ""
+	if _, _, err := r.beginContinuation(sparse); !errors.Is(err, gemini.ErrConversationLost) {
+		t.Fatalf("uncertain incomplete parent must not use the CID-only path: %v", err)
+	}
 }

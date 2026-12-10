@@ -462,14 +462,38 @@ func (p *AccountPool) Client(accountID string) *gemini.Client {
 
 // AcquireForModel 选择可调度该模型的账号并占用一个请求槽，返回客户端、账号与释放函数；同一排队键的请求按到达顺序排队，队首在任一账号空出、就绪或状态变化后重新选择，没有可调度账号时客户端为空
 func (p *AccountPool) AcquireForModel(ctx context.Context, sessionKey string, modelID string, excludedAccountIDs map[string]struct{}) (*gemini.Client, string, func(), error) {
-	excludedAccountIDs = p.scopeExcluded(ctx, modelID, excludedAccountIDs)
-	key, wake := p.joinQueue(sessionKey, modelID, excludedAccountIDs)
+	return p.acquireForModel(ctx, sessionKey, "", modelID, excludedAccountIDs)
+}
+
+// AcquireForConversation uses the account recorded in the conversation snapshot,
+// even when the routing cache lost its binding. Busy accounts wait in their own
+// queue. When this account cannot be used, return nil without selecting another.
+func (p *AccountPool) AcquireForConversation(ctx context.Context, accountID string, modelID string, excludedAccountIDs map[string]struct{}) (*gemini.Client, string, func(), error) {
+	if accountID == "" {
+		return nil, "", nil, nil
+	}
+	return p.acquireForModel(ctx, "", accountID, modelID, excludedAccountIDs)
+}
+
+func (p *AccountPool) acquireForModel(ctx context.Context, sessionKey string, requiredAccount string, modelID string, excludedAccountIDs map[string]struct{}) (*gemini.Client, string, func(), error) {
+	baseExclusions := excludedAccountIDs
+	excludedAccountIDs = p.scopeExcluded(ctx, modelID, baseExclusions)
+	key, wake := p.joinQueue(sessionKey, requiredAccount, modelID, excludedAccountIDs)
 	defer p.leaveQueue(key, wake)
-	accountID := ""
+	accountID := requiredAccount
 	for {
+		if err := ctx.Err(); err != nil {
+			return nil, accountID, nil, err
+		}
 		if p.queueHead(key, wake) {
 			var client *gemini.Client
-			client, accountID = p.NextForModelExcluding(sessionKey, modelID, excludedAccountIDs)
+			if requiredAccount == "" {
+				client, accountID = p.NextForModelExcluding(sessionKey, modelID, excludedAccountIDs)
+			} else {
+				// The account can be revoked or its routing permissions changed while queued.
+				excludedAccountIDs = p.scopeExcluded(ctx, modelID, baseExclusions)
+				client = p.nextRequiredAccount(accountID, modelID, excludedAccountIDs)
+			}
 			if client == nil {
 				return nil, accountID, nil, nil
 			}
@@ -490,6 +514,18 @@ func (p *AccountPool) AcquireForModel(ctx context.Context, sessionKey string, mo
 	}
 }
 
+func (p *AccountPool) nextRequiredAccount(accountID, modelID string, excluded map[string]struct{}) *gemini.Client {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	entry := p.entry(accountID)
+	now := time.Now()
+	if _, skip := excluded[accountID]; skip || entry == nil || !p.schedulable(entry, now, modelID) {
+		return nil
+	}
+	entry.LastUsed = now
+	return entry.Client
+}
+
 // nextRecovery 返回未排除、支持该模型的就绪账号中最早结束冷却的时间，没有冷却中的账号时为零值
 func (p *AccountPool) nextRecovery(modelID string, excludedAccountIDs map[string]struct{}) time.Time {
 	p.mu.Lock()
@@ -508,11 +544,11 @@ func (p *AccountPool) nextRecovery(modelID string, excludedAccountIDs map[string
 }
 
 // joinQueue 把请求排到排队键的队尾，返回排队键与唤醒通道；排队键为模型、会话绑定的账号与排除的账号
-func (p *AccountPool) joinQueue(sessionKey string, modelID string, excludedAccountIDs map[string]struct{}) (string, chan struct{}) {
+func (p *AccountPool) joinQueue(sessionKey string, requiredAccount string, modelID string, excludedAccountIDs map[string]struct{}) (string, chan struct{}) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	bound := ""
-	if binding, ok := p.sessions[sessionKey]; ok && sessionKey != "" && time.Now().Before(binding.ExpiresAt) {
+	bound := requiredAccount
+	if binding, ok := p.sessions[sessionKey]; bound == "" && ok && sessionKey != "" && time.Now().Before(binding.ExpiresAt) {
 		bound = binding.AccountID
 	}
 	key := modelID + "\x00" + bound + "\x00" + strings.Join(slices.Sorted(maps.Keys(excludedAccountIDs)), ",")
@@ -600,19 +636,6 @@ func (p *AccountPool) NextForModelExcluding(sessionKey string, modelID string, e
 		p.sessions[sessionKey] = sessionBinding{AccountID: entry.AccountID, ExpiresAt: now.Add(p.sessionTTL)}
 	}
 	return entry.Client, entry.AccountID
-}
-
-// SessionIdle 判断会话绑定的账号可调度该模型且有空闲请求槽
-func (p *AccountPool) SessionIdle(sessionKey string, modelID string) bool {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	now := time.Now()
-	binding, ok := p.sessions[sessionKey]
-	if !ok || !now.Before(binding.ExpiresAt) {
-		return false
-	}
-	entry := p.entry(binding.AccountID)
-	return entry != nil && p.schedulable(entry, now, modelID) && !entry.Client.Busy()
 }
 
 // RetryAfter 返回请求 API key 与目标模型可用账号中该模型最早结束冷却的时间，有未冷却的登录账号或没有冷却中的账号时为零值

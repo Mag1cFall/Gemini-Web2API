@@ -611,7 +611,6 @@ func (c *Client) stream(ctx context.Context, request GenerateRequest, emit func(
 	if previousMode == 0 {
 		previousMode = selectedModelMode(bootstrap.Catalog, bootstrap.Preferences)
 	}
-	inner := buildGeneratePayload(request, bootstrap.Language, bootstrap.Preferences, streamRequestID, contextID, temporaryChat, model.Mode != previousMode)
 	streamCtx, stopWatch := watchStreamIdle(ctx)
 	defer stopWatch()
 	chatMode := any(0)
@@ -666,6 +665,14 @@ func (c *Client) stream(ctx context.Context, request GenerateRequest, emit func(
 	if err != nil {
 		return failed(err)
 	}
+	if request.BeginContinuation != nil && !request.researchConfirm {
+		request.Branch, err = request.BeginContinuation(request.Conversation.Snapshot())
+		if err != nil {
+			go session.terminate()
+			return err
+		}
+	}
+	inner := buildGeneratePayload(request, bootstrap.Language, bootstrap.Preferences, streamRequestID, contextID, temporaryChat, model.Mode != previousMode)
 	pollCtx, stopPoll := context.WithCancelCause(streamCtx)
 	defer stopPoll(nil)
 	go func() {

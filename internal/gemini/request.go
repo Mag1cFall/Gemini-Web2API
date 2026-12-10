@@ -89,6 +89,8 @@ type GenerateRequest struct {
 	Conversation         *ConversationState
 	// Branch 表示从会话中较早的回答继续，官网对应编辑该回答之后的提问
 	Branch bool
+	// BeginContinuation 在生成通道就绪、实际发送之前决定是否固定父轮；发送前的初始化和上传失败不改变会话状态。
+	BeginContinuation func(ConversationSnapshot) (bool, error)
 	// ClientTools 表示请求带客户端执行的工具，这类请求不使用 Temporary Chat
 	ClientTools bool
 	// OnSession 在本次尝试退出时回调，报告最终可见的会话快照，不是新建会话通知

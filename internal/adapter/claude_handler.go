@@ -89,7 +89,7 @@ func ClaudeMessagesHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 		if sessionKey == "" {
 			system, _ = claude.ParseSystemPrompt(request.System)
 			turns = claudeHistoryTurns(request.Messages)
-			sessionKey = continuedHistoryKey(system, bridge, turns)
+			sessionKey = continuedHistoryKey(c.Request.Context(), system, bridge, turns)
 		}
 
 		if request.Stream {
@@ -177,7 +177,7 @@ func ClaudeMessagesHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 				_ = processor.EmitErrorType(claudeStreamErrorType(err), streamFailure(c, err))
 				return
 			}
-			rememberHistory(pool, result, system, bridge, turns, projection)
+			rememberHistory(c.Request.Context(), pool, result, system, bridge, turns, projection)
 			content, calls, err := bridge.truncated(result.Truncated).Parse(primary.Text)
 			if err != nil {
 				_ = processor.EmitErrorType(claudeStreamErrorType(err), streamFailure(c, err))
@@ -270,7 +270,7 @@ func ClaudeMessagesHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 			writeClaudeError(c, http.StatusBadGateway, "api_error", err.Error())
 			return
 		}
-		rememberHistory(pool, result, system, bridge, turns, nil)
+		rememberHistory(c.Request.Context(), pool, result, system, bridge, turns, nil)
 		content, calls, err := bridge.truncated(result.Truncated).Parse(primary.Text)
 		if err != nil {
 			writeClaudeError(c, http.StatusBadGateway, "api_error", err.Error())

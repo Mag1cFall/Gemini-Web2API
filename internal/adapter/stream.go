@@ -32,6 +32,7 @@ type generationMedia struct {
 }
 
 type generationResult struct {
+	claim          *tipClaim
 	Accumulator    *EventAccumulator
 	Client         *gemini.Client
 	ConversationID string
@@ -388,10 +389,10 @@ func runGenerationAttempts(
 		return generationResult{}, "", err
 	}
 	rebuildable := policy == sessionRebuild || isHistoryKey(sessionKey)
-	if isHistoryKey(sessionKey) && !pool.SessionIdle(sessionKey, requestedModel) {
-		sessionKey = ""
-	}
 	if _, _, _, exists := conversations.get(sessionKey); policy == sessionRebuild && !exists {
+		if sessionKey != "" {
+			trace.Progress("INFO", "", "未找到已确认的会话，使用完整历史重建")
+		}
 		sessionKey = ""
 	}
 	releaseSession := func() {}
@@ -451,6 +452,7 @@ func runGenerationAttempts(
 		excludedAccountIDs[accountID] = struct{}{}
 	}
 	lastAccountID := ""
+	rebuildOnAccount := ""
 	lastFailedAt := time.Time{}
 	lastFailedAccount := ""
 	var lastErr error
@@ -475,8 +477,21 @@ func runGenerationAttempts(
 	retryPending := false
 	for attemptsLeft() {
 		selectionKey := sessionKey
+		requiredAccount := rebuildOnAccount
+		sameAccountRebuild := rebuildOnAccount != ""
 		if newSession {
 			selectionKey = ""
+		} else if sessionKey != "" {
+			_, owner, _, ok := conversations.get(sessionKey)
+			if !ok || owner == "" {
+				if !rebuildable || visibleOutput() {
+					return generationResult{}, "", &gemini.ProtocolError{HTTPStatus: 400, Message: "未知会话标识，请发送完整历史重建会话"}
+				}
+				trace.Progress("INFO", "", "未找到已确认的会话，使用完整历史重建")
+				sessionKey, newSession, requestAttempts = "", true, accountAttempts(availableAccounts)
+				continue
+			}
+			requiredAccount = owner
 		}
 		trace.SetStage("等待账号")
 		excluded := excludedAccountIDs
@@ -488,9 +503,18 @@ func runGenerationAttempts(
 				return generationResult{}, lastAccountID, err
 			}
 		}
-		client, accountID, releaseRequest, err := pool.AcquireForModel(ctx, selectionKey, requestedModel, excluded)
+		acquire := pool.AcquireForModel
+		if requiredAccount != "" {
+			acquire, selectionKey = pool.AcquireForConversation, requiredAccount
+		}
+		client, accountID, releaseRequest, err := acquire(ctx, selectionKey, requestedModel, excluded)
 		if err != nil {
 			return generationResult{}, accountID, err
+		}
+		rebuildOnAccount = ""
+		if client == nil && sameAccountRebuild && !visibleOutput() {
+			trace.Progress("INFO", accountID, "原会话账号不可用，重新选择账号并发送完整历史")
+			continue
 		}
 		if client == nil && bridge.correction == correctReadPromise {
 			return generationResult{}, lastAccountID, lastErr
@@ -504,11 +528,13 @@ func runGenerationAttempts(
 		regenerating = false
 		if client == nil {
 			if sessionKey != "" && !newSession && accountID != "" {
-				if rebuildable {
+				reason := pool.PublicAccountReason(ctx, accountID, requestedModel)
+				if rebuildable && !visibleOutput() {
+					trace.Progress("INFO", accountID, "原会话账号不可用，重新选择账号并发送完整历史", "原因", reason)
 					sessionKey, newSession, requestAttempts = "", true, accountAttempts(availableAccounts)
 					continue
 				}
-				return generationResult{}, accountID, &gemini.ProtocolError{HTTPStatus: 503, Message: fmt.Sprintf("The Gemini Web account that holds this conversation is unavailable (%s) and the conversation has no saved history to continue on another account", pool.PublicAccountReason(ctx, accountID, requestedModel))}
+				return generationResult{}, accountID, &gemini.ProtocolError{HTTPStatus: 503, Message: fmt.Sprintf("The Gemini Web account that holds this conversation is unavailable (%s) and the conversation has no saved history to continue on another account", reason)}
 			}
 			if (lastErr == nil || upstreamStatus(lastErr) == http.StatusTooManyRequests && !quotaSwitchExhausted()) && recoverAccounts() {
 				continue
@@ -534,11 +560,9 @@ func runGenerationAttempts(
 			return runGenerationWithClient(ctx, pool, client, accountID, attemptSessionKey, attemptNewSession, requestedModel, responseID, media, thinkingLevel, bridge, prepare, emit)
 		}
 		var target *hedgeTarget
-		if delay, ok := hedgeDelay(requestedModel); ok && bridge.correction != correctReadPromise && (newSession || rebuildable) {
-			hedgeSessionKey := ""
-			if newSession {
-				hedgeSessionKey = sessionKey
-			}
+		// A slow continuation must not race an unrelated account or a fresh web chat.
+		if delay, ok := hedgeDelay(requestedModel); ok && bridge.correction != correctReadPromise && newSession && !sameAccountRebuild {
+			hedgeSessionKey := sessionKey
 			target = &hedgeTarget{delay: delay, excluded: excludedAccountIDs, run: func(ctx context.Context, client *gemini.Client, accountID string, emit func(gemini.Event) error) (generationResult, error) {
 				return runGenerationWithClient(ctx, pool, client, accountID, hedgeSessionKey, true, requestedModel, responseID, media, thinkingLevel, bridge, prepare, emit)
 			}}
@@ -581,7 +605,9 @@ func runGenerationAttempts(
 		}
 		if errors.Is(err, gemini.ErrConversationLost) && rebuildable && !newSession && !visibleOutput() {
 			trace.AttemptFailed(accountID, upstreamStatus(err), err)
+			trace.Progress("INFO", accountID, "原网页会话无法安全续接，优先在同一账号发送完整历史")
 			retryPending = true
+			rebuildOnAccount = accountID
 			sessionKey, newSession, requestAttempts = "", true, accountAttempts(availableAccounts)
 			continue
 		}
@@ -595,7 +621,7 @@ func runGenerationAttempts(
 			sessionKey, newSession, requestAttempts = "", true, accountAttempts(availableAccounts)
 			continue
 		}
-		if rebuildable && sessionKey != "" && !newSession && (isAccountContextError(err) || errors.Is(err, gemini.ErrGuestAttachments) || retryableAccountError(err) && !visibleOutput()) {
+		if rebuildable && sessionKey != "" && !newSession && !visibleOutput() && (isAccountContextError(err) || errors.Is(err, gemini.ErrGuestAttachments) || retryableAccountError(err)) {
 			transient := gemini.TransientError(err) || isOutputMismatchError(err)
 			isQuota := quotaSwitchError(err)
 			if isQuota && quotaSwitchExhausted() || !isAccountContextError(err) && !errors.Is(err, gemini.ErrGuestAttachments) && !isQuota && !transient && nonQuotaSwitchExhausted() {
@@ -766,7 +792,6 @@ func runGenerationWithClient(
 	}
 	var conversation *gemini.ConversationState
 	continuation := false
-	branch := false
 	contextTokens := 0
 	existingCID := ""
 	if sessionKey != "" {
@@ -782,15 +807,18 @@ func runGenerationWithClient(
 			boundAccountID = accountID
 		} else {
 			continuation = true
-			snapshot := conversation.Snapshot()
-			existingCID = snapshot.CID
-			branch = !conversations.isLatest(snapshot)
+			existingCID = conversation.Snapshot().CID
 		}
 		if boundAccountID != accountID {
 			return generationResult{}, &gemini.ProtocolError{HTTPStatus: 409, Message: "会话绑定账号已变化，请开始新会话"}
 		}
 	}
 	defer conversations.hold(existingCID)()
+	mode := "完整历史"
+	if continuation {
+		mode = "续接"
+	}
+	trace.Progress("DEBUG", accountID, "选择网页会话路径", "模式", mode)
 	prompt, files, err := prepare(client, continuation)
 	trace.SetMedia(len(files))
 	if err != nil {
@@ -885,6 +913,7 @@ func runGenerationWithClient(
 		}
 		return nil
 	}
+	var claim *tipClaim
 	var createdSessions []gemini.ConversationSnapshot
 	err = client.Stream(streamCtx, gemini.GenerateRequest{
 		Prompt:        prompt,
@@ -895,8 +924,18 @@ func runGenerationWithClient(
 		ImageCount:    media.imageCount,
 		Files:         files,
 		Conversation:  conversation,
-		Branch:        branch,
-		ClientTools:   len(bridge.Definitions) > 0,
+		BeginContinuation: func(parent gemini.ConversationSnapshot) (branch bool, err error) {
+			branch, claim, err = conversations.beginContinuation(parent)
+			if parent.CID != "" {
+				if err != nil {
+					trace.Progress("DEBUG", accountID, "网页会话父轮未确认，拒绝增量续接")
+				} else {
+					trace.Progress("DEBUG", accountID, "已验证网页会话父轮", "从原父轮分支", branch)
+				}
+			}
+			return branch, err
+		},
+		ClientTools: len(bridge.Definitions) > 0,
 		OnSession: func(snapshot gemini.ConversationSnapshot) {
 			if snapshot.CID != "" {
 				createdSessions = append(createdSessions, snapshot)
@@ -1027,6 +1066,7 @@ func runGenerationWithClient(
 		}
 	}
 	result := generationResult{
+		claim:         claim,
 		Model:         model.ID,
 		Accumulator:   accumulator,
 		Client:        client,
