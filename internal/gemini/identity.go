@@ -7,6 +7,7 @@ import (
 	"hash/fnv"
 	"math/bits"
 	"strconv"
+	"strings"
 	"time"
 
 	http "github.com/bogdanfinn/fhttp"
@@ -108,11 +109,11 @@ func NewHTTPClient(idle time.Duration, proxyURL string, major int) (tls_client.H
 	if err != nil {
 		return nil, err
 	}
-	return build.httpClient(idle, tls_client.WithProxyUrl(proxyURL))
+	return build.httpClient(idle, proxyURL)
 }
 
-// httpClient 创建该构建的客户端，请求连续 idle 没有收发数据时取消，connect 给出代理或建立 TCP 连接的方式：https 请求经 Chrome HTTP/2 传输，扩展顺序与 Chrome 一样每条连接随机排列，HEADERS 帧的权重按 priority 请求头、依赖按连接上仍打开的流与 Chrome 网络栈一致
-func (b *chromeBuild) httpClient(idle time.Duration, connect tls_client.HttpClientOption) (tls_client.HttpClient, error) {
+// httpClient 创建该构建的客户端，请求连续 idle 没有收发数据时取消，proxyURL 为空时直连：https 请求经 Chrome HTTP/2 传输，扩展顺序与 Chrome 一样每条连接随机排列，HEADERS 帧的权重按 priority 请求头、依赖按连接上仍打开的流与 Chrome 网络栈一致
+func (b *chromeBuild) httpClient(idle time.Duration, proxyURL string) (tls_client.HttpClient, error) {
 	profile := b.clientProfile()
 	jar := newAtomicCookieJar(newCookieJar())
 	base, err := tls_client.NewHttpClient(tls_client.NewNoopLogger(),
@@ -121,12 +122,12 @@ func (b *chromeBuild) httpClient(idle time.Duration, connect tls_client.HttpClie
 		tls_client.WithRandomTLSExtensionOrder(),
 		tls_client.WithNotFollowRedirects(),
 		tls_client.WithCookieJar(jar),
-		connect,
+		tls_client.WithProxyUrl(proxyURL),
 	)
 	if err != nil {
 		return nil, err
 	}
-	transport := newChromeTransport(base.GetDialer(), profile)
+	transport := newChromeTransport(base.GetDialer(), profile, strings.TrimSpace(proxyURL) == "")
 	noRedirect := func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	return &chromeClient{
 		HttpClient: base,
