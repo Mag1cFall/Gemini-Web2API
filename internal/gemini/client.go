@@ -180,7 +180,7 @@ func NewClient(source AccountSource, proxyURL string, saveHistory bool) (*Client
 	if err != nil {
 		return nil, err
 	}
-	httpClient, err := chrome.httpClient(upstreamIdleTimeout, tls_client.WithProxyUrl(proxyURL))
+	httpClient, err := chrome.httpClient(upstreamIdleTimeout, proxyURL)
 	if err != nil {
 		return nil, fmt.Errorf("create HTTP client: %w", err)
 	}
