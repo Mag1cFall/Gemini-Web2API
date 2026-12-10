@@ -85,6 +85,10 @@ func historyKeys(principal, system string, bridge ToolBridge, turns []historyTur
 	if bridge.disallowsHostedTools() {
 		tools = nil
 	}
+	defaults := toolSchemaDefaults(tools)
+	if len(defaults) > 0 {
+		turns = normalizeHistoryTurns(turns, defaults)
+	}
 	data, _ := json.Marshal(struct {
 		Version   int              `json:"v"` // Old persisted keys did not distinguish tool result bindings.
 		Principal string           `json:"p"` // Opaque authenticated namespace; never store the API key.
@@ -96,6 +100,9 @@ func historyKeys(principal, system string, bridge ToolBridge, turns []historyTur
 	prefix := data[:len(data)-len("]}")]
 	keys := make([]string, 0, len(replies))
 	for _, reply := range replies {
+		if len(defaults) > 0 {
+			reply = normalizeHistoryTurn(reply, defaults)
+		}
 		encoded, _ := json.Marshal(reply)
 		hash := sha256.New()
 		hash.Write(prefix)
@@ -107,6 +114,139 @@ func historyKeys(principal, system string, bridge ToolBridge, turns []historyTur
 		keys = append(keys, historyKeyPrefix+hex.EncodeToString(hash.Sum(nil)[:16]))
 	}
 	return keys
+}
+
+// toolSchemaDefaults 提取各工具参数 Schema 中声明了 default 的顶层属性及其规范化 JSON 值，用于消除客户端回传时自动补齐的默认值差异
+func toolSchemaDefaults(tools []ToolDefinition) map[string]map[string][]byte {
+	var result map[string]map[string][]byte
+	for _, tool := range tools {
+		if len(tool.Parameters) == 0 {
+			continue
+		}
+		var schema struct {
+			Properties map[string]map[string]json.RawMessage `json:"properties"`
+		}
+		if json.Unmarshal(tool.Parameters, &schema) != nil || len(schema.Properties) == 0 {
+			continue
+		}
+		for prop, spec := range schema.Properties {
+			rawDefault, ok := spec["default"]
+			if !ok {
+				continue
+			}
+			canon := canonicalDefaultJSON(rawDefault)
+			if len(canon) == 0 {
+				continue
+			}
+			if result == nil {
+				result = make(map[string]map[string][]byte)
+			}
+			if result[tool.Name] == nil {
+				result[tool.Name] = make(map[string][]byte)
+			}
+			result[tool.Name][prop] = canon
+		}
+	}
+	return result
+}
+
+func canonicalDefaultJSON(raw json.RawMessage) []byte {
+	trimmed := bytes.TrimSpace(raw)
+	if bytes.Equal(trimmed, []byte("null")) {
+		return []byte("null")
+	}
+	return canonicalJSON(raw)
+}
+
+func normalizeHistoryTurns(turns []historyTurn, defaults map[string]map[string][]byte) []historyTurn {
+	var copied []historyTurn
+	for i, turn := range turns {
+		normalized := normalizeHistoryTurn(turn, defaults)
+		if copied != nil {
+			copied[i] = normalized
+			continue
+		}
+		if len(turn.Calls) > 0 && !historyCallsEqual(turn.Calls, normalized.Calls) {
+			copied = make([]historyTurn, len(turns))
+			copy(copied, turns)
+			copied[i] = normalized
+		}
+	}
+	if copied != nil {
+		return copied
+	}
+	return turns
+}
+
+func normalizeHistoryTurn(turn historyTurn, defaults map[string]map[string][]byte) historyTurn {
+	if len(turn.Calls) == 0 {
+		return turn
+	}
+	var copied []historyCall
+	for i, call := range turn.Calls {
+		toolDefs := defaults[call.Name]
+		if len(toolDefs) == 0 || len(call.Arguments) == 0 {
+			if copied != nil {
+				copied[i] = call
+			}
+			continue
+		}
+		stripped, changed := stripSchemaDefaults(call.Arguments, toolDefs)
+		if !changed {
+			if copied != nil {
+				copied[i] = call
+			}
+			continue
+		}
+		if copied == nil {
+			copied = make([]historyCall, len(turn.Calls))
+			copy(copied, turn.Calls)
+		}
+		call.Arguments = stripped
+		copied[i] = call
+	}
+	if copied != nil {
+		turn.Calls = copied
+	}
+	return turn
+}
+
+func historyCallsEqual(a, b []historyCall) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].Name != b[i].Name || !bytes.Equal(a[i].Arguments, b[i].Arguments) {
+			return false
+		}
+	}
+	return true
+}
+
+func stripSchemaDefaults(raw json.RawMessage, defaults map[string][]byte) (json.RawMessage, bool) {
+	var obj map[string]json.RawMessage
+	if json.Unmarshal(raw, &obj) != nil || len(obj) == 0 {
+		return raw, false
+	}
+	changed := false
+	for k, v := range obj {
+		def, ok := defaults[k]
+		if !ok {
+			continue
+		}
+		if bytes.Equal(canonicalDefaultJSON(v), def) {
+			delete(obj, k)
+			changed = true
+		}
+	}
+	if !changed {
+		return raw, false
+	}
+	encoded, err := json.Marshal(obj)
+	if err != nil {
+		return raw, false
+	}
+	return canonicalJSON(encoded), true
 }
 
 // continuedHistoryKey 返回请求历史到最后一个 assistant 轮为止的会话键，该键已登记到网页会话时可按增量续接，否则或续接官网会话开关关闭时返回空

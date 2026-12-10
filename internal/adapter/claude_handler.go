@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/Mag1cFall/Gemini-Web2API/internal/balancer"
 	"github.com/Mag1cFall/Gemini-Web2API/internal/claude"
@@ -403,6 +404,10 @@ func buildClaudePrompt(c *gin.Context, client *gemini.Client, request claude.Cla
 			}
 		}
 	}
+	activeUserMsg := -1
+	if !continuation {
+		activeUserMsg = claudeActiveUserMessageIndex(messages)
+	}
 	turns := make([]transcriptTurn, 0, len(messages)+1)
 	var files []gemini.FileData
 	if !continuation {
@@ -413,10 +418,15 @@ func buildClaudePrompt(c *gin.Context, client *gemini.Client, request claude.Cla
 		}
 	}
 	toolNames := claudeToolNames(request.Messages)
-	for _, message := range messages {
-		content, attachments, err := decodeMessageContent(c.Request.Context(), message.Content, client, toolNames)
+	activeUserTurn := -1
+	for i, message := range messages {
+		includeMedia := continuation || activeUserMsg <= 0 || i >= activeUserMsg
+		content, attachments, err := decodeMessageContentWithMedia(c.Request.Context(), message.Content, client, toolNames, includeMedia)
 		if err != nil {
 			return "", nil, err
+		}
+		if !continuation && i == activeUserMsg {
+			activeUserTurn = len(turns)
 		}
 		turns = append(turns, transcriptTurn{Role: transcriptRole(message.Role), Text: content})
 		files = append(files, attachments...)
@@ -436,8 +446,74 @@ func buildClaudePrompt(c *gin.Context, client *gemini.Client, request claude.Cla
 			}
 		}
 	}
+	if !continuation {
+		prompt, files := claudeReplayPrompt(turns, activeUserTurn, suffix, files)
+		return prompt, files, nil
+	}
 	prompt, files := transcriptPrompt(turns, suffix, files)
 	return prompt, files, nil
+}
+
+// claudeActiveUserMessageIndex 返回全量重建时最后一个真实用户提问（非 tool_result）的下标，用于跳过更早历史轮次的旧图上传并锚定当前任务
+func claudeActiveUserMessageIndex(messages []claude.Message) int {
+	fallback := -1
+	for i := len(messages) - 1; i >= 0; i-- {
+		if transcriptRole(messages[i].Role) != "user" {
+			continue
+		}
+		if fallback < 0 {
+			fallback = i
+		}
+		if !isClaudeToolResultMessage(messages[i].Content) {
+			return i
+		}
+	}
+	return fallback
+}
+
+func isClaudeToolResultMessage(raw json.RawMessage) bool {
+	var parts []struct {
+		Type string `json:"type"`
+	}
+	if json.Unmarshal(raw, &parts) != nil {
+		return false
+	}
+	for _, part := range parts {
+		if part.Type == "tool_result" {
+			return true
+		}
+	}
+	return false
+}
+
+// claudeReplayPrompt 在全量重建时标出当前用户任务；超长时把更早历史归档到 message.txt，将当前任务与后续工具结果保留在正文
+func claudeReplayPrompt(turns []transcriptTurn, activeUserTurn int, suffix string, files []gemini.FileData) (string, []gemini.FileData) {
+	hasPriorHistory := false
+	for i := 0; i < activeUserTurn; i++ {
+		if turns[i].Role != "system" {
+			hasPriorHistory = true
+			break
+		}
+	}
+	if hasPriorHistory && activeUserTurn >= 0 && activeUserTurn < len(turns) {
+		turns[activeUserTurn].Text = "[Current user request]\n" + turns[activeUserTurn].Text
+	}
+	prompt := renderTranscript(turns, suffix)
+	if utf8.RuneCountInString(prompt) <= gemini.MaxPromptLength {
+		return prompt, files
+	}
+	archive := func(body string) []gemini.FileData {
+		file := gemini.FileData{FileName: "message.txt", MimeType: "text/plain"}
+		file.Data = []byte(body)
+		return append(files, file)
+	}
+	if hasPriorHistory && activeUserTurn > 0 {
+		inline := fmt.Sprintf("Earlier conversation history is in attachment %d (message.txt). Continue with the following messages.\n\n", len(files)+1) + renderTranscript(turns[activeUserTurn:], suffix)
+		if utf8.RuneCountInString(inline) <= gemini.MaxPromptLength {
+			return inline, archive(renderTranscript(turns[:activeUserTurn], ""))
+		}
+	}
+	return transcriptPrompt(turns, suffix, files)
 }
 
 // claudeMessageText 返回消息内容中的文字
