@@ -341,7 +341,7 @@
   "取 off、0 或正整数": "Mögliche Werte: off, 0 oder eine positive Ganzzahl",
   "取 off、auto 或正整数秒": "Mögliche Werte: off, auto oder eine positive Ganzzahl in Sekunden",
   "取 off 或正整数秒": "Mögliche Werte: off oder eine positive Ganzzahl in Sekunden",
-  "取 round-robin 或 fill-first": "Mögliche Werte: round-robin oder fill-first",
+  "取 round-robin、fill-first 或 least-used": "Mögliche Werte: round-robin, fill-first oder least-used",
   "取 text 或 json": "Mögliche Werte: text oder json",
   "取值": "Wert",
   "另一方先返回首事件": "Erstes Ereignis zuerst von der Gegenseite zurückgegeben",

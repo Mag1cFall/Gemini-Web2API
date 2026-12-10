@@ -341,7 +341,7 @@
   "取 off、0 或正整数": "off, 0 또는 양의 정수 사용",
   "取 off、auto 或正整数秒": "off, auto 또는 양의 정수(초) 사용",
   "取 off 或正整数秒": "off 또는 양의 정수(초) 사용",
-  "取 round-robin 或 fill-first": "round-robin 또는 fill-first 사용",
+  "取 round-robin、fill-first 或 least-used": "round-robin, fill-first 또는 least-used 사용",
   "取 text 或 json": "text 또는 json 사용",
   "取值": "값",
   "另一方先返回首事件": "상대 요청이 첫 이벤트를 먼저 반환함",

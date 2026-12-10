@@ -69,6 +69,9 @@ type accountEntry struct {
 	ConsecutiveFails    int
 	// registered 是账号的登记序号
 	registered int
+	// usageFetchedAt 与 dispatches 记录自上次用量刷新以来的派发次数，用于 least-used 在刷新间隔内分散请求
+	usageFetchedAt time.Time
+	dispatches     int
 }
 
 // ModelCooldown 是单个模型的冷却
@@ -146,7 +149,15 @@ const (
 	RoundRobin = "round-robin"
 	// FillFirst 优先使用排在前面且有空闲请求槽的账号
 	FillFirst = "fill-first"
+	// LeastUsed 优先使用官网用量比例最低的账号
+	LeastUsed = "least-used"
 )
+
+// leastUsedBand 是 least-used 把用量差距视为同档的阈值
+const leastUsedBand = 0.05
+
+// leastUsedDispatchWeight 是两次官网用量刷新之间每次派发叠加的临时用量权重，避免刷新空窗期内请求集中到同一账号
+const leastUsedDispatchWeight = 0.01
 
 // AccountPool 在健康账号之间调度请求并维护账号状态、冷却与显式会话粘性
 type AccountPool struct {
@@ -523,6 +534,7 @@ func (p *AccountPool) nextRequiredAccount(accountID, modelID string, excluded ma
 		return nil
 	}
 	entry.LastUsed = now
+	noteDispatch(entry)
 	return entry.Client
 }
 
@@ -619,6 +631,7 @@ func (p *AccountPool) NextForModelExcluding(sessionKey string, modelID string, e
 			_, excluded := excludedAccountIDs[binding.AccountID]
 			if entry != nil && !excluded && p.schedulable(entry, now, modelID) {
 				entry.LastUsed = now
+				noteDispatch(entry)
 				p.sessions[sessionKey] = sessionBinding{AccountID: entry.AccountID, ExpiresAt: now.Add(p.sessionTTL)}
 				return entry.Client, entry.AccountID
 			}
@@ -632,6 +645,7 @@ func (p *AccountPool) NextForModelExcluding(sessionKey string, modelID string, e
 	}
 
 	entry.LastUsed = now
+	noteDispatch(entry)
 	if sessionKey != "" {
 		p.sessions[sessionKey] = sessionBinding{AccountID: entry.AccountID, ExpiresAt: now.Add(p.sessionTTL)}
 	}
@@ -1393,6 +1407,16 @@ func (p *AccountPool) nextFrom(now time.Time, modelID string, excludedAccountIDs
 				maxContextWindow = max(maxContextWindow, entry.Client.ContextWindow())
 			}
 		}
+		if maxContextWindow < 0 {
+			continue
+		}
+		if p.strategy == LeastUsed {
+			if entry, idx := p.pickLeastUsed(now, start, candidate, maxContextWindow); entry != nil {
+				p.index = idx + 1
+				return entry
+			}
+			continue
+		}
 		for offset := uint64(0); offset < uint64(len(p.entries)); offset++ {
 			idx := (start + offset) % uint64(len(p.entries))
 			entry := p.entries[idx]
@@ -1403,6 +1427,127 @@ func (p *AccountPool) nextFrom(now time.Time, modelID string, excludedAccountIDs
 		}
 	}
 	return nil
+}
+
+// pickLeastUsed 从满足条件的候选中按有效五小时用量从低到高选号：同在 leastUsedBand 内再按周用量比较，仍相近时按轮询顺序分散；无用量数据的账号按同批均值参与比较
+func (p *AccountPool) pickLeastUsed(now time.Time, start uint64, candidate func(*accountEntry) bool, maxContextWindow int) (*accountEntry, uint64) {
+	type scored struct {
+		idx      int
+		entry    *accountEntry
+		cur      float64
+		hasCur   bool
+		week     float64
+		hasWeek  bool
+		effCur   float64
+		baseWeek float64
+	}
+	var items []scored
+	var curSum, weekSum float64
+	var curCount, weekCount int
+	for idx, entry := range p.entries {
+		if !candidate(entry) || entry.Client.ContextWindow() != maxContextWindow {
+			continue
+		}
+		syncUsageDispatches(entry)
+		item := scored{idx: idx, entry: entry}
+		if usage := entry.Client.CachedUsage(); usage != nil {
+			item.cur, item.hasCur = windowRatio(usage.Current, now)
+			item.week, item.hasWeek = windowRatio(usage.Weekly, now)
+			if item.hasCur {
+				curSum += item.cur
+				curCount++
+			}
+			if item.hasWeek {
+				weekSum += item.week
+				weekCount++
+			}
+		}
+		items = append(items, item)
+	}
+	if len(items) == 0 {
+		return nil, 0
+	}
+	if len(items) == 1 {
+		return items[0].entry, uint64(items[0].idx)
+	}
+	avgCur, avgWeek := 0.0, 0.0
+	if curCount > 0 {
+		avgCur = curSum / float64(curCount)
+	}
+	if weekCount > 0 {
+		avgWeek = weekSum / float64(weekCount)
+	}
+	minEffCur := 0.0
+	for i := range items {
+		baseCur := avgCur
+		if items[i].hasCur {
+			baseCur = items[i].cur
+		}
+		items[i].effCur = baseCur + float64(items[i].entry.dispatches)*leastUsedDispatchWeight
+		items[i].baseWeek = avgWeek
+		if items[i].hasWeek {
+			items[i].baseWeek = items[i].week
+		}
+		if i == 0 || items[i].effCur < minEffCur {
+			minEffCur = items[i].effCur
+		}
+	}
+	inCurBand := make([]bool, len(items))
+	minWeek := 0.0
+	firstWeek := true
+	for i := range items {
+		if items[i].effCur <= minEffCur+leastUsedBand {
+			inCurBand[i] = true
+			if firstWeek || items[i].baseWeek < minWeek {
+				minWeek = items[i].baseWeek
+				firstWeek = false
+			}
+		}
+	}
+	finalists := make(map[int]*accountEntry, len(items))
+	for i := range items {
+		if inCurBand[i] && items[i].baseWeek <= minWeek+leastUsedBand {
+			finalists[items[i].idx] = items[i].entry
+		}
+	}
+	n := uint64(len(p.entries))
+	for offset := uint64(0); offset < n; offset++ {
+		idx := (start + offset) % n
+		if entry, ok := finalists[int(idx)]; ok {
+			return entry, idx
+		}
+	}
+	return nil, 0
+}
+
+// syncUsageDispatches 在官网用量已刷新后清零本周期的临时派发计数
+func syncUsageDispatches(e *accountEntry) {
+	if e.Client == nil {
+		return
+	}
+	if usage := e.Client.CachedUsage(); usage != nil && !usage.FetchedAt.Equal(e.usageFetchedAt) {
+		e.usageFetchedAt = usage.FetchedAt
+		e.dispatches = 0
+	}
+}
+
+// noteDispatch 在账号空闲可接收本次请求时记录一次派发，避免刷新空窗期内请求集中到同一账号
+func noteDispatch(e *accountEntry) {
+	syncUsageDispatches(e)
+	if e.Client != nil && !e.Client.Busy() {
+		e.dispatches++
+	}
+}
+
+// windowRatio 返回窗口当前有效已用比例，已过重置时刻视为 0
+func windowRatio(window *gemini.UsageWindow, now time.Time) (float64, bool) {
+	if window == nil {
+		return 0, false
+	}
+	if !window.ResetAt.IsZero() && !window.ResetAt.After(now) {
+		return 0, true
+	}
+	return max(window.UsedRatio, 0), true
 }
 
 // guest 报告条目是否为访客会话

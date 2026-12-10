@@ -341,7 +341,7 @@
   "取 off、0 或正整数": "Prend off, 0 ou un entier positif",
   "取 off、auto 或正整数秒": "Prend off, auto ou un entier positif en secondes",
   "取 off 或正整数秒": "Prend off ou un entier positif en secondes",
-  "取 round-robin 或 fill-first": "Prend round-robin ou fill-first",
+  "取 round-robin、fill-first 或 least-used": "Prend round-robin, fill-first ou least-used",
   "取 text 或 json": "Prend text ou json",
   "取值": "Valeur",
   "另一方先返回首事件": "Premier événement renvoyé en premier par l'autre requête",

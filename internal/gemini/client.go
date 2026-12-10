@@ -112,6 +112,11 @@ func (c *Client) CachedUsage() *UsageInfo {
 	return c.usage.Load()
 }
 
+// SetCachedUsage 设置缓存的官网用量，供测试注入用量数据
+func (c *Client) SetCachedUsage(usage *UsageInfo) {
+	c.usage.Store(usage)
+}
+
 // slotYieldContextKey 是 context 中请求槽让出协调器的键
 type slotYieldContextKey struct{}
 

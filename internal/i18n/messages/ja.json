@@ -341,7 +341,7 @@
   "取 off、0 或正整数": "off、0 または正の整数を指定",
   "取 off、auto 或正整数秒": "off、auto または正の整数の秒数を指定",
   "取 off 或正整数秒": "off または正の整数の秒数を指定",
-  "取 round-robin 或 fill-first": "round-robin または fill-first を指定",
+  "取 round-robin、fill-first 或 least-used": "round-robin、fill-first または least-used を指定",
   "取 text 或 json": "text または json を指定",
   "取值": "指定値",
   "另一方先返回首事件": "もう一方が先に最初のイベントを返しました",

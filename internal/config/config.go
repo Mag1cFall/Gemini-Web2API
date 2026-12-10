@@ -68,7 +68,7 @@ type Config struct {
 	LogMaxTotalMB int
 	// PerAccountConcurrency 是每个账号同时进行的上游请求数
 	PerAccountConcurrency int
-	// RoutingStrategy 为 round-robin 或 fill-first
+	// RoutingStrategy 为 round-robin、fill-first 或 least-used
 	RoutingStrategy string
 	// AdminAuthEnabled 为 true 时管理端要求登录并接受远程访问
 	AdminAuthEnabled bool
@@ -338,8 +338,8 @@ func Validate(key string, value string) (string, error) {
 		}
 	case "ROUTING_STRATEGY":
 		value = strings.ToLower(value)
-		if value != "round-robin" && value != "fill-first" {
-			return "", errors.New("取 round-robin 或 fill-first")
+		if value != "round-robin" && value != "fill-first" && value != "least-used" {
+			return "", errors.New("取 round-robin、fill-first 或 least-used")
 		}
 	case "MAX_ACCOUNT_SWITCHES":
 		if number, err := strconv.Atoi(value); value != "" && (err != nil || number < 0) {

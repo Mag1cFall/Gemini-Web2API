@@ -147,6 +147,8 @@ func (p *AccountPool) TryAcquireIdle(ctx context.Context, modelID string, exclud
 		}
 		if release, ok := entry.Client.TryAcquireRequest(); ok {
 			entry.LastUsed = now
+			syncUsageDispatches(entry)
+			entry.dispatches++
 			return entry.Client, entry.AccountID, release
 		}
 	}
