@@ -15,7 +15,7 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-func TestClaudeClientSessionPinsAccountButNotAnUnmatchedParent(t *testing.T) {
+func TestClaudeClientSessionIsolatesHistoryWithoutPinningNewConversations(t *testing.T) {
 	prev := continueSession.Swap(true)
 	t.Cleanup(func() { continueSession.Store(prev) })
 	const id = "89ed479b-a1f2-4d10-8ee2-c34fb7083e6e"

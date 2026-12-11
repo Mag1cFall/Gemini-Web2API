@@ -27,7 +27,7 @@ const redeclareToolsThreshold = 200_000
 
 type clientSessionKey struct{}
 
-// A client session identifies an account routing group, not an upstream parent.
+// A client session isolates implicit history matching per client session without pinning new conversations to one account.
 func bindClientSession(c *gin.Context, userID string) {
 	if !continueSession.Load() {
 		return

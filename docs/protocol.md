@@ -1925,7 +1925,7 @@ Anthropic Messages 的 `messages` 可以为空，只有 `system` 时按 system �
 会话续接开关 `GEMINI_CONTINUE_SESSION`：
 
 - **打开**：会话登记（CID、RID、RCID、续接令牌、轮数、模型 mode、所属账号与上下文 token 数）写入 `data/requests.db` 的 `sessions` 表并按到期时间清理；启动时恢复未过期的会话，所属账号就绪后重新绑定，`previous_response_id` 与会话 ID 在 `SESSION_TTL` 内继续同一网页会话
-- **Claude Code 经代理**：没有显式续接标识时，原生 `/v1/messages` 支持从 `metadata.user_id` 提取 Claude Code 会话 UUID；Messages 和 Chat Completions 也接受透传的 `X-Claude-Code-Session-Id`。该标识只在账号池内维持按 API key 隔离的账号绑定，并给隐式历史分组，不当作已经确认的网页会话。历史精确匹配才发增量；未匹配则把完整输入发给原账号，账号确实不可用时才重新选号。账号绑定在本次进程的 `SESSION_TTL` 内有效。New API 建议给 Claude Code 用独立的 Anthropic 渠道（保留原生元数据）；若保留 OpenAI 转换渠道，则须显式透传会话头。不带会话标识的请求仍走原来的严格历史匹配。
+- **Claude Code 经代理**：没有显式续接标识时，原生 `/v1/messages` 支持从 `metadata.user_id` 提取 Claude Code 会话 UUID；Messages 和 Chat Completions 也接受透传的 `X-Claude-Code-Session-Id`。该标识只用于按 API key 与会话给隐式历史分组隔离（防串话），不当作已经确认的网页会话，也不把新建对话（如并发子代理）强绑到单一账号。历史精确匹配时自动回到原账号发增量；未匹配的新对话按当前路由策略在账号池中自由选号。New API 建议给 Claude Code 用独立的 Anthropic 渠道（保留原生元数据）；若保留 OpenAI 转换渠道，则须显式透传会话头。不带会话标识的请求仍走原来的严格历史匹配。
 - **关闭**：每个请求新建网页会话，响应不带会话 ID 与 `X-Conversation-ID` 响应头
   - Responses 的 `previous_response_id` 以响应链重建完整输入，指向的响应没有保存时返回 404
   - `conversation` 以 `stored_responses` 中记录同一 `conversation` 的全部响应按创建时间重建完整输入，没有已保存的响应时作为新对话发送，本轮响应以该 `conversation` 保存
