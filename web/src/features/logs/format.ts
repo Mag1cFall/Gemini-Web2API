@@ -1,4 +1,4 @@
-import type { RequestUsage } from '@/features/requests/types'
+import type { RequestInfo } from '@/features/requests/types'
 import { fill, serverText } from '@/lib/i18n'
 
 // timeFormat 是时间线与实时日志行的 24 小时制时分秒
@@ -79,15 +79,23 @@ export function cardReason(raw: string, messages: ReasonMessages): string {
   return translated
 }
 
-// averageSpeed 按首块之后收到的 token 与首块之后的耗时计算输出速度，整段输出都在首块到齐时不显示速度
-export function averageSpeed(
-  usage: RequestUsage | undefined,
-  firstEventMs: number | undefined,
-  durationMs: number,
-): number | undefined {
-  const tokens = usage?.after_first_tokens ?? 0
-  if (tokens <= 0 || firstEventMs === undefined || firstEventMs <= 0) return undefined
-  const seconds = (durationMs - firstEventMs) / 1000
-  if (seconds <= 0) return undefined
-  return tokens / seconds
+// 仅使用上游正文首末快照，不根据旧版请求用量和总耗时推算速度。
+export function upstreamTextStats(
+  request: Pick<RequestInfo, 'state' | 'duration_ms' | 'upstream_text'>,
+) {
+  const sample = request.upstream_text
+  if (!sample || request.state !== 'completed') return undefined
+  const { first_ms, last_ms, after_first_estimated_tokens, after_first_bytes } = sample
+  if (first_ms < 0 || last_ms < first_ms || last_ms > request.duration_ms) return undefined
+  const seconds = sample.span_us / 1_000_000
+  const measurable = last_ms > first_ms && sample.span_us >= 1000 && after_first_bytes > 0
+  return {
+    firstMs: first_ms,
+    tailMs: request.duration_ms - last_ms,
+    bytesPerSecond: measurable ? after_first_bytes / seconds : undefined,
+    tokensPerSecond:
+      measurable && after_first_estimated_tokens > 0
+        ? after_first_estimated_tokens / seconds
+        : undefined,
+  }
 }

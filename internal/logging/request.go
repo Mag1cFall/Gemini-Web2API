@@ -66,6 +66,15 @@ type Attempt struct {
 	FailureSource string `json:"failure_source,omitempty"`
 }
 
+// UpstreamText 是成功尝试中主候选的正文观测。时间相对请求开始，计数不含首块。
+type UpstreamText struct {
+	FirstMS                   int64 `json:"first_ms"`
+	LastMS                    int64 `json:"last_ms"`
+	SpanUS                    int64 `json:"span_us"`
+	AfterFirstEstimatedTokens int   `json:"after_first_estimated_tokens"`
+	AfterFirstBytes           int   `json:"after_first_bytes"`
+}
+
 // RequestInfo 是请求的阶段、账号、用量与结果
 type RequestInfo struct {
 	ID                  string    `json:"id"`
@@ -101,6 +110,8 @@ type RequestInfo struct {
 	Attempts            []Attempt `json:"attempts,omitempty"`
 	UpstreamBytes       int64     `json:"upstream_bytes,omitempty"`
 	Heartbeats          int       `json:"heartbeats,omitempty"`
+
+	UpstreamText *UpstreamText `json:"upstream_text,omitempty"`
 }
 
 // Request 跟踪一次公开 API 请求从进入服务到结束的全部阶段
@@ -125,6 +136,7 @@ type Request struct {
 	stallLogged    time.Time
 	stalled        bool
 	finished       bool
+	results        int // 单请求多次生成（如 n > 1）不能用某一次正文代表整个请求。
 	// failedUsage 是失败尝试的用量之和
 	failedUsage Usage
 	// afterFirstTokens 是最终尝试在首个上游分块之后到达的输出 token 数
@@ -520,6 +532,28 @@ func (r *Request) SetUsage(input int, reasoning int, reply int) {
 	r.mu.Unlock()
 }
 
+// SetUpstreamText 只保存计数和时间，不保存正文；不足 1 ms 的突发不外推速率。
+func (r *Request) SetUpstreamText(first, last time.Time, tokens, bytes int) {
+	if r = r.self(); r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if first.IsZero() || first.Before(r.started) || last.Before(first) {
+		return
+	}
+	sample := &UpstreamText{
+		FirstMS: first.Sub(r.started).Milliseconds(),
+		LastMS:  last.Sub(r.started).Milliseconds(),
+		SpanUS:  last.Sub(first).Microseconds(),
+	}
+	if sample.SpanUS >= 1000 && bytes > 0 {
+		sample.AfterFirstEstimatedTokens = max(0, tokens)
+		sample.AfterFirstBytes = bytes
+	}
+	r.info.UpstreamText = sample
+}
+
 // SetAfterFirstTokens 记录最终尝试在首个上游分块之后到达的输出 token 数
 func (r *Request) SetAfterFirstTokens(tokens int) {
 	if r = r.self(); r == nil {
@@ -561,6 +595,7 @@ func (r *Request) SetResult(providerModel string, conversationID string, finishR
 		return
 	}
 	r.mu.Lock()
+	r.results++
 	r.info.ProviderModel, r.info.ConversationID = providerModel, conversationID
 	if finishReason != "" {
 		r.info.FinishReason = finishReason
@@ -719,14 +754,15 @@ func finishMessage(info RequestInfo, stage string) (string, string, []Field) {
 			usage = fmt.Sprintf("输入 %d · 思考 %d · 回复 %d", info.Usage.InputTokens, info.Usage.ReasoningTokens, info.Usage.ReplyTokens)
 		}
 		fields = append(fields, "", usage)
-		firstEventMS := info.AttemptFirstEventMS
-		if firstEventMS == 0 && len(info.Attempts) == 0 {
-			firstEventMS = info.FirstEventMS
-		}
-		if info.Usage.AfterFirstTokens > 0 && firstEventMS > 0 {
-			if seconds := float64(info.DurationMS-firstEventMS) / 1000; seconds > 0 {
-				fields = append(fields, "", fmt.Sprintf("%.1f tokens/s", float64(info.Usage.AfterFirstTokens)/seconds))
+	}
+	if sample := info.UpstreamText; sample != nil && info.State == StateCompleted {
+		fields = append(fields, "上游首段正文", time.Duration(sample.FirstMS)*time.Millisecond,
+			"正文后收尾", time.Duration(max(0, info.DurationMS-sample.LastMS))*time.Millisecond)
+		if seconds := float64(sample.SpanUS) / 1e6; sample.SpanUS >= 1000 && sample.AfterFirstBytes > 0 {
+			if sample.AfterFirstEstimatedTokens > 0 {
+				fields = append(fields, "上游正文估速", fmt.Sprintf("%.1f tokens/s", float64(sample.AfterFirstEstimatedTokens)/seconds))
 			}
+			fields = append(fields, "上游正文", fmt.Sprintf("%.1f B/s", float64(sample.AfterFirstBytes)/seconds))
 		}
 	}
 	if info.Thinking != "" {
@@ -744,6 +780,9 @@ func finishMessage(info RequestInfo, stage string) (string, string, []Field) {
 func (r *Request) snapshotLocked(now time.Time) RequestInfo {
 	info := r.info
 	info.DurationMS = now.Sub(r.started).Milliseconds()
+	if info.State != StateCompleted || r.results > 1 {
+		info.UpstreamText = nil
+	}
 	info.Attempts = append([]Attempt(nil), r.info.Attempts...)
 	if r.info.Usage != nil {
 		usage := *r.info.Usage

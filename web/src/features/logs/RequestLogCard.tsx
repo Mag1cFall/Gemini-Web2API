@@ -3,7 +3,7 @@ import { type ReactNode, useId, useState } from 'react'
 
 import { Collapse } from '@/components/ui/collapse'
 import { type LogRow, logText } from '@/features/logs/filter'
-import { averageSpeed, cardReason, timeFormat } from '@/features/logs/format'
+import { cardReason, timeFormat, upstreamTextStats } from '@/features/logs/format'
 import { LogField } from '@/features/logs/LogField'
 import { logsMessages } from '@/features/logs/messages'
 import { runningElapsed } from '@/features/requests/Elapsed'
@@ -147,9 +147,7 @@ export function RequestLogCard({
     formatNumber(Math.round(value * 10 ** digits) / 10 ** digits, language)
   const usage = request.usage
   const attempts = request.attempts ?? []
-  const speedStart =
-    request.attempt_first_event_ms ?? (attempts.length > 0 ? undefined : request.first_event_ms)
-  const speed = averageSpeed(usage, speedStart, request.duration_ms)
+  const textStats = upstreamTextStats(request)
   const filtered =
     account && request.account !== account
       ? attempts.filter((attempt) => attempt.account === account)
@@ -209,8 +207,21 @@ export function RequestLogCard({
           <LogField label={m.reasoning} value={number(usage.reasoning_tokens)} />
           <LogField label={m.reply} value={number(usage.reply_tokens)} />
           <LogField label={m.outputTotal} value={`${number(usage.output_tokens)} tokens`} />
-          {speed !== undefined && (
-            <LogField label={m.averageSpeed} value={`${number(speed, 1)} tokens/s`} />
+          {textStats && (
+            <>
+              <LogField label={m.firstText} value={formatDuration(textStats.firstMs, language)} />
+              {textStats.bytesPerSecond !== undefined && (
+                <LogField
+                  label={m.upstreamText}
+                  value={
+                    (textStats.tokensPerSecond !== undefined
+                      ? `≈${number(textStats.tokensPerSecond, 1)} tokens/s · `
+                      : '') + `${number(textStats.bytesPerSecond, 1)} B/s`
+                  }
+                />
+              )}
+              <LogField label={m.textTail} value={formatDuration(textStats.tailMs, language)} />
+            </>
           )}
           {request.first_event_ms !== undefined && (
             <LogField

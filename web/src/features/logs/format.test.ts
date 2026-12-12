@@ -1,70 +1,48 @@
 import { describe, expect, test } from 'vitest'
 
-import { averageSpeed, cardReason } from './format'
+import { cardReason, upstreamTextStats } from './format'
 import { logsMessages } from './messages'
 
 describe('日志卡片速度与原因格式化', () => {
   const m = logsMessages['zh-CN']
 
-  test('平均速度按首块之后的 token 与时间计算，整段输出在首块到齐时不显示速度', () => {
-    expect(
-      averageSpeed(
-        {
-          input_tokens: 10,
-          reasoning_tokens: 0,
-          reply_tokens: 100,
-          output_tokens: 100,
-          after_first_tokens: 99,
-          total_tokens: 110,
-        },
-        500,
-        1500,
-      ),
-    ).toBeCloseTo(99.0, 5)
-
-    expect(
-      averageSpeed(
-        {
-          input_tokens: 10,
-          reasoning_tokens: 0,
-          reply_tokens: 100,
-          output_tokens: 100,
-          after_first_tokens: 1,
-          total_tokens: 110,
-        },
-        500,
-        1500,
-      ),
-    ).toBeCloseTo(1.0, 5)
-
-    expect(
-      averageSpeed(
-        {
-          input_tokens: 10,
-          reasoning_tokens: 0,
-          reply_tokens: 100,
-          output_tokens: 100,
-          after_first_tokens: 0,
-          total_tokens: 110,
-        },
-        500,
-        501,
-      ),
-    ).toBeUndefined()
-
-    expect(
-      averageSpeed(
-        {
-          input_tokens: 10,
-          reasoning_tokens: 0,
-          reply_tokens: 100,
-          output_tokens: 100,
-          total_tokens: 110,
-        },
-        500,
-        501,
-      ),
-    ).toBeUndefined()
+  test('上游正文只计首末正文间的增量，不把思考、首块或收尾算入速率', () => {
+    const request = {
+      state: 'completed' as const,
+      first_event_ms: 500,
+      duration_ms: 13_000,
+      usage: { output_tokens: 100, after_first_tokens: 99 },
+      upstream_text: {
+        first_ms: 2000,
+        last_ms: 3000,
+        span_us: 1_000_000,
+        after_first_estimated_tokens: 1,
+        after_first_bytes: 3,
+      },
+    }
+    expect(upstreamTextStats(request)).toEqual({
+      firstMs: 2000,
+      tailMs: 10_000,
+      tokensPerSecond: 1,
+      bytesPerSecond: 3,
+    })
+    expect(upstreamTextStats({ ...request, state: 'cancelled' })).toBeUndefined()
+    expect(upstreamTextStats({ ...request, state: 'failed' })).toBeUndefined()
+    expect(upstreamTextStats({ state: 'completed', duration_ms: 13_000 })).toBeUndefined()
+    expect(upstreamTextStats({ ...request, duration_ms: 2500 })).toBeUndefined()
+    const single = upstreamTextStats({
+      ...request,
+      upstream_text: { ...request.upstream_text, last_ms: 2000 },
+    })
+    expect(single?.firstMs).toBe(2000)
+    expect(single?.tokensPerSecond).toBeUndefined()
+    expect(single?.bytesPerSecond).toBeUndefined()
+    const merged = upstreamTextStats({
+      ...request,
+      upstream_text: { ...request.upstream_text, after_first_estimated_tokens: 0 },
+    })
+    expect(merged?.tokensPerSecond).toBeUndefined()
+    expect(merged?.bytesPerSecond).toBe(3)
   })
 
   test('模型不可用错误在卡片正面只显示模型名，不列出全部可用模型', () => {

@@ -43,8 +43,47 @@ type generationResult struct {
 	StopSequence string
 	// Truncated 表示输出达到请求的输出上限后被截断
 	Truncated bool
-	// FirstEventTokens 是首个上游内容分块已包含的输出 token 数，用于扣除首块后计算平均速度
+	// FirstEventTokens 仅用于保留旧版管理日志的 after_first_tokens，不用于测速。
 	FirstEventTokens int
+	textSample       upstreamTextSample
+}
+
+// upstreamTextSample 仅观察本次尝试主候选的上游正文，不代表客户端实际收到的分块。
+type upstreamTextSample struct {
+	first, last     string
+	firstAt, lastAt time.Time
+	rewritten       bool
+}
+
+func (s *upstreamTextSample) observe(event gemini.Event, acc *EventAccumulator, at time.Time) {
+	if event.Kind != gemini.EventText || event.Candidate != 0 || s.rewritten {
+		return
+	}
+	text := acc.Primary().Text
+	if text == s.last || s.firstAt.IsZero() && strings.TrimSpace(text) == "" {
+		return
+	}
+	// 追加事件已由 Apply 拼接。快照改写时先前的分块不再可比，不能按差值测速。
+	if (event.Snapshot != "" || event.Operation != gemini.SnapshotAppend) && !strings.HasPrefix(text, s.last) {
+		s.rewritten = true
+		return
+	}
+	if s.firstAt.IsZero() {
+		s.first, s.firstAt = text, at
+	}
+	s.last, s.lastAt = text, at
+}
+
+func (s *upstreamTextSample) record(trace *logging.Request) {
+	if trace == nil || s.rewritten || s.firstAt.IsZero() {
+		return
+	}
+	// 仅在成功后分词，首末使用相同的本地词表，不混入上游用量或失败尝试。
+	tokens := 0
+	if len(s.last) > len(s.first) {
+		tokens = max(0, tokencount.Text(s.last)-tokencount.Text(s.first))
+	}
+	trace.SetUpstreamText(s.firstAt, s.lastAt, tokens, len(s.last)-len(s.first))
 }
 
 type adapterEmitError struct{ err error }
@@ -343,10 +382,17 @@ func runGeneration(
 	trace.SetUsage(result.Accumulator.Usage.PromptTokens, result.Accumulator.Usage.ThoughtTokens, result.Accumulator.Usage.CompletionTokens)
 	trace.SetAfterFirstTokens(max(0, result.Accumulator.Usage.ThoughtTokens+result.Accumulator.Usage.CompletionTokens-result.FirstEventTokens))
 	trace.SetResult(result.ProviderModel, result.Accumulator.Session.CID, string(result.Accumulator.FinishReason))
+	plainText := !result.Truncated && result.StopSequence == "" && result.Accumulator.FinishReason == gemini.FinishStop
 	if len(bridge.Definitions) > 0 {
 		if _, calls, err := bridge.truncated(result.Truncated).Parse(result.Accumulator.Primary().Text); err == nil {
 			trace.SetToolCalls(len(calls))
+			plainText = plainText && len(calls) == 0
+		} else {
+			plainText = false
 		}
+	}
+	if plainText {
+		result.textSample.record(trace)
 	}
 	return result, accountID, nil
 }
@@ -861,10 +907,12 @@ func runGenerationWithClient(
 	}
 	firstEventSeen := false
 	firstEventTokens := 0
+	var textSample upstreamTextSample
 	handle := func(event gemini.Event) error {
 		if cutter != nil && cutter.matched != "" || limit != nil && limit.hit {
 			return nil
 		}
+		observedAt := time.Now()
 		isContent := false
 		switch event.Kind {
 		case gemini.EventText, gemini.EventThought, gemini.EventCode, gemini.EventMedia, gemini.EventImageProgress:
@@ -881,6 +929,7 @@ func runGenerationWithClient(
 		if err := accumulator.Apply(event); err != nil {
 			return err
 		}
+		textSample.observe(event, accumulator, observedAt)
 		if isContent && !firstEventSeen {
 			firstEventSeen = true
 			firstUsage := estimatedUsage(accumulator, 0)
@@ -1081,6 +1130,7 @@ func runGenerationWithClient(
 	}
 	result.Truncated = truncated
 	result.FirstEventTokens = firstEventTokens
+	result.textSample = textSample
 	return result, nil
 }
 
