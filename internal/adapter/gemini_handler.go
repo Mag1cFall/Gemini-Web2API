@@ -186,7 +186,7 @@ func GeminiRouterHandler(pool *balancer.AccountPool, store *requestdb.Store) gin
 		if sessionKey == "" {
 			system = geminiSystemText(request.SystemInstruction)
 			turns = geminiHistoryTurns(request.Contents)
-			sessionKey = continuedHistoryKey(system, bridge, turns)
+			sessionKey = continuedHistoryKey(c.Request.Context(), system, bridge, turns)
 		}
 		responseID := fmt.Sprintf("resp_%d", time.Now().UnixNano())
 		streaming := method == "streamGenerateContent"
@@ -247,7 +247,7 @@ func GeminiRouterHandler(pool *balancer.AccountPool, store *requestdb.Store) gin
 					return
 				}
 				if index == 0 {
-					rememberHistory(pool, result, system, bridge, turns, projection)
+					rememberHistory(c.Request.Context(), pool, result, system, bridge, turns, projection)
 				}
 				response["candidates"].([]gin.H)[0]["index"] = index
 				if pages := requestPages(c); len(pages) > 0 {
@@ -286,7 +286,7 @@ func GeminiRouterHandler(pool *balancer.AccountPool, store *requestdb.Store) gin
 				return
 			}
 			if index == 0 {
-				rememberHistory(pool, result, system, bridge, turns, nil)
+				rememberHistory(c.Request.Context(), pool, result, system, bridge, turns, nil)
 			}
 			usage = addUsage(usage, result.Accumulator.Usage)
 			if index == 0 {

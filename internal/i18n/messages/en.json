@@ -341,7 +341,7 @@
   "取 off、0 或正整数": "Accepts off, 0, or a positive integer",
   "取 off、auto 或正整数秒": "Accepts off, auto, or a positive integer in seconds",
   "取 off 或正整数秒": "Accepts off or a positive integer in seconds",
-  "取 round-robin 或 fill-first": "Accepts round-robin or fill-first",
+  "取 round-robin、fill-first 或 least-used": "Accepts round-robin, fill-first, or least-used",
   "取 text 或 json": "Accepts text or json",
   "取值": "Value",
   "另一方先返回首事件": "Other request returned first event first",

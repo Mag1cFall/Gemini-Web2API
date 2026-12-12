@@ -3,13 +3,14 @@ package adapter
 import (
 	"bytes"
 	"cmp"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
-	"time"
+	"unicode/utf8"
 
 	"github.com/Mag1cFall/Gemini-Web2API/internal/balancer"
 	"github.com/Mag1cFall/Gemini-Web2API/internal/claude"
@@ -17,6 +18,9 @@ import (
 	"github.com/Mag1cFall/Gemini-Web2API/internal/logging"
 	"github.com/gin-gonic/gin"
 )
+
+// newClaudeMessageID 不依赖系统时钟，避免并行 Claude 请求共用一条响应记录。
+func newClaudeMessageID() string { return "msg_" + rand.Text() }
 
 // ClaudeMessagesHandler 处理 Anthropic Messages
 func ClaudeMessagesHandler(pool *balancer.AccountPool) gin.HandlerFunc {
@@ -46,6 +50,10 @@ func ClaudeMessagesHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 			writeClaudeError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 			return
 		}
+		sessionKey := conversationKey(request.PreviousResponseID, request.ConversationID, c.GetHeader("X-Conversation-ID"))
+		if sessionKey == "" {
+			bindClientSession(c, request.Metadata.UserID)
+		}
 		if err := awaitModel(c, pool, request.Model); err != nil {
 			writeClaudeError(c, upstreamStatus(err), claudeUpstreamType(err), err.Error())
 			return
@@ -69,7 +77,7 @@ func ClaudeMessagesHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 			return
 		}
 		setUnsupportedParameters(c, unsupportedClaudeParameters(request))
-		responseID := fmt.Sprintf("msg_%d", time.Now().UnixNano())
+		responseID := newClaudeMessageID()
 		if contextResult.compacting {
 			if contextResult.compaction, err = compactClaude(c, pool, &request, responseID, thinkingLevel); err != nil {
 				writeClaudeError(c, upstreamStatus(err), claudeUpstreamType(err), err.Error())
@@ -80,13 +88,13 @@ func ClaudeMessagesHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 				return
 			}
 		}
-		sessionKey := conversationKey(request.PreviousResponseID, request.ConversationID, c.GetHeader("X-Conversation-ID"))
 		var system string
 		var turns []historyTurn
+		var toolsChanged bool
 		if sessionKey == "" {
 			system, _ = claude.ParseSystemPrompt(request.System)
 			turns = claudeHistoryTurns(request.Messages)
-			sessionKey = continuedHistoryKey(system, bridge, turns)
+			sessionKey, toolsChanged = continuedHistoryMatch(c.Request.Context(), system, bridge, turns)
 		}
 
 		if request.Stream {
@@ -121,7 +129,7 @@ func ClaudeMessagesHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 			result, accountID, err := runGeneration(
 				c.Request.Context(), pool, sessionKey, previousResponsePolicy(request.PreviousResponseID), request.Model, responseID, generationMedia{}, thinkingLevel, bridge,
 				func(client *gemini.Client, continuation bool) (string, []gemini.FileData, error) {
-					return buildClaudePrompt(c, client, request, continuation, bridge.declared(continuation && isHistoryKey(sessionKey)))
+					return buildClaudePrompt(c, client, request, continuation, bridge.declared(historyToolsDeclared(continuation, sessionKey, toolsChanged)))
 				}, func(event gemini.Event) error {
 					if !usageOnly(event) {
 						stream.release()
@@ -174,7 +182,7 @@ func ClaudeMessagesHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 				_ = processor.EmitErrorType(claudeStreamErrorType(err), streamFailure(c, err))
 				return
 			}
-			rememberHistory(pool, result, system, bridge, turns, projection)
+			rememberHistory(c.Request.Context(), pool, result, system, bridge, turns, projection)
 			content, calls, err := bridge.truncated(result.Truncated).Parse(primary.Text)
 			if err != nil {
 				_ = processor.EmitErrorType(claudeStreamErrorType(err), streamFailure(c, err))
@@ -249,7 +257,7 @@ func ClaudeMessagesHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 		result, accountID, err := runGeneration(
 			c.Request.Context(), pool, sessionKey, previousResponsePolicy(request.PreviousResponseID), request.Model, responseID, generationMedia{}, thinkingLevel, bridge,
 			func(client *gemini.Client, continuation bool) (string, []gemini.FileData, error) {
-				return buildClaudePrompt(c, client, request, continuation, bridge.declared(continuation && isHistoryKey(sessionKey)))
+				return buildClaudePrompt(c, client, request, continuation, bridge.declared(historyToolsDeclared(continuation, sessionKey, toolsChanged)))
 			}, nil, nil,
 		)
 		c.Set("account_id", accountID)
@@ -267,7 +275,7 @@ func ClaudeMessagesHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 			writeClaudeError(c, http.StatusBadGateway, "api_error", err.Error())
 			return
 		}
-		rememberHistory(pool, result, system, bridge, turns, nil)
+		rememberHistory(c.Request.Context(), pool, result, system, bridge, turns, nil)
 		content, calls, err := bridge.truncated(result.Truncated).Parse(primary.Text)
 		if err != nil {
 			writeClaudeError(c, http.StatusBadGateway, "api_error", err.Error())
@@ -397,6 +405,10 @@ func buildClaudePrompt(c *gin.Context, client *gemini.Client, request claude.Cla
 			}
 		}
 	}
+	activeUserMsg := -1
+	if !continuation {
+		activeUserMsg = claudeActiveUserMessageIndex(messages)
+	}
 	turns := make([]transcriptTurn, 0, len(messages)+1)
 	var files []gemini.FileData
 	if !continuation {
@@ -407,10 +419,15 @@ func buildClaudePrompt(c *gin.Context, client *gemini.Client, request claude.Cla
 		}
 	}
 	toolNames := claudeToolNames(request.Messages)
-	for _, message := range messages {
-		content, attachments, err := decodeMessageContent(c.Request.Context(), message.Content, client, toolNames)
+	activeUserTurn := -1
+	for i, message := range messages {
+		includeMedia := continuation || activeUserMsg <= 0 || i >= activeUserMsg
+		content, attachments, err := decodeMessageContentWithMedia(c.Request.Context(), message.Content, client, toolNames, includeMedia)
 		if err != nil {
 			return "", nil, err
+		}
+		if !continuation && i == activeUserMsg {
+			activeUserTurn = len(turns)
 		}
 		turns = append(turns, transcriptTurn{Role: transcriptRole(message.Role), Text: content})
 		files = append(files, attachments...)
@@ -430,8 +447,86 @@ func buildClaudePrompt(c *gin.Context, client *gemini.Client, request claude.Cla
 			}
 		}
 	}
+	if !continuation {
+		prompt, files := claudeReplayPrompt(turns, activeUserTurn, suffix, files)
+		return prompt, files, nil
+	}
 	prompt, files := transcriptPrompt(turns, suffix, files)
 	return prompt, files, nil
+}
+
+// claudeActiveUserMessageIndex 返回全量重建时最后一个真实用户提问（非 tool_result）的下标，用于跳过更早历史轮次的旧图上传并锚定当前任务
+func claudeActiveUserMessageIndex(messages []claude.Message) int {
+	fallback := -1
+	for i := len(messages) - 1; i >= 0; i-- {
+		if transcriptRole(messages[i].Role) != "user" {
+			continue
+		}
+		if fallback < 0 {
+			fallback = i
+		}
+		if !isClaudeToolResultMessage(messages[i].Content) {
+			return i
+		}
+	}
+	return fallback
+}
+
+func isClaudeToolResultMessage(raw json.RawMessage) bool {
+	var parts []struct {
+		Type string `json:"type"`
+	}
+	if json.Unmarshal(raw, &parts) != nil {
+		return false
+	}
+	for _, part := range parts {
+		if part.Type == "tool_result" {
+			return true
+		}
+	}
+	return false
+}
+
+// claudeReplayPrompt 在全量重建时标出当前用户任务；超过内联上限时把更早历史归档到 message.txt，将系统提示、当前任务与后续工具结果保留在正文
+func claudeReplayPrompt(turns []transcriptTurn, activeUserTurn int, suffix string, files []gemini.FileData) (string, []gemini.FileData) {
+	systemEnd := 0
+	for systemEnd < len(turns) && turns[systemEnd].Role == "system" {
+		systemEnd++
+	}
+	hasPriorHistory := activeUserTurn > systemEnd
+	if hasPriorHistory && activeUserTurn >= 0 && activeUserTurn < len(turns) {
+		turns[activeUserTurn].Text = "[Current user request]\n" + turns[activeUserTurn].Text
+	}
+	prompt := renderTranscript(turns, suffix)
+	if utf8.RuneCountInString(prompt) <= replayInlineLimit {
+		return prompt, files
+	}
+	archive := func(body string) []gemini.FileData {
+		file := gemini.FileData{FileName: "message.txt", MimeType: "text/plain"}
+		file.Data = []byte(body)
+		return append(files, file)
+	}
+	if hasPriorHistory && activeUserTurn > systemEnd {
+		note := fmt.Sprintf("Earlier conversation history is in attachment %d (message.txt). Continue with the following messages.\n\n", len(files)+1)
+		if systemEnd > 0 {
+			inlineTurns := make([]transcriptTurn, 0, systemEnd+len(turns)-activeUserTurn)
+			inlineTurns = append(inlineTurns, turns[:systemEnd]...)
+			inlineTurns = append(inlineTurns, turns[activeUserTurn:]...)
+			inlineTurns[systemEnd].Text = note + inlineTurns[systemEnd].Text
+			inline := renderTranscript(inlineTurns, suffix)
+			if utf8.RuneCountInString(inline) <= gemini.MaxPromptLength {
+				return inline, archive(renderTranscript(turns[systemEnd:activeUserTurn], ""))
+			}
+		}
+		inline := note + renderTranscript(turns[activeUserTurn:], suffix)
+		if utf8.RuneCountInString(inline) <= gemini.MaxPromptLength {
+			return inline, archive(renderTranscript(turns[:activeUserTurn], ""))
+		}
+	}
+	if utf8.RuneCountInString(prompt) <= gemini.MaxPromptLength {
+		return prompt, files
+	}
+	return transcriptPrompt(turns, suffix, files)
 }
 
 // claudeMessageText 返回消息内容中的文字
@@ -538,6 +633,7 @@ func claudeToolBridge(request claude.ClaudeRequest) (ToolBridge, error) {
 		}
 		bridge.JSONSchema = format.Schema
 	}
+	bridge.readRequested = claudeReadAction(request, bridge)
 	if bridge.hasTool(bridge.explicitTool()) {
 		return bridge, nil
 	}

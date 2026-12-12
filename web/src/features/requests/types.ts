@@ -63,6 +63,13 @@ export interface RequestInfo {
   queue_ms?: number
   first_event_ms?: number
   attempt_first_event_ms?: number
+  upstream_text?: {
+    first_ms: number
+    last_ms: number
+    span_us: number
+    after_first_estimated_tokens: number
+    after_first_bytes: number
+  }
   stage?: string
   messages?: number
   media?: number

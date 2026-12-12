@@ -53,9 +53,11 @@ export const settingsMessages = defineMessages({
     perAccountConcurrency: '单账号并发',
     perAccountConcurrencyHint: '每个账号同时进行的上游请求数；修改后账号重新初始化',
     routingStrategy: '调度策略',
-    routingStrategyHint: '轮询在账号间轮流分配；填满优先使用排在前面的空闲账号',
+    routingStrategyHint:
+      '轮询在账号间轮流分配；填满优先使用排在前面的空闲账号；最低用量优先使用官网用量比例最低的账号',
     routingRoundRobin: '轮询',
     routingFillFirst: '填满优先',
+    routingLeastUsed: '最低用量优先',
     apiKey: 'API key',
     apiKeyHint:
       '可设置多个，客户端以 Bearer、x-api-key、x-goog-api-key 或 key 参数携带其中任一个；全部留空时拒绝来自其他网站的网页请求',
@@ -228,9 +230,11 @@ export const settingsMessages = defineMessages({
     perAccountConcurrency: '每個帳號的並行數',
     perAccountConcurrencyHint: '每個帳號同時進行的上游請求數；修改後帳號重新初始化',
     routingStrategy: '分配方式',
-    routingStrategyHint: '輪流分配會在帳號間依序輪替；前面優先會先使用排在前面的空閒帳號',
+    routingStrategyHint:
+      '輪流分配會在帳號間依序輪替；前面優先會先使用排在前面的空閒帳號；最低用量優先會先使用官網用量比例最低的帳號',
     routingRoundRobin: '輪流分配',
     routingFillFirst: '前面優先',
+    routingLeastUsed: '最低用量優先',
     apiKey: 'API key',
     apiKeyHint:
       '可設定多組，用戶端以 Bearer、x-api-key、x-goog-api-key 或 key 參數攜帶其中任一組；全部留空時拒絕來自其他網站的網頁請求',
@@ -407,9 +411,10 @@ export const settingsMessages = defineMessages({
       'Upstream requests each account handles at once; accounts re-initialize on change',
     routingStrategy: 'Routing strategy',
     routingStrategyHint:
-      'Round robin rotates accounts; fill first prefers the earliest idle account',
+      'Round robin rotates accounts; fill first prefers the earliest idle account; least used prefers the account with the lowest usage ratio',
     routingRoundRobin: 'Round robin',
     routingFillFirst: 'Fill first',
+    routingLeastUsed: 'Least used',
     apiKey: 'API key',
     apiKeyHint:
       'Add one or more keys; clients send any one of them as Bearer, x-api-key, x-goog-api-key or the key parameter. When all are empty, web pages from other sites are rejected',
@@ -595,9 +600,10 @@ export const settingsMessages = defineMessages({
       '各アカウントが同時に処理するアップストリームリクエスト数。変更するとアカウントは再初期化されます',
     routingStrategy: '振り分け方式',
     routingStrategyHint:
-      'ラウンドロビンは順番に割り当て、先頭優先は前にある空きアカウントを優先します',
+      'ラウンドロビンは順番に割り当て、先頭優先は前にある空きアカウントを優先し、最小使用量優先は使用率が最も低いアカウントを優先します',
     routingRoundRobin: 'ラウンドロビン',
     routingFillFirst: '先頭優先',
+    routingLeastUsed: '最小使用量優先',
     apiKey: 'API キー',
     apiKeyHint:
       '複数設定でき、いずれか 1 つを Bearer、x-api-key、x-goog-api-key または key パラメーターで送ります。すべて空欄の場合は他サイトの Web ページからの要求を拒否します',
@@ -779,9 +785,10 @@ export const settingsMessages = defineMessages({
       '각 계정이 동시에 처리하는 업스트림 요청 수. 변경하면 계정이 다시 초기화됩니다',
     routingStrategy: '배분 방식',
     routingStrategyHint:
-      '라운드 로빈은 계정을 번갈아 쓰고, 앞쪽 우선은 앞에 있는 유휴 계정을 먼저 씁니다',
+      '라운드 로빈은 계정을 번갈아 쓰고, 앞쪽 우선은 앞에 있는 유휴 계정을, 최소 사용량 우선은 사용률이 가장 낮은 계정을 먼저 씁니다',
     routingRoundRobin: '라운드 로빈',
     routingFillFirst: '앞쪽 우선',
+    routingLeastUsed: '최소 사용량 우선',
     apiKey: 'API 키',
     apiKeyHint:
       '여러 개를 설정할 수 있으며, 그중 하나를 Bearer, x-api-key, x-goog-api-key 또는 key 매개변수로 보냅니다. 모두 비워 두면 다른 사이트의 웹 페이지 요청을 거부합니다',
@@ -966,9 +973,10 @@ export const settingsMessages = defineMessages({
       'Requêtes amont traitées en même temps par compte ; les comptes se réinitialisent après modification',
     routingStrategy: 'Stratégie de répartition',
     routingStrategyHint:
-      'Le round-robin alterne les comptes ; « Premier compte libre » utilise d’abord le premier compte disponible',
+      'Le round-robin alterne les comptes ; « Premier compte libre » utilise d’abord le premier compte disponible ; « Moins utilisé » choisit le compte au taux d’utilisation le plus bas',
     routingRoundRobin: 'Round-robin',
     routingFillFirst: 'Premier compte libre',
+    routingLeastUsed: 'Moins utilisé',
     apiKey: 'Clé API',
     apiKeyHint:
       'Une ou plusieurs clés ; le client envoie l’une d’elles en Bearer, x-api-key, x-goog-api-key ou paramètre key. Si toutes sont vides, les pages web d’autres sites sont refusées',
@@ -1157,9 +1165,10 @@ export const settingsMessages = defineMessages({
       'Gleichzeitige Upstream-Anfragen je Konto; Konten werden nach einer Änderung neu initialisiert',
     routingStrategy: 'Verteilungsstrategie',
     routingStrategyHint:
-      'Round Robin wechselt die Konten ab; „Erstes freies Konto“ nutzt zuerst das vorderste freie Konto',
+      'Round Robin wechselt die Konten ab; „Erstes freies Konto“ nutzt zuerst das vorderste freie Konto; „Geringste Nutzung“ bevorzugt das Konto mit der niedrigsten Auslastung',
     routingRoundRobin: 'Round Robin',
     routingFillFirst: 'Erstes freies Konto',
+    routingLeastUsed: 'Geringste Nutzung',
     apiKey: 'API-Schlüssel',
     apiKeyHint:
       'Ein oder mehrere Schlüssel; Clients senden einen davon als Bearer, x-api-key, x-goog-api-key oder Parameter key. Sind alle leer, werden Webseiten anderer Websites abgewiesen',

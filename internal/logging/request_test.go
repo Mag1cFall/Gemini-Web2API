@@ -10,7 +10,41 @@ import (
 	"time"
 )
 
-func TestFinishMessageAverageSpeedUsesAfterFirstTokens(t *testing.T) {
+func TestUpstreamTextSampleVisibility(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		state  string
+		multi  bool
+		span   time.Duration
+		show   bool
+		tokens int
+	}{
+		{"首块到齐", StateCompleted, false, 0, true, 0},
+		{"不足一毫秒", StateCompleted, false, 900 * time.Microsecond, true, 0},
+		{"正常完成", StateCompleted, false, time.Second, true, 5},
+		{"多次生成", StateCompleted, true, time.Second, false, 0},
+		{"中断", StateCancelled, false, time.Second, false, 0},
+		{"失败", StateFailed, false, time.Second, false, 0},
+		{"调用工具", StateToolCalls, false, time.Second, false, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			start := time.Unix(0, 0)
+			req := &Request{started: start, info: RequestInfo{State: tc.state}}
+			req.SetResult("model", "", "stop")
+			first := start.Add(500*time.Millisecond + 500*time.Microsecond)
+			req.SetUpstreamText(first, first.Add(tc.span), 5, 12)
+			if tc.multi {
+				req.SetResult("model", "", "length")
+			}
+			got := req.snapshotLocked(start.Add(10 * time.Second)).UpstreamText
+			if (got != nil) != tc.show || got != nil && got.AfterFirstEstimatedTokens != tc.tokens {
+				t.Fatalf("正文时间或估算值不符合预期: %+v", got)
+			}
+		})
+	}
+}
+
+func TestFinishMessageUsesUpstreamTextWindow(t *testing.T) {
 	cases := []struct {
 		name  string
 		info  RequestInfo
@@ -18,14 +52,15 @@ func TestFinishMessageAverageSpeedUsesAfterFirstTokens(t *testing.T) {
 		exist bool
 	}{
 		{
-			name: "首块带1个token其余99个历时1秒",
+			name: "思考与收尾不计入正文速度",
 			info: RequestInfo{
 				State:        StateCompleted,
 				Status:       200,
 				Model:        "gemini-4-hydrogen",
 				FirstEventMS: 500,
-				DurationMS:   1500,
-				Usage:        &Usage{InputTokens: 10, ReplyTokens: 100, OutputTokens: 100, AfterFirstTokens: 99, TotalTokens: 110},
+				DurationMS:   12500,
+				UpstreamText: &UpstreamText{FirstMS: 1500, LastMS: 2500, SpanUS: 1_000_000, AfterFirstEstimatedTokens: 99, AfterFirstBytes: 300},
+				Usage:        &Usage{InputTokens: 10, ReplyTokens: 100, OutputTokens: 100, AfterFirstTokens: 11, TotalTokens: 110},
 			},
 			want:  "99.0 tokens/s",
 			exist: true,
@@ -38,7 +73,8 @@ func TestFinishMessageAverageSpeedUsesAfterFirstTokens(t *testing.T) {
 				Model:        "gemini-4-hydrogen",
 				FirstEventMS: 500,
 				DurationMS:   1500,
-				Usage:        &Usage{InputTokens: 10, ReplyTokens: 100, OutputTokens: 100, AfterFirstTokens: 1, TotalTokens: 110},
+				UpstreamText: &UpstreamText{FirstMS: 500, LastMS: 1500, SpanUS: 1_000_000, AfterFirstEstimatedTokens: 1, AfterFirstBytes: 3},
+				Usage:        &Usage{InputTokens: 10, ReplyTokens: 100, OutputTokens: 100, AfterFirstTokens: 99, TotalTokens: 110},
 			},
 			want:  "1.0 tokens/s",
 			exist: true,
@@ -51,7 +87,8 @@ func TestFinishMessageAverageSpeedUsesAfterFirstTokens(t *testing.T) {
 				Model:        "gemini-4-hydrogen",
 				FirstEventMS: 500,
 				DurationMS:   501,
-				Usage:        &Usage{InputTokens: 10, ReplyTokens: 100, OutputTokens: 100, AfterFirstTokens: 0, TotalTokens: 110},
+				UpstreamText: &UpstreamText{FirstMS: 500, LastMS: 500},
+				Usage:        &Usage{InputTokens: 10, ReplyTokens: 100, OutputTokens: 100, AfterFirstTokens: 99, TotalTokens: 110},
 			},
 			exist: false,
 		},
@@ -103,7 +140,8 @@ func TestRetryAverageSpeedUsesWinningAttemptFirstEvent(t *testing.T) {
 	req.started = time.Now().Add(-19 * time.Second)
 	req.mu.Unlock()
 	req.SetUsage(10, 0, 100)
-	req.SetAfterFirstTokens(100)
+	req.SetAfterFirstTokens(42)
+	req.SetUpstreamText(req.started.Add(18*time.Second), req.started.Add(19*time.Second), 100, 300)
 	info := req.Finish(200, false)
 
 	if info.FirstEventMS < 9500 || info.FirstEventMS > 10500 {

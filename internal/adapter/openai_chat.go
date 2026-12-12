@@ -2,6 +2,7 @@ package adapter
 
 import (
 	"cmp"
+	"crypto/rand"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -9,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Mag1cFall/Gemini-Web2API/internal/balancer"
 	"github.com/Mag1cFall/Gemini-Web2API/internal/fieldorder"
@@ -158,6 +160,14 @@ func ChatCompletionHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 			writeOpenAIError(c, http.StatusBadRequest, "invalid_request", err.Error())
 			return
 		}
+		sessionKey := conversationKey(request.PreviousResponseID, request.ConversationID, c.GetHeader("X-Conversation-ID"))
+		if n > 1 && sessionKey != "" {
+			writeOpenAIError(c, http.StatusBadRequest, "invalid_request", "n > 1 不能与显式会话续接一起使用；请设为 n=1，或移除续接 ID 并发送完整历史")
+			return
+		}
+		if n == 1 && sessionKey == "" {
+			bindClientSession(c, "")
+		}
 		if err := awaitModel(c, pool, request.Model); err != nil {
 			writeOpenAIError(c, upstreamStatus(err), openAIUpstreamCode(err), err.Error())
 			return
@@ -177,14 +187,14 @@ func ChatCompletionHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 			return
 		}
 
-		sessionKey := conversationKey(request.PreviousResponseID, request.ConversationID, c.GetHeader("X-Conversation-ID"))
 		var turns []historyTurn
+		var toolsChanged bool
 		if sessionKey == "" {
 			turns = chatHistoryTurns(request.Messages)
-			sessionKey = continuedHistoryKey("", bridge, turns)
+			sessionKey, toolsChanged = continuedHistoryMatch(c.Request.Context(), "", bridge, turns)
 		}
 		policy := previousResponsePolicy(request.PreviousResponseID)
-		responseID := fmt.Sprintf("chatcmpl_%d", time.Now().UnixNano())
+		responseID := "chatcmpl_" + rand.Text()
 		created := time.Now().Unix()
 
 		generate := func(choice int, onEvent func(gemini.Event) error, projection *streamProjection) (generationResult, error) {
@@ -193,9 +203,9 @@ func ChatCompletionHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 				key, keyPolicy = "", sessionCreate
 			}
 			result, accountID, err := runGeneration(
-				c.Request.Context(), pool, key, keyPolicy, request.Model, responseID, generationMedia{}, thinkingLevel, bridge,
+				c.Request.Context(), pool, key, keyPolicy, request.Model, choiceSessionResponseID(responseID, choice), generationMedia{}, thinkingLevel, bridge,
 				func(client *gemini.Client, continuation bool) (string, []gemini.FileData, error) {
-					return buildOpenAIChatPrompt(c, client, request, continuation, bridge.declared(continuation && isHistoryKey(key)))
+					return buildOpenAIChatPrompt(c, client, request, continuation, bridge.declared(historyToolsDeclared(continuation, key, toolsChanged)))
 				},
 				onEvent, projection,
 			)
@@ -261,7 +271,7 @@ func ChatCompletionHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 					return
 				}
 				if choice == 0 {
-					rememberHistory(pool, result, "", bridge, turns, projection)
+					rememberHistory(c.Request.Context(), pool, result, "", bridge, turns, projection)
 				}
 				if err := writeOpenAIFinish(c.Writer, responseID, created, streamModel, choice, result, bridge); err != nil {
 					return
@@ -296,7 +306,7 @@ func ChatCompletionHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 				return
 			}
 			if choice == 0 {
-				rememberHistory(pool, result, "", bridge, turns, nil)
+				rememberHistory(c.Request.Context(), pool, result, "", bridge, turns, nil)
 				c.Header("X-Conversation-ID", result.ConversationID)
 				c.Header("X-Provider-Model", result.ProviderModel)
 			}
@@ -313,6 +323,14 @@ func ChatCompletionHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 		response["usage"] = openAIUsage(usage)
 		c.JSON(http.StatusOK, fieldorder.Official("chat", response))
 	}
+}
+
+// All choices share one public response ID, but only choice zero can own its continuation.
+func choiceSessionResponseID(publicID string, choice int) string {
+	if choice == 0 {
+		return publicID
+	}
+	return fmt.Sprintf("%s_choice_%d", publicID, choice)
 }
 
 // choiceCount 返回请求的 n，缺省为 1；小于 1 时与 OpenAI 一样返回 400 并报告 false
@@ -401,8 +419,88 @@ func buildOpenAIChatPrompt(c *gin.Context, client *gemini.Client, request ChatRe
 	if request.TruncateTo > 0 {
 		turns, turnFiles = truncateTurns(turns, turnFiles, suffix, request.TruncateTo)
 	}
+	if !continuation {
+		prompt, files := chatReplayPrompt(turns, turnFiles, suffix)
+		return prompt, files, nil
+	}
 	prompt, files := transcriptPrompt(turns, suffix, slices.Concat(turnFiles...))
 	return prompt, files, nil
+}
+
+// The web request carries one flat array of attachments, even when Chat is
+// replaying hundreds of turns. Bind their ordinal positions back to their
+// originating messages, not to the last user/tool message by implication.
+func chatReplayPrompt(turns []transcriptTurn, turnFiles [][]gemini.FileData, suffix string) (string, []gemini.FileData) {
+	lastUser := -1
+	for i := range turns {
+		if turns[i].Role == "user" {
+			lastUser = i
+		}
+	}
+	files := slices.Concat(turnFiles...)
+	first := 1
+	historicalMedia := false
+	for i, group := range turnFiles {
+		if i == lastUser && historicalMedia {
+			turns[i].Text = "[Current user request]\n" + turns[i].Text
+		}
+		if len(group) == 0 {
+			continue
+		}
+		if i < lastUser {
+			historicalMedia = true
+		}
+		if i < lastUser || historicalMedia {
+			ref := fmt.Sprintf("Attachment %d belongs", first)
+			if len(group) > 1 {
+				ref = fmt.Sprintf("Attachments %d–%d belong", first, first+len(group)-1)
+			}
+			owner := turns[i].Role
+			if i < lastUser {
+				owner = "historical " + owner
+			}
+			turns[i].Text = fmt.Sprintf("[%s to this %s message]\n%s", ref, owner, turns[i].Text)
+		}
+		first += len(group)
+	}
+	prompt := renderTranscript(turns, suffix)
+	if utf8.RuneCountInString(prompt) <= replayInlineLimit {
+		return prompt, files
+	}
+	archive := func(body string) []gemini.FileData {
+		return append(files, gemini.FileData{Data: []byte(body), FileName: "message.txt", MimeType: "text/plain"})
+	}
+	systemEnd := 0
+	for systemEnd < len(turns) && turns[systemEnd].Role == "system" {
+		systemEnd++
+	}
+	// Keep the entire active task, its intervening calls/results and the
+	// protocol in-band if possible. Never split or truncate a tool result.
+	if lastUser > systemEnd {
+		note := fmt.Sprintf("Earlier conversation history is in attachment %d (message.txt). Continue with the following messages.\n\n", len(files)+1)
+		if systemEnd > 0 {
+			inlineTurns := make([]transcriptTurn, 0, systemEnd+len(turns)-lastUser)
+			inlineTurns = append(inlineTurns, turns[:systemEnd]...)
+			inlineTurns = append(inlineTurns, turns[lastUser:]...)
+			inlineTurns[systemEnd].Text = note + inlineTurns[systemEnd].Text
+			inline := renderTranscript(inlineTurns, suffix)
+			if utf8.RuneCountInString(inline) <= gemini.MaxPromptLength {
+				return inline, archive(renderTranscript(turns[systemEnd:lastUser], ""))
+			}
+		}
+		inline := note + renderTranscript(turns[lastUser:], suffix)
+		if utf8.RuneCountInString(inline) <= gemini.MaxPromptLength {
+			return inline, archive(renderTranscript(turns[:lastUser], ""))
+		}
+	}
+	if utf8.RuneCountInString(prompt) <= gemini.MaxPromptLength {
+		return prompt, files
+	}
+	inline := fmt.Sprintf("The complete input is in attachment %d (message.txt). Follow the latest request in that transcript.", len(files)+1)
+	if suffix != "" && utf8.RuneCountInString(inline+suffix) <= gemini.MaxPromptLength {
+		return inline + suffix, archive(renderTranscript(turns, ""))
+	}
+	return inline, archive(prompt)
 }
 
 // truncateTurns 在提示词超过 limit 个 token 时从最早的一轮起整轮删除，每删一轮减去其角色块的 token 数：一轮从系统消息之后第一条消息开始，到下一条 user 消息之前，最后一条 user 消息所在的轮次保留

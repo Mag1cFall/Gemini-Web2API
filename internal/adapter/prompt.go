@@ -33,11 +33,19 @@ func writeTextSegment(builder *strings.Builder, text string) {
 
 // decodeMessageContent 把消息内容解码为提示词正文与附件，toolNames 是历史调用 ID 到工具名称的映射，用于写出工具结果
 func decodeMessageContent(ctx context.Context, raw json.RawMessage, client *gemini.Client, toolNames map[string]string) (string, []gemini.FileData, error) {
+	return decodeMessageContentWithMedia(ctx, raw, client, toolNames, true)
+}
+
+// decodeMessageContentWithMedia 解码消息内容；includeMedia 为 false 时跳过历史媒体附件的下载与上传，仅保留文字占位，避免全量重建时旧截图劫持当前轮注意力
+func decodeMessageContentWithMedia(ctx context.Context, raw json.RawMessage, client *gemini.Client, toolNames map[string]string, includeMedia bool) (string, []gemini.FileData, error) {
 	if len(raw) == 0 || string(raw) == "null" {
 		return "", nil, nil
 	}
 	var text string
 	if err := json.Unmarshal(raw, &text); err == nil {
+		if !includeMedia {
+			return markdownImagePattern.ReplaceAllString(text, "[Historical image omitted]"), nil, nil
+		}
 		return decodeMarkdownImages(ctx, text, client)
 	}
 
@@ -61,6 +69,10 @@ func decodeMessageContent(ctx context.Context, raw json.RawMessage, client *gemi
 			_ = json.Unmarshal(part["refusal"], &value)
 			writeTextSegment(&builder, value)
 		case "image_url", "input_image", "image":
+			if !includeMedia {
+				builder.WriteString("[Historical image omitted]")
+				continue
+			}
 			label, file, err := decodeImagePart(ctx, part, client)
 			if err != nil {
 				return "", nil, err
@@ -82,7 +94,7 @@ func decodeMessageContent(ctx context.Context, raw json.RawMessage, client *gemi
 					continue
 				}
 				if source.Type == "content" {
-					text, attachments, err := decodeMessageContent(ctx, source.Content, client, toolNames)
+					text, attachments, err := decodeMessageContentWithMedia(ctx, source.Content, client, toolNames, includeMedia)
 					if err != nil {
 						return "", nil, err
 					}
@@ -90,6 +102,10 @@ func decodeMessageContent(ctx context.Context, raw json.RawMessage, client *gemi
 					files = append(files, attachments...)
 					continue
 				}
+			}
+			if !includeMedia {
+				builder.WriteString("[Historical file omitted]")
+				continue
 			}
 			if partType == "file" && len(part["file"]) > 0 {
 				var nested map[string]json.RawMessage
@@ -120,7 +136,7 @@ func decodeMessageContent(ctx context.Context, raw json.RawMessage, client *gemi
 		case "tool_result":
 			var id string
 			_ = json.Unmarshal(part["tool_use_id"], &id)
-			content, attachments, err := toolResultContent(ctx, part["content"], client)
+			content, attachments, err := toolResultContentWithMedia(ctx, part["content"], client, includeMedia)
 			if err != nil {
 				return "", nil, err
 			}
@@ -141,13 +157,17 @@ func decodeMessageContent(ctx context.Context, raw json.RawMessage, client *gemi
 
 // toolResultContent 返回工具结果写入提示词的原文与附件：字符串取原文，内容段数组解码为正文与附件，其余取 JSON 原文
 func toolResultContent(ctx context.Context, raw json.RawMessage, client *gemini.Client) (string, []gemini.FileData, error) {
+	return toolResultContentWithMedia(ctx, raw, client, true)
+}
+
+func toolResultContentWithMedia(ctx context.Context, raw json.RawMessage, client *gemini.Client, includeMedia bool) (string, []gemini.FileData, error) {
 	var text string
 	if json.Unmarshal(raw, &text) == nil {
 		return text, nil, nil
 	}
 	var parts []map[string]json.RawMessage
 	if json.Unmarshal(raw, &parts) == nil {
-		return decodeMessageContent(ctx, raw, client, nil)
+		return decodeMessageContentWithMedia(ctx, raw, client, nil, includeMedia)
 	}
 	return string(raw), nil, nil
 }
@@ -393,6 +413,10 @@ func renderTranscript(turns []transcriptTurn, suffix string) string {
 	builder.WriteString("<|im_start|>assistant\n")
 	return builder.String()
 }
+
+// replayInlineLimit 是全量重建时正文内联的字符上限；超过后把更早历史归档到 message.txt，
+// 避免超长单轮内联提示词在官网 Task 模式下丢失尾部当前任务与工具协议。
+const replayInlineLimit = 250_000
 
 // transcriptPrompt 把转录与协议说明写成提示词；超过官网输入上限时转录写入 message.txt 附件，工具与输出格式的协议说明留在提示词正文
 func transcriptPrompt(turns []transcriptTurn, suffix string, files []gemini.FileData) (string, []gemini.FileData) {

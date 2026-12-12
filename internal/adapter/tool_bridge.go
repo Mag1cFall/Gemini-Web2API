@@ -69,8 +69,9 @@ type ToolBridge struct {
 	SearchLocation string
 	// Truncated 表示回答达到输出上限而截断，解析时不要求必需的工具调用，正文不按枚举与 JSON Schema 校验
 	Truncated bool
-	// Corrected 表示上一次回答声称工具不可用而作废，本次生成在提示词末尾附带纠正说明
-	Corrected bool
+	// readRequested 仅为 Claude 的明确执行请求启用；correction 是当前重试的纠正原因。
+	readRequested bool
+	correction    toolCorrectionKind
 }
 
 // declared 返回标记工具定义是否已在会话中发送的副本

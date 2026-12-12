@@ -12,7 +12,7 @@ export interface ServiceConfig {
   session_ttl: string
   init_timeout: string
   per_account_concurrency: number
-  routing_strategy: 'round-robin' | 'fill-first'
+  routing_strategy: 'round-robin' | 'fill-first' | 'least-used'
   log_level: 'debug' | 'info' | 'warn' | 'error'
   request_body_log: boolean
   log_file: boolean

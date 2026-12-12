@@ -3,6 +3,7 @@ package adapter
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -43,6 +44,7 @@ type conversationEntry struct {
 	accountID     string
 	contextTokens int
 	expiresAt     time.Time
+	pendingTip    *tipClaim // 只用于 CID 条目；nil 表示网页尾部已确认
 }
 
 type conversationLock struct {
@@ -90,15 +92,54 @@ func (r *conversationRegistry) get(key string) (*gemini.ConversationState, strin
 	return gemini.NewConversationStateFrom(entry.snapshot), entry.accountID, entry.contextTokens, true
 }
 
-// isLatest 判断快照是否为其网页会话中最新一轮的回答
-func (r *conversationRegistry) isLatest(snapshot gemini.ConversationSnapshot) bool {
+// tipClaim 同时是发送次序的唯一凭据；有重叠请求时，单个成功不能证明网页的最终次序。
+type tipClaim struct{ solo bool }
+
+var uncertainTip = &tipClaim{}
+
+// beginContinuation 仅从已确认的网页尾部线性续接。发送后上游可能已前进，即使客户端取消；只有下一次成功登记的回答才能重新确认尾部。
+func (r *conversationRegistry) beginContinuation(parent gemini.ConversationSnapshot) (branch bool, claim *tipClaim, err error) {
+	if parent.CID == "" {
+		return false, nil, nil
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	latest, ok := r.states[snapshot.CID]
-	return !ok || latest.snapshot.RCID == snapshot.RCID
+	tip, known := r.states[parent.CID]
+	solo := r.active[parent.CID] <= 1
+	linear := known && tip.pendingTip == nil && time.Now().Before(tip.expiresAt) && solo &&
+		tip.snapshot.RID == parent.RID && tip.snapshot.RCID == parent.RCID
+	if !linear && (parent.RID == "" || parent.RCID == "") {
+		return false, nil, &gemini.ProtocolError{HTTPStatus: 409, Message: "无法确认上一轮回答，请发送完整对话重建会话", Cause: gemini.ErrConversationLost}
+	}
+	claim = &tipClaim{solo: solo}
+	if known {
+		tip.pendingTip = claim
+		r.states[parent.CID] = tip
+	}
+	return !linear, claim, nil
+}
+
+// rememberWinner 在请求成功后登记最终被采用的回答。显式线性会话名每轮前移，历史键和前序响应 ID 仍指向原快照。
+func (r *conversationRegistry) rememberWinner(pool *balancer.AccountPool, result generationResult, accountID, alias string) {
+	if result.ConversationID == "" { // 续接关闭、访客或上游未给会话 ID
+		return
+	}
+	keys := []string{result.ResponseID, result.ConversationID}
+	if alias != "" {
+		keys = append(keys, alias)
+	}
+	usage := result.Accumulator.Usage
+	r.putClaim(gemini.NewConversationStateFrom(result.Accumulator.Session), accountID, usage.PromptTokens+usage.CompletionTokens+1, result.claim, keys...)
+	for _, key := range keys {
+		pool.BindSession(key, accountID)
+	}
 }
 
 func (r *conversationRegistry) put(state *gemini.ConversationState, accountID string, contextTokens int, keys ...string) {
+	r.putClaim(state, accountID, contextTokens, nil, keys...)
+}
+
+func (r *conversationRegistry) putClaim(state *gemini.ConversationState, accountID string, contextTokens int, claim *tipClaim, keys ...string) {
 	r.mu.Lock()
 	now := time.Now()
 	r.cleanupLocked(now)
@@ -107,7 +148,14 @@ func (r *conversationRegistry) put(state *gemini.ConversationState, accountID st
 	}
 	for _, key := range keys {
 		if key != "" {
-			r.states[key] = entry
+			v := entry
+			if key == entry.snapshot.CID {
+				current := r.states[key].pendingTip
+				if claim != current || claim != nil && !claim.solo {
+					v.pendingTip = uncertainTip
+				}
+			}
+			r.states[key] = v
 		}
 	}
 	store := r.store
@@ -301,6 +349,7 @@ func configureSessionStore(pool *balancer.AccountPool, store *requestdb.Store) {
 				CID: session.CID, RID: session.RID, RCID: session.RCID, Token: session.Token, ModelMode: session.ModelMode, Turns: session.Turns,
 			},
 			accountID: session.Account, contextTokens: session.ContextTokens, expiresAt: session.ExpiresAt,
+			pendingTip: uncertainTip, // 对 CID 条目，磁盘不证明上游没有已取消的轮次。
 		}
 	}
 	conversations.mu.Unlock()
@@ -398,6 +447,29 @@ func continuationInputError(fields ...string) error {
 	return nil
 }
 
+// 使用内部命名空间，避免同名的可变别名覆盖不可变的响应快照。
+const sessionAliasPrefix = "\x1falias:"
+
+// resolveAlias 返回本次读取的键与成功后更新的别名。旧版本的裸键只作为迁移起点；真实 CID 始终读写其原键。
+func (r *conversationRegistry) resolveAlias(key string) (lookup, alias string) {
+	raw, isAlias := strings.CutPrefix(key, sessionAliasPrefix)
+	if !isAlias {
+		return key, ""
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	now := time.Now()
+	if old, ok := r.states[raw]; ok && now.Before(old.expiresAt) && !strings.HasPrefix(raw, sessionAliasPrefix) {
+		if old.snapshot.CID == raw {
+			return raw, ""
+		}
+		if current, ok := r.states[key]; !ok || !now.Before(current.expiresAt) {
+			return raw, key
+		}
+	}
+	return key, key
+}
+
 // conversationKey 返回请求续接的网页会话键，续接官网会话开关关闭时为空
 func conversationKey(previousResponseID string, conversationID string, headerValue string) string {
 	if !continueSession.Load() {
@@ -407,7 +479,10 @@ func conversationKey(previousResponseID string, conversationID string, headerVal
 		return previousResponseID
 	}
 	if conversationID != "" {
-		return conversationID
+		return sessionAliasPrefix + conversationID
 	}
-	return headerValue
+	if headerValue != "" {
+		return sessionAliasPrefix + headerValue
+	}
+	return ""
 }

@@ -288,7 +288,7 @@ func (d *FrameDecoder) decodePayload(payload []any, state *ConversationState, em
 		}
 
 		thought, _ := stringAt(candidate, 37, 0, 0)
-		thought = normalizeSnapshot(thought)
+		thought = dedupeThoughtSnapshot(normalizeSnapshot(thought))
 		if event, changed := diffSnapshot(EventThought, candidateIndex, d.thoughts[candidateIndex], thought); changed {
 			d.thoughts[candidateIndex] = thought
 			if err := emit(event); err != nil {
@@ -1521,4 +1521,49 @@ func normalizeSnapshot(value string) string {
 		return value
 	}
 	return outsideCode(value, snapshotReplacer.Replace)
+}
+
+var thoughtBlankLinePattern = regexp.MustCompile(`\r?\n[ \t]*\r?\n+`)
+
+// dedupeThoughtSnapshot 去掉 Gemini Web -task 思考快照中反复追加的重复段落，保留首次出现顺序
+func dedupeThoughtSnapshot(value string) string {
+	if value == "" {
+		return ""
+	}
+	trailingBlank := thoughtBlankLinePattern.FindStringIndex(value) != nil &&
+		strings.HasSuffix(value, "\n\n") || strings.HasSuffix(value, "\r\n\r\n")
+	rawParts := thoughtBlankLinePattern.Split(value, -1)
+	parts := make([]string, 0, len(rawParts))
+	for _, part := range rawParts {
+		trimmed := strings.TrimSpace(part)
+		if trimmed != "" {
+			parts = append(parts, trimmed)
+		}
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	seen := make(map[string]struct{}, len(parts))
+	kept := make([]string, 0, len(parts))
+	for i, part := range parts {
+		if _, dup := seen[part]; dup {
+			continue
+		}
+		// 末尾尚未以空行结束的段落若仍是已出现段落的前缀，暂不输出，避免上游分片重复时破坏前缀单调性
+		if i == len(parts)-1 && !trailingBlank && hasSeenPrefix(kept, part) {
+			continue
+		}
+		seen[part] = struct{}{}
+		kept = append(kept, part)
+	}
+	return strings.Join(kept, "\n\n")
+}
+
+func hasSeenPrefix(kept []string, candidate string) bool {
+	for _, prev := range kept {
+		if strings.HasPrefix(prev, candidate) {
+			return true
+		}
+	}
+	return false
 }
