@@ -128,4 +128,22 @@ func TestModelMismatchErrorResetAt(t *testing.T) {
 	if got := ModelMismatchReset(plain); !got.IsZero() {
 		t.Fatalf("expected zero reset when notice has no timestamp, got %v", got)
 	}
+	if !IsHighDemandModelMismatch(plain) {
+		t.Fatalf("expected IsHighDemandModelMismatch(plain) to be true")
+	}
+	if IsHighDemandModelMismatch(err) {
+		t.Fatalf("expected IsHighDemandModelMismatch(quota err) to be false")
+	}
+
+	zhHighDemand := modelMismatchError(expected, EventMetadataData{
+		ModelName:   "4 Hydrogen",
+		ModelHash:   "fallback-hash",
+		LimitNotice: "Neon目前处于用量高峰期 提供此回答时使用了其他模型，不占用你的用量限额。",
+	})
+	if !errors.Is(zhHighDemand, ErrModelMismatch) || !IsHighDemandModelMismatch(zhHighDemand) {
+		t.Fatalf("expected zhHighDemand to match high-demand model mismatch")
+	}
+	if !ModelMismatchReset(zhHighDemand).IsZero() {
+		t.Fatalf("expected zero reset for zhHighDemand")
+	}
 }

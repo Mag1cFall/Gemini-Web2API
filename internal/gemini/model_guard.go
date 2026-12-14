@@ -10,9 +10,10 @@ import (
 // ErrModelMismatch 表示上游实际回答的模型与请求的模型不同，常见于该模型额度用尽后的降级
 var ErrModelMismatch = errors.New("官网改用了其他模型回答")
 
-// ModelMismatchError 携带上游在降级提示中给出的额度重置时刻，ResetAt 为零时回退到账号用量或默认冷却时长
+// ModelMismatchError 携带上游在降级提示中给出的额度重置时刻与高峰分流标记，ResetAt 为零时回退到账号用量或默认冷却时长
 type ModelMismatchError struct {
-	ResetAt time.Time
+	ResetAt    time.Time
+	HighDemand bool
 }
 
 // Error 返回模型降级的说明
@@ -32,6 +33,22 @@ func ModelMismatchReset(err error) time.Time {
 		return mismatchErr.ResetAt
 	}
 	return time.Time{}
+}
+
+// IsHighDemandModelMismatch 报告模型降级错误是否属于官网高峰期不扣额度的瞬时负载分流
+func IsHighDemandModelMismatch(err error) bool {
+	var mismatchErr *ModelMismatchError
+	return errors.As(err, &mismatchErr) && mismatchErr.HighDemand
+}
+
+// isHighDemandNotice 判断降级提示是否表示高峰期不扣额度的瞬时负载分流
+func isHighDemandNotice(notice string) bool {
+	lower := strings.ToLower(notice)
+	return strings.Contains(lower, "high demand") ||
+		strings.Contains(lower, "didn't count toward your limit") ||
+		strings.Contains(lower, "didn’t count toward your limit") ||
+		strings.Contains(notice, "用量高峰期") ||
+		strings.Contains(notice, "不占用你的用量限额")
 }
 
 // modelGuard 在公开任何上游事件前确认实际回答的模型，预期产出媒体（视频、图片、GIF）的请求在收到预期媒体或回答结束前同时暂存事件，以识别固定失败、额度用尽与文字拒答
@@ -250,6 +267,8 @@ func modelMismatchError(expected Model, actual EventMetadataData) *ProtocolError
 		err.Message += ": " + actual.LimitNotice
 		if resetAt := parseVideoResetTime(time.Now(), actual.LimitNotice); !resetAt.IsZero() {
 			err.Cause = &ModelMismatchError{ResetAt: resetAt}
+		} else if isHighDemandNotice(actual.LimitNotice) {
+			err.Cause = &ModelMismatchError{HighDemand: true}
 		}
 	}
 	return err

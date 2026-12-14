@@ -93,6 +93,7 @@ func (h *handler) ping(ctx context.Context, request *logging.Request, client *ge
 	}
 	var createdCIDs []string
 	finish := ""
+	started := time.Now()
 	err = client.Stream(ctx, gemini.GenerateRequest{
 		Prompt: warmupPrompt,
 		Model:  model,
@@ -133,7 +134,7 @@ func (h *handler) ping(ctx context.Context, request *logging.Request, client *ge
 	case err == nil:
 		request.SetResult(model, "", finish)
 		if report {
-			h.Pool.ReportSuccess(account, model)
+			h.Pool.ReportSuccessAt(account, model, started)
 		}
 	case report && ctx.Err() == nil && (!errors.As(err, &protocolErr) || protocolErr.Retryable):
 		h.Pool.ReportFailure(account, model, err)

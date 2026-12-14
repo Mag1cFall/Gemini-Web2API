@@ -53,6 +53,10 @@ type UsageStats struct {
 	FirstEvent      UsageLatency `json:"first_event"`
 	QueueAvgMS      float64      `json:"queue_avg_ms"`
 	LastAt          *time.Time   `json:"last_at,omitempty"`
+	NewRequests     int64        `json:"new_requests,omitempty"`
+	DeltaRequests   int64        `json:"delta_requests,omitempty"`
+	BranchRequests  int64        `json:"branch_requests,omitempty"`
+	RebuildRequests int64        `json:"rebuild_requests,omitempty"`
 }
 
 // UsageBucket 保存一个时间分桶的汇总、等价 Gemini API 美元费用与有单价的请求数
@@ -173,10 +177,13 @@ type UsageRecord struct {
 	ReplyTokens     int64             `json:"reply_tokens"`
 	TotalTokens     int64             `json:"total_tokens"`
 	ToolCalls       int               `json:"tool_calls"`
-	Error           string            `json:"error"`
-	FailureSource   string            `json:"failure_source,omitempty"`
-	Attempts        []logging.Attempt `json:"attempts"`
-	HasBody         bool              `json:"has_body"`
+	Error            string            `json:"error"`
+	FailureSource    string            `json:"failure_source,omitempty"`
+	Attempts         []logging.Attempt `json:"attempts"`
+	HasBody          bool              `json:"has_body"`
+	ContinuationMode string            `json:"continuation_mode,omitempty"`
+	RebuildReason    string            `json:"rebuild_reason,omitempty"`
+	SentPromptBytes  int64             `json:"sent_prompt_bytes,omitempty"`
 }
 
 // UsageRecordPage 是按完成时间倒序的一页请求记录，NextCursor 为空表示没有更早的记录

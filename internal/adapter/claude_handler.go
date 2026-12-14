@@ -9,7 +9,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
+	"sync"
 	"unicode/utf8"
 
 	"github.com/Mag1cFall/Gemini-Web2API/internal/balancer"
@@ -59,11 +61,6 @@ func ClaudeMessagesHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 			return
 		}
 		request.Messages = compactedClaudeMessages(request.Messages)
-		contextResult, err := applyClaudeContextEdits(c, pool, &request)
-		if err != nil {
-			writeClaudeError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
-			return
-		}
 		thinkingLevel, includeThoughts, err := claudeThinkingSettings(request)
 		if err != nil {
 			writeClaudeError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
@@ -78,6 +75,30 @@ func ClaudeMessagesHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 		}
 		setUnsupportedParameters(c, unsupportedClaudeParameters(request))
 		responseID := newClaudeMessageID()
+		var system string
+		var turns []historyTurn
+		var toolsChanged bool
+		matchHistory := sessionKey == ""
+		if matchHistory {
+			system, _ = claude.ParseSystemPrompt(request.System)
+			turns = claudeHistoryTurns(request.Messages)
+			sessionKey, toolsChanged = continuedHistoryMatch(c.Request.Context(), system, bridge, turns)
+		}
+		compactRequested := request.ContextManagement != nil && slices.ContainsFunc(request.ContextManagement.Edits, func(edit claude.ContextEdit) bool {
+			return edit.Type == "compact_20260112"
+		})
+		contextResult := claudeContextResult{requested: request.ContextManagement != nil, applied: []gin.H{}}
+		var editErr error
+		applyEdits := sync.OnceFunc(func() {
+			contextResult, editErr = applyClaudeContextEdits(c, pool, &request)
+		})
+		if sessionKey == "" || compactRequested {
+			applyEdits()
+			if editErr != nil {
+				writeClaudeError(c, http.StatusBadRequest, "invalid_request_error", editErr.Error())
+				return
+			}
+		}
 		if contextResult.compacting {
 			if contextResult.compaction, err = compactClaude(c, pool, &request, responseID, thinkingLevel); err != nil {
 				writeClaudeError(c, upstreamStatus(err), claudeUpstreamType(err), err.Error())
@@ -87,14 +108,19 @@ func ClaudeMessagesHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 				writeClaudeCompactionPause(c, pool, request, responseID, contextResult)
 				return
 			}
+			if matchHistory && contextResult.compaction != nil {
+				turns = claudeHistoryTurns(request.Messages)
+				sessionKey, toolsChanged = "", false
+			}
 		}
-		var system string
-		var turns []historyTurn
-		var toolsChanged bool
-		if sessionKey == "" {
-			system, _ = claude.ParseSystemPrompt(request.System)
-			turns = claudeHistoryTurns(request.Messages)
-			sessionKey, toolsChanged = continuedHistoryMatch(c.Request.Context(), system, bridge, turns)
+		prepare := func(client *gemini.Client, continuation bool) (string, []gemini.FileData, error) {
+			if !continuation {
+				applyEdits()
+				if editErr != nil {
+					return "", nil, editErr
+				}
+			}
+			return buildClaudePrompt(c, client, request, continuation, bridge.declared(historyToolsDeclared(continuation, sessionKey, toolsChanged)))
 		}
 
 		if request.Stream {
@@ -128,9 +154,7 @@ func ClaudeMessagesHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 			}
 			result, accountID, err := runGeneration(
 				c.Request.Context(), pool, sessionKey, previousResponsePolicy(request.PreviousResponseID), request.Model, responseID, generationMedia{}, thinkingLevel, bridge,
-				func(client *gemini.Client, continuation bool) (string, []gemini.FileData, error) {
-					return buildClaudePrompt(c, client, request, continuation, bridge.declared(historyToolsDeclared(continuation, sessionKey, toolsChanged)))
-				}, func(event gemini.Event) error {
+				prepare, func(event gemini.Event) error {
 					if !usageOnly(event) {
 						stream.release()
 					}
@@ -256,9 +280,7 @@ func ClaudeMessagesHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 		defer startNonstreamKeepalive(c)()
 		result, accountID, err := runGeneration(
 			c.Request.Context(), pool, sessionKey, previousResponsePolicy(request.PreviousResponseID), request.Model, responseID, generationMedia{}, thinkingLevel, bridge,
-			func(client *gemini.Client, continuation bool) (string, []gemini.FileData, error) {
-				return buildClaudePrompt(c, client, request, continuation, bridge.declared(historyToolsDeclared(continuation, sessionKey, toolsChanged)))
-			}, nil, nil,
+			prepare, nil, nil,
 		)
 		c.Set("account_id", accountID)
 		if err != nil {

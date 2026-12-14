@@ -167,3 +167,53 @@ func TestConversationCancellationDoesNotAcquireOrSwitch(t *testing.T) {
 		t.Fatal("cancel did not wake waiting request")
 	}
 }
+
+func TestHighDemandOnlyDisfavorsNewSessions(t *testing.T) {
+	p, original, alternate := testConversationPool(t)
+	p.SetStrategy(FillFirst)
+	p.SetAccountOrder([]string{"original", "alternate"})
+	const model = ""
+	resetAt := time.Now().Add(time.Hour)
+	original.SetCachedUsage(&gemini.UsageInfo{Current: &gemini.UsageWindow{UsedRatio: 1, ResetAt: resetAt}})
+	err := &gemini.ProtocolError{HTTPStatus: 429, Cause: &gemini.ModelMismatchError{HighDemand: true}}
+	if got := usageReset(original, err); !got.IsZero() {
+		t.Fatalf("high-demand mismatch read a quota reset: %v", got)
+	}
+	original.SetCachedUsage(nil)
+	p.ReportFailure("original", model, err)
+	entry := p.entry("original")
+	if !entry.Cooldown.until.IsZero() || len(entry.ModelCooldowns) != 0 || entry.ConsecutiveFails != 0 {
+		t.Fatal("high-demand mismatch must not set a hard cooldown or count towards failures")
+	}
+	if c, id := p.NextForModelExcluding("", model, nil); c != alternate || id != "alternate" {
+		t.Fatalf("new session selected %q instead of the unaffected account", id)
+	}
+	c, id, release, acquireErr := p.AcquireForConversation(context.Background(), "original", model, nil)
+	if release != nil {
+		defer release()
+	}
+	if acquireErr != nil || c != original || id != "original" {
+		t.Fatalf("continuation must still use its healthy original account: %q, %v", id, acquireErr)
+	}
+}
+
+func TestNotifyQueueHeadsVisitsPinnedFirst(t *testing.T) {
+	p := NewAccountPool(time.Minute, time.Hour)
+	globalKey, global := p.joinQueue("", "", "m", nil)
+	pinKey, pinned := p.joinQueue("", "original", "m", nil)
+	_, later := p.joinQueue("", "original", "m", nil)
+	if globalKey == pinKey {
+		t.Fatal("global and pinned requests queued together")
+	}
+	p.mu.Lock()
+	var order []chan struct{}
+	for wake := range p.queueHeadsLocked() {
+		order = append(order, wake)
+	}
+	p.notifyLocked()
+	p.mu.Unlock()
+	if len(order) != 2 || order[0] != pinned || order[1] != global ||
+		len(pinned) != 1 || len(global) != 1 || len(later) != 0 {
+		t.Fatal("pinned head must wake before the global head; later waiters must stay queued")
+	}
+}

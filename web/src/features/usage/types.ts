@@ -28,6 +28,10 @@ export interface UsageStats {
   duration: UsageLatency
   first_event: UsageLatency
   queue_avg_ms: number
+  new_requests?: number
+  delta_requests?: number
+  branch_requests?: number
+  rebuild_requests?: number
   last_at?: string
 }
 
@@ -113,6 +117,9 @@ export interface UsageRecord {
   error: string
   attempts: Attempt[]
   has_body: boolean
+  continuation_mode?: string
+  rebuild_reason?: string
+  sent_prompt_bytes?: number
 }
 
 // UsageRecordPage 对应 GET /api/usage/records，next_cursor 缺失表示没有更早的记录

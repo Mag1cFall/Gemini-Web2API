@@ -8,6 +8,8 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -98,7 +100,73 @@ func historyFlexibleKeys(principal, system string, bridge ToolBridge, turns []hi
 	if bridge.disallowsHostedTools() {
 		defaultsTools = nil
 	}
-	return historyKeysWithVersion(3, principal, system, nil, defaultsTools, bridge.JSONSchema, turns, replies...)
+	return historyKeysWithVersion(3, principal, stripHistoryTags(system), nil, defaultsTools, bridge.JSONSchema,
+		flexibleHistoryTurns(turns), flexibleHistoryTurns(replies)...)
+}
+
+var ephemeralHistoryTags = regexp.MustCompile(`(?s)<total_tokens>.*?</total_tokens>|<system-reminder>.*?</system-reminder>`)
+
+func stripHistoryTags(text string) string {
+	return strings.TrimSpace(ephemeralHistoryTags.ReplaceAllString(text, ""))
+}
+
+func flexibleHistoryTurns(turns []historyTurn) []historyTurn {
+	clean := slices.Clone(turns)
+	for i := range clean {
+		clean[i].Text = stripHistoryTags(clean[i].Text)
+		if len(clean[i].Parts) == 0 {
+			continue
+		}
+		parts := make([]json.RawMessage, 0, len(clean[i].Parts))
+		for _, raw := range clean[i].Parts {
+			var part map[string]json.RawMessage
+			if json.Unmarshal(raw, &part) != nil || !normalizeHistoryBlock(part, true) {
+				continue
+			}
+			encoded, _ := json.Marshal(part)
+			parts = append(parts, encoded)
+		}
+		clean[i].Parts = parts
+	}
+	return clean
+}
+
+// normalizeHistoryBlock descends through tool-result blocks, not into tool inputs.
+func normalizeHistoryBlock(part map[string]json.RawMessage, stripTags bool) bool {
+	delete(part, "cache_control")
+	var kind string
+	_ = json.Unmarshal(part["type"], &kind)
+	switch kind {
+	case "text", "input_text", "output_text":
+		if stripTags {
+			var text string
+			if json.Unmarshal(part["text"], &text) == nil {
+				clean := stripHistoryTags(text)
+				if clean != strings.TrimSpace(text) {
+					if clean == "" {
+						return false
+					}
+					part["text"], _ = json.Marshal(clean)
+				}
+			}
+		}
+	case "tool_result":
+		var content []map[string]json.RawMessage
+		if json.Unmarshal(part["content"], &content) == nil && content != nil {
+			content = slices.DeleteFunc(content, func(child map[string]json.RawMessage) bool {
+				return !normalizeHistoryBlock(child, stripTags)
+			})
+			part["content"], _ = json.Marshal(content)
+		} else if stripTags {
+			var text string
+			if json.Unmarshal(part["content"], &text) == nil {
+				if clean := stripHistoryTags(text); clean != strings.TrimSpace(text) {
+					part["content"], _ = json.Marshal(clean)
+				}
+			}
+		}
+	}
+	return true
 }
 
 func historyKeysWithVersion(version int, principal, system string, hashedTools, defaultsTools []ToolDefinition, schema json.RawMessage, turns []historyTurn, replies ...historyTurn) []string {
@@ -584,7 +652,7 @@ func historyContent(raw json.RawMessage, bindings *historyBindings) (string, []h
 			if typ == "thinking" || typ == "redacted_thinking" {
 				continue
 			}
-			delete(part, "cache_control")
+			normalizeHistoryBlock(part, false)
 			if typ == "tool_use" {
 				delete(part, "id")
 			}

@@ -60,6 +60,7 @@ const hourMS = int64(time.Hour / time.Millisecond)
 const rollupColumns = `
  start INTEGER NOT NULL, model TEXT NOT NULL, account TEXT NOT NULL, protocol TEXT NOT NULL,
  api_key TEXT NOT NULL, state TEXT NOT NULL, status INTEGER NOT NULL, requests INTEGER NOT NULL,
+ new_requests INTEGER NOT NULL DEFAULT 0, delta_requests INTEGER NOT NULL DEFAULT 0, branch_requests INTEGER NOT NULL DEFAULT 0, rebuild_requests INTEGER NOT NULL DEFAULT 0,
  input_tokens INTEGER NOT NULL, reasoning_tokens INTEGER NOT NULL, reply_tokens INTEGER NOT NULL, total_tokens INTEGER NOT NULL,
  duration_ms INTEGER NOT NULL, first_event_ms INTEGER NOT NULL, first_events INTEGER NOT NULL, queue_ms INTEGER NOT NULL,
  duration_hist BLOB NOT NULL, first_event_hist BLOB NOT NULL, last_time INTEGER NOT NULL,
@@ -75,7 +76,8 @@ CREATE TABLE IF NOT EXISTS requests (
  status INTEGER NOT NULL, state TEXT NOT NULL, duration_ms INTEGER NOT NULL, first_event_ms INTEGER NOT NULL, queue_ms INTEGER NOT NULL,
  input_tokens INTEGER NOT NULL, reasoning_tokens INTEGER NOT NULL, reply_tokens INTEGER NOT NULL,
  total_tokens INTEGER NOT NULL, tool_calls INTEGER NOT NULL, error TEXT NOT NULL, attempts TEXT NOT NULL,
- thinking TEXT NOT NULL DEFAULT '', api_key TEXT NOT NULL DEFAULT '', failure_source TEXT NOT NULL DEFAULT '');
+ thinking TEXT NOT NULL DEFAULT '', api_key TEXT NOT NULL DEFAULT '', failure_source TEXT NOT NULL DEFAULT '',
+ continuation_mode TEXT NOT NULL DEFAULT '', rebuild_reason TEXT NOT NULL DEFAULT '', sent_prompt_bytes INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS requests_time ON requests(time);
 CREATE INDEX IF NOT EXISTS requests_model_time ON requests(model, time);
 CREATE INDEX IF NOT EXISTS requests_account_time ON requests(account, time);
@@ -429,10 +431,10 @@ func (store *Store) write(batch []write) (err error) {
 				return err
 			}
 			usage := usageOf(info)
-			result, err := tx.Exec(`INSERT OR IGNORE INTO requests (id,time,protocol,path,model,provider_model,response_id,account,status,state,duration_ms,first_event_ms,queue_ms,input_tokens,reasoning_tokens,reply_tokens,total_tokens,tool_calls,error,attempts,thinking,api_key,failure_source) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			result, err := tx.Exec(`INSERT OR IGNORE INTO requests (id,time,protocol,path,model,provider_model,response_id,account,status,state,duration_ms,first_event_ms,queue_ms,input_tokens,reasoning_tokens,reply_tokens,total_tokens,tool_calls,error,attempts,thinking,api_key,failure_source,continuation_mode,rebuild_reason,sent_prompt_bytes) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 				info.ID, finishedAt(info).UnixMilli(), info.Protocol, info.Path, info.Model, info.ProviderModel, info.ResponseID,
 				info.Account, info.Status, info.State, info.DurationMS, info.FirstEventMS, info.QueueMS,
-				usage.InputTokens, usage.ReasoningTokens, usage.ReplyTokens, usage.TotalTokens, info.ToolCalls, info.Error, string(encoded), info.Thinking, info.APIKey, info.FailureSource)
+				usage.InputTokens, usage.ReasoningTokens, usage.ReplyTokens, usage.TotalTokens, info.ToolCalls, info.Error, string(encoded), info.Thinking, info.APIKey, info.FailureSource, info.ContinuationMode, info.RebuildReason, info.SentPromptBytes)
 			if err != nil {
 				return err
 			}
@@ -500,11 +502,12 @@ func (store *Store) write(batch []write) (err error) {
 func mergeRollup(tx *sql.Tx, table string, key rollupKey, value *entry) error {
 	existing := &entry{}
 	var durations, firstEvents []byte
-	err := tx.QueryRow(`SELECT requests, input_tokens, reasoning_tokens, reply_tokens, total_tokens, duration_ms, first_event_ms,
+	err := tx.QueryRow(`SELECT requests, new_requests, delta_requests, branch_requests, rebuild_requests, input_tokens, reasoning_tokens, reply_tokens, total_tokens, duration_ms, first_event_ms,
  first_events, queue_ms, duration_hist, first_event_hist, last_time FROM `+table+`
  WHERE start=? AND model=? AND account=? AND protocol=? AND api_key=? AND state=? AND status=?`,
 		key.start, key.model, key.account, key.protocol, key.apiKey, key.state, key.status).Scan(
-		&existing.requests, &existing.inputTokens, &existing.reasoningTokens, &existing.replyTokens, &existing.totalTokens,
+		&existing.requests, &existing.newRequests, &existing.deltaRequests, &existing.branchRequests, &existing.rebuildRequests,
+		&existing.inputTokens, &existing.reasoningTokens, &existing.replyTokens, &existing.totalTokens,
 		&existing.durationMS, &existing.firstEventMS, &existing.firstEvents, &existing.queueMS, &durations, &firstEvents, &existing.lastTime)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
@@ -519,8 +522,9 @@ func mergeRollup(tx *sql.Tx, table string, key rollupKey, value *entry) error {
 		}
 		value.combine(existing)
 	}
-	_, err = tx.Exec(`INSERT OR REPLACE INTO `+table+` VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+	_, err = tx.Exec(`INSERT OR REPLACE INTO `+table+` VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		key.start, key.model, key.account, key.protocol, key.apiKey, key.state, key.status, value.requests,
+		value.newRequests, value.deltaRequests, value.branchRequests, value.rebuildRequests,
 		value.inputTokens, value.reasoningTokens, value.replyTokens, value.totalTokens,
 		value.durationMS, value.firstEventMS, value.firstEvents, value.queueMS,
 		value.duration.encode(), value.firstEvent.encode(), value.lastTime)
@@ -555,18 +559,20 @@ func (store *Store) rebuildRollups(tables []string) (err error) {
 	}
 	hours, days := map[rollupKey]*entry{}, map[rollupKey]*entry{}
 	rows, err := store.reads.Query(`SELECT time, model, account, protocol, api_key, state, status,
- duration_ms, first_event_ms, queue_ms, input_tokens, reasoning_tokens, reply_tokens, total_tokens FROM requests`)
+ duration_ms, first_event_ms, queue_ms, input_tokens, reasoning_tokens, reply_tokens, total_tokens, continuation_mode FROM requests`)
 	if err != nil {
 		return err
 	}
 	value := &entry{requests: 1}
 	var duration, firstEvent [1]bucketCount
+	var contMode string
 	for rows.Next() {
 		if err := rows.Scan(&value.time, &value.model, &value.account, &value.protocol, &value.apiKey, &value.state, &value.status,
 			&value.durationMS, &value.firstEventMS, &value.queueMS, &value.inputTokens, &value.reasoningTokens, &value.replyTokens,
-			&value.totalTokens); err != nil {
+			&value.totalTokens, &contMode); err != nil {
 			return errors.Join(err, rows.Close())
 		}
+		setEntryContinuation(value, contMode)
 		value.lastTime = value.time
 		duration[0] = bucketCount{bucket: histogramBucket(value.durationMS), count: 1}
 		value.duration, value.firstEvent, value.firstEvents = duration[:], nil, 0

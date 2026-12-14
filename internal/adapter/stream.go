@@ -434,10 +434,12 @@ func runGenerationAttempts(
 	if err := modelKnown(ctx, pool, modelName); err != nil {
 		return generationResult{}, "", err
 	}
+	trace.SetContinuation("new", "")
 	rebuildable := policy == sessionRebuild || isHistoryKey(sessionKey)
 	if _, _, _, exists := conversations.get(sessionKey); policy == sessionRebuild && !exists {
 		if sessionKey != "" {
 			trace.Progress("INFO", "", "未找到已确认的会话，使用完整历史重建")
+			trace.SetContinuation("rebuild", "session_missing")
 		}
 		sessionKey = ""
 	}
@@ -521,6 +523,11 @@ func runGenerationAttempts(
 	}
 	// retryPending 表示上一次尝试失败后要换号重试，取得下一个账号时才写入重试日志
 	retryPending := false
+	retriedContinuation := false
+	rebuild := func(reason string) {
+		trace.SetContinuation("rebuild", reason)
+		sessionKey, newSession, requestAttempts = "", true, accountAttempts(availableAccounts)
+	}
 	for attemptsLeft() {
 		selectionKey := sessionKey
 		requiredAccount := rebuildOnAccount
@@ -534,7 +541,7 @@ func runGenerationAttempts(
 					return generationResult{}, "", &gemini.ProtocolError{HTTPStatus: 400, Message: "未知会话标识，请发送完整历史重建会话"}
 				}
 				trace.Progress("INFO", "", "未找到已确认的会话，使用完整历史重建")
-				sessionKey, newSession, requestAttempts = "", true, accountAttempts(availableAccounts)
+				rebuild("session_missing")
 				continue
 			}
 			requiredAccount = owner
@@ -577,7 +584,7 @@ func runGenerationAttempts(
 				reason := pool.PublicAccountReason(ctx, accountID, requestedModel)
 				if rebuildable && !visibleOutput() {
 					trace.Progress("INFO", accountID, "原会话账号不可用，重新选择账号并发送完整历史", "原因", reason)
-					sessionKey, newSession, requestAttempts = "", true, accountAttempts(availableAccounts)
+					rebuild("account_unavailable")
 					continue
 				}
 				return generationResult{}, accountID, &gemini.ProtocolError{HTTPStatus: 503, Message: fmt.Sprintf("The Gemini Web account that holds this conversation is unavailable (%s) and the conversation has no saved history to continue on another account", reason)}
@@ -635,6 +642,11 @@ func runGenerationAttempts(
 			return generationResult{}, accountID, err
 		}
 		var mismatch *outputMismatchError
+		if !retriedContinuation && sessionKey != "" && !newSession && !visibleOutput() && retryContinuationError(err) {
+			retriedContinuation, retryPending = true, true
+			trace.AttemptFailed(accountID, upstreamStatus(err), err)
+			continue
+		}
 		if bridge.correction == correctReadPromise { // never loop a failed repair
 			return generationResult{}, accountID, err
 		}
@@ -643,7 +655,8 @@ func runGenerationAttempts(
 			if mismatch.correction == correctReadPromise {
 				// No visible output or tool execution. Rebuild from the caller's full input on the same account.
 				trace.AttemptFailed(accountID, upstreamStatus(err), err)
-				pinned, sessionKey, newSession = accountID, "", true
+				pinned = accountID
+				rebuild("tool_output_mismatch")
 				regenerated++
 				regenerating, retryPending = true, true
 				continue
@@ -654,7 +667,7 @@ func runGenerationAttempts(
 			trace.Progress("INFO", accountID, "原网页会话无法安全续接，优先在同一账号发送完整历史")
 			retryPending = true
 			rebuildOnAccount = accountID
-			sessionKey, newSession, requestAttempts = "", true, accountAttempts(availableAccounts)
+			rebuild("conversation_lost")
 			continue
 		}
 		if errors.Is(err, gemini.ErrGuestAttachments) && !pool.RetryAfter(ctx, requestedModel).IsZero() && (sessionKey == "" || newSession || rebuildable) {
@@ -664,7 +677,11 @@ func runGenerationAttempts(
 			if !retrying {
 				return generationResult{}, accountID, noAccountError(ctx, pool, requestedModel)
 			}
-			sessionKey, newSession, requestAttempts = "", true, accountAttempts(availableAccounts)
+			if sessionKey != "" && !newSession {
+				rebuild("guest_attachments")
+			} else {
+				sessionKey, newSession, requestAttempts = "", true, accountAttempts(availableAccounts)
+			}
 			continue
 		}
 		if rebuildable && sessionKey != "" && !newSession && !visibleOutput() && (isAccountContextError(err) || errors.Is(err, gemini.ErrGuestAttachments) || retryableAccountError(err)) {
@@ -689,7 +706,20 @@ func runGenerationAttempts(
 				regenerated++
 				regenerating = true
 			}
-			sessionKey, newSession, requestAttempts = "", true, accountAttempts(availableAccounts)
+			switch {
+			case isAccountContextError(err):
+				rebuild("context_limit")
+			case errors.Is(err, gemini.ErrGuestAttachments):
+				rebuild("guest_attachments")
+			case gemini.IsHighDemandModelMismatch(err):
+				rebuild("high_demand")
+			case isOutputMismatchError(err):
+				rebuild("output_mismatch")
+			case isQuota:
+				rebuild("quota")
+			default:
+				rebuild("retryable_failure")
+			}
 			continue
 		}
 		if isAccountContextError(err) {
@@ -800,7 +830,7 @@ func accountAttempts(available int) int {
 func awaitAccountRecovery(ctx context.Context, pool *balancer.AccountPool, modelID string) bool {
 	recoverAt := pool.RetryAfter(ctx, modelID)
 	wait := time.Until(recoverAt)
-	if recoverAt.IsZero() || wait > modelRecoveryWindow {
+	if recoverAt.IsZero() || wait > recoveryWindow(pool) {
 		return false
 	}
 	select {
@@ -979,6 +1009,11 @@ func runGenerationWithClient(
 				if err != nil {
 					trace.Progress("DEBUG", accountID, "网页会话父轮未确认，拒绝增量续接")
 				} else {
+					mode := "delta"
+					if branch {
+						mode = "branch"
+					}
+					trace.SetContinuation(mode, "")
 					trace.Progress("DEBUG", accountID, "已验证网页会话父轮", "从原父轮分支", branch)
 				}
 			}
@@ -1199,6 +1234,12 @@ func retryableAccountError(err error) bool {
 		return protocolErr.Retryable
 	}
 	return true
+}
+
+func retryContinuationError(err error) bool {
+	var mismatch *outputMismatchError
+	return gemini.IsHighDemandModelMismatch(err) ||
+		(errors.As(err, &mismatch) && upstreamStatus(err) == http.StatusBadGateway)
 }
 
 func isOutputMismatchError(err error) bool {

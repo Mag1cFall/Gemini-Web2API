@@ -20,6 +20,10 @@ import (
 // modelRecoveryWindow 是全部账号冷却时请求排队等待的时限：最早恢复的账号在该时长内恢复时等待，否则返回 429
 const modelRecoveryWindow = time.Minute
 
+func recoveryWindow(pool *balancer.AccountPool) time.Duration {
+	return max(modelRecoveryWindow, pool.CooldownDuration())
+}
+
 // errCatalogNotReady 是没有任何账号已就绪或已读取模型目录时的错误
 var errCatalogNotReady = &gemini.ProtocolError{HTTPStatus: http.StatusServiceUnavailable, Message: "No model catalog is ready yet: accounts and the guest session are still loading"}
 
@@ -182,7 +186,7 @@ func awaitModel(c *gin.Context, pool *balancer.AccountPool, modelName string) er
 			return &gemini.ProtocolError{HTTPStatus: http.StatusServiceUnavailable, Message: withCauses(fmt.Sprintf("No Gemini Web account can serve model %q right now", modelName), availability.Causes)}
 		}
 		wait := time.Until(recoverAt)
-		if wait > modelRecoveryWindow {
+		if wait > recoveryWindow(pool) {
 			return cooldownError(modelName, availability.Causes)
 		}
 		timer := time.NewTimer(wait)

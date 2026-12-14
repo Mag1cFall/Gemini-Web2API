@@ -383,7 +383,7 @@ func startAttempt(ctx context.Context, pool *balancer.AccountPool, gate *outputG
 		}
 		switch {
 		case attempt.err == nil:
-			pool.ReportSuccess(accountID, model)
+			pool.ReportSuccessAt(accountID, model, attempt.started)
 		case attemptCtx.Err() == nil && retryableAccountError(attempt.err) && !isOutputMismatchError(attempt.err):
 			if usageLimitError(attempt.err) {
 				_, _ = client.FetchUsage(attemptCtx)

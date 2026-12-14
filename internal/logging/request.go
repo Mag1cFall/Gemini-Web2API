@@ -107,9 +107,12 @@ type RequestInfo struct {
 	Usage               *Usage    `json:"usage,omitempty"`
 	Error               string    `json:"error,omitempty"`
 	FailureSource       string    `json:"failure_source,omitempty"`
+	ContinuationMode    string    `json:"continuation_mode,omitempty"`
+	RebuildReason       string    `json:"rebuild_reason,omitempty"`
 	Attempts            []Attempt `json:"attempts,omitempty"`
 	UpstreamBytes       int64     `json:"upstream_bytes,omitempty"`
 	Heartbeats          int       `json:"heartbeats,omitempty"`
+	SentPromptBytes     int       `json:"sent_prompt_bytes,omitempty"`
 
 	UpstreamText *UpstreamText `json:"upstream_text,omitempty"`
 }
@@ -620,6 +623,31 @@ func (r *Request) SetFailureSource(source string) {
 	}
 	r.mu.Lock()
 	r.info.FailureSource = source
+	r.mu.Unlock()
+}
+
+// SetContinuation 记录请求的会话续接模式与重建原因
+func (r *Request) SetContinuation(mode string, reason string) {
+	if r = r.self(); r == nil {
+		return
+	}
+	r.mu.Lock()
+	if mode != "" {
+		r.info.ContinuationMode = mode
+	}
+	if reason != "" {
+		r.info.RebuildReason = reason
+	}
+	r.mu.Unlock()
+}
+
+// SetSentPromptBytes 记录实际发送给上游的提示词字节数
+func (r *Request) SetSentPromptBytes(bytes int) {
+	if r = r.self(); r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.info.SentPromptBytes = max(0, bytes)
 	r.mu.Unlock()
 }
 

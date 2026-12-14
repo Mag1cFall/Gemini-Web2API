@@ -5,6 +5,7 @@ import {
   CircleCheck,
   CircleDollarSign,
   Gauge,
+  GitBranch,
   Layers,
   RefreshCw,
   Timer,
@@ -149,7 +150,14 @@ function RefreshControl({
   )
 }
 
-// buildKpis 生成用量页顶部的六张指标卡片
+// continuationRate 只比较有续接意图的请求，未采集或无样本时不显示为 0%。
+function continuationRate(stats: UsageStats): number | null {
+  const hits = (stats.delta_requests ?? 0) + (stats.branch_requests ?? 0)
+  const attempts = hits + (stats.rebuild_requests ?? 0)
+  return attempts > 0 ? hits / attempts : null
+}
+
+// buildKpis 生成用量页顶部的指标卡片
 function buildKpis(report: UsageReport, m: (typeof usageMessages)['zh-CN'], f: UsageFormat): Kpi[] {
   const { totals, previous, buckets, recent } = report
   const span = Date.parse(report.to) - Date.parse(report.from)
@@ -174,6 +182,8 @@ function buildKpis(report: UsageReport, m: (typeof usageMessages)['zh-CN'], f: U
     buckets.map(pick).filter((value): value is number => value !== null)
   const rate = successRate(totals)
   const previousRate = successRate(previous)
+  const hitRate = continuationRate(totals)
+  const previousHitRate = continuationRate(previous)
   const otherErrors = totals.failed - totals.rate_limited
   const output = totals.reasoning_tokens + totals.reply_tokens
   return [
@@ -222,6 +232,29 @@ function buildKpis(report: UsageReport, m: (typeof usageMessages)['zh-CN'], f: U
       }),
       color: '#1adb87',
       tone: rateTone(rate),
+    },
+    {
+      label: m.continuationRate,
+      icon: GitBranch,
+      value: f.percent(hitRate),
+      help: m.continuationRateHelp,
+      details:
+        hitRate === null
+          ? []
+          : [
+              { label: m.continuationBranch, value: f.integer(totals.branch_requests ?? 0) },
+              { label: m.continuationRebuild, value: f.integer(totals.rebuild_requests ?? 0) },
+            ],
+      delta: delta(
+        hitRate === null || previousHitRate === null ? null : hitRate - previousHitRate,
+        (value) => fill(m.points, { value: f.decimal(value * 100, 1) }),
+        'up',
+      ),
+      spark: series((bucket) => {
+        const value = continuationRate(bucket)
+        return value === null ? null : value * 100
+      }),
+      color: '#4d8df7',
     },
     {
       label: m.tokens,
@@ -549,7 +582,7 @@ export function UsagePage() {
               }
             >
               <div className="@container">
-                <div className="grid grid-cols-1 gap-3 @min-[560px]:grid-cols-2 @min-[860px]:grid-cols-3 @min-[1440px]:grid-cols-6">
+                <div className="grid grid-cols-1 gap-3 @min-[560px]:grid-cols-2 @min-[860px]:grid-cols-3 @min-[1440px]:grid-cols-4 @min-[1700px]:grid-cols-7">
                   {buildKpis(data, m, f).map((kpi) => (
                     <KpiCard key={kpi.label} kpi={kpi} />
                   ))}

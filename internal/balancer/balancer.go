@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"iter"
 	"maps"
 	"math/rand/v2"
 	"slices"
@@ -48,6 +49,8 @@ type AccountInfo struct {
 
 type cooldown struct {
 	until  time.Time
+	setAt  time.Time
+	gen    uint64
 	reason string
 	// cause 是触发冷却的上游错误
 	cause string
@@ -66,7 +69,9 @@ type accountEntry struct {
 	ReadyAt             time.Time
 	Cooldown            cooldown
 	ModelCooldowns      map[string]cooldown
-	ConsecutiveFails    int
+	// modelAvoidUntil 仅供新会话选号参考，不影响已有会话或写入持久冷却记录。
+	modelAvoidUntil  map[string]time.Time
+	ConsecutiveFails int
 	// registered 是账号的登记序号
 	registered int
 	// usageFetchedAt 与 dispatches 记录自上次用量刷新以来的派发次数，用于 least-used 在刷新间隔内分散请求
@@ -166,6 +171,7 @@ type AccountPool struct {
 	sessions      map[string]sessionBinding
 	index         uint64
 	cooldown      time.Duration
+	cooldownGen   uint64
 	sessionTTL    time.Duration
 	lastSessionGC time.Time
 	mu            sync.Mutex
@@ -219,7 +225,7 @@ func (p *AccountPool) RestoreCooldowns(cooldowns []Cooldown) {
 	defer p.mu.Unlock()
 	for _, value := range cooldowns {
 		if entry := p.entry(value.Account); entry != nil && entry.State == StateReady {
-			entry.restore(value)
+			p.restoreLocked(entry, value)
 			continue
 		}
 		p.restored[value.Account] = append(p.restored[value.Account], value)
@@ -274,13 +280,19 @@ func (p *AccountPool) persistCooldowns() {
 	}
 }
 
-// restore 恢复一条保存的冷却
-func (e *accountEntry) restore(value Cooldown) {
+// newCooldownLocked 统一标记本进程内每次真正写入的冷却。
+func (p *AccountPool) newCooldownLocked(now, until time.Time, reason, cause string) cooldown {
+	p.cooldownGen++
+	return cooldown{until: until, setAt: now, gen: p.cooldownGen, reason: reason, cause: cause}
+}
+
+func (p *AccountPool) restoreLocked(entry *accountEntry, value Cooldown) {
+	cd := p.newCooldownLocked(time.Now(), value.Until, value.Reason, "")
 	if value.Model == "" {
-		e.Cooldown = cooldown{until: value.Until, reason: value.Reason}
+		entry.Cooldown = cd
 		return
 	}
-	e.ModelCooldowns[value.Model] = cooldown{until: value.Until, reason: value.Reason}
+	entry.ModelCooldowns[value.Model] = cd
 }
 
 // SetStrategy 修改无会话请求的调度策略
@@ -344,7 +356,7 @@ func (p *AccountPool) MarkReady(accountID string) {
 	entry.LastError, entry.LastErrorAt, entry.lastErrorBackground = "", time.Time{}, false
 	entry.Cooldown, entry.ConsecutiveFails = cooldown{}, 0
 	for _, value := range p.restored[accountID] {
-		entry.restore(value)
+		p.restoreLocked(entry, value)
 	}
 	delete(p.restored, accountID)
 	p.notifyLocked()
@@ -612,8 +624,23 @@ func (p *AccountPool) notify() {
 func (p *AccountPool) notifyLocked() {
 	close(p.changed)
 	p.changed = make(chan struct{})
-	for _, waiters := range p.queues {
-		signal(waiters[0])
+	for wake := range p.queueHeadsLocked() {
+		signal(wake)
+	}
+}
+
+// queueHeadsLocked 先遍历有原账号的队列；各队列仍只唤醒队首。
+func (p *AccountPool) queueHeadsLocked() iter.Seq[chan struct{}] {
+	return func(yield func(chan struct{}) bool) {
+		for _, pinned := range [...]bool{true, false} {
+			for key, waiters := range p.queues {
+				_, tail, _ := strings.Cut(key, "\x00")
+				bound, _, _ := strings.Cut(tail, "\x00")
+				if (bound != "") == pinned && !yield(waiters[0]) {
+					return
+				}
+			}
+		}
 	}
 }
 
@@ -677,8 +704,20 @@ func (p *AccountPool) RetryAfter(ctx context.Context, modelID string) time.Time 
 	return earliest
 }
 
+// CooldownDuration 返回账号池当前配置的默认冷却时长
+func (p *AccountPool) CooldownDuration() time.Duration {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.cooldown
+}
+
 // ReportSuccess 清除账号与该模型的失败状态
 func (p *AccountPool) ReportSuccess(accountID string, modelID string) {
+	p.ReportSuccessAt(accountID, modelID, time.Now())
+}
+
+// ReportSuccessAt 仅清除该次尝试启动时已存在的冷却。
+func (p *AccountPool) ReportSuccessAt(accountID string, modelID string, startedAt time.Time) {
 	cleared := false
 	defer func() {
 		if cleared {
@@ -689,12 +728,25 @@ func (p *AccountPool) ReportSuccess(accountID string, modelID string) {
 	defer p.mu.Unlock()
 
 	if entry := p.entry(accountID); entry != nil && entry.State != StateDisabled {
-		_, modelCooling := entry.ModelCooldowns[modelID]
-		cleared = !entry.Cooldown.until.IsZero() || modelCooling
-		entry.ConsecutiveFails = 0
-		entry.Cooldown = cooldown{}
-		delete(entry.ModelCooldowns, modelID)
-		p.notifyLocked()
+		newer := startedAt.Before(entry.Cooldown.setAt)
+		if !newer && !entry.Cooldown.until.IsZero() {
+			entry.Cooldown = cooldown{}
+			cleared = true
+		}
+		for model, cd := range entry.ModelCooldowns {
+			if startedAt.Before(cd.setAt) {
+				newer = true
+			} else if model == modelID {
+				delete(entry.ModelCooldowns, model)
+				cleared = true
+			}
+		}
+		if !newer {
+			entry.ConsecutiveFails = 0
+		}
+		if cleared {
+			p.notifyLocked()
+		}
 	}
 }
 
@@ -728,6 +780,19 @@ func (p *AccountPool) ReportFailureContext(ctx context.Context, accountID string
 	}
 	now := time.Now()
 	entry.LastError, entry.LastErrorAt, entry.lastErrorBackground = errorText(err), now, false
+	if gemini.IsHighDemandModelMismatch(err) {
+		if entry.modelAvoidUntil == nil {
+			entry.modelAvoidUntil = make(map[string]time.Time)
+		}
+		for model, until := range entry.modelAvoidUntil {
+			if !now.Before(until) {
+				delete(entry.modelAvoidUntil, model)
+			}
+		}
+		entry.modelAvoidUntil[modelID] = now.Add(5 * time.Second)
+		warn("上游高峰分流，仅短暂降低新会话选号优先级", "模型", modelID)
+		return
+	}
 	if errors.Is(err, gemini.ErrTransport) {
 		warn("网络错误，账号不冷却", "原因", err)
 		p.reportTransport(err)
@@ -772,7 +837,7 @@ func (p *AccountPool) ReportFailureContext(ctx context.Context, accountID string
 	if cooling && !until.After(existing.until) {
 		return
 	}
-	value := cooldown{until: until, reason: reason, cause: entry.LastError}
+	value := p.newCooldownLocked(now, until, reason, entry.LastError)
 	cooled = true
 	if modelScope && modelID != "" {
 		entry.ModelCooldowns[modelID] = value
@@ -830,6 +895,7 @@ func (p *AccountPool) CoolExit(proxy string, until time.Time) {
 // coolExitLocked 让经 proxy 出口的账号与访客会话冷却到 until，已处于同一人机验证冷却窗口时不重复写入，调用方持有 p.mu
 func (p *AccountPool) coolExitLocked(proxy string, until time.Time) bool {
 	cooled := false
+	now := time.Now()
 	until = until.Round(0)
 	for _, entry := range p.entries {
 		if entry.Info.Proxy != proxy || !until.After(entry.Cooldown.until) {
@@ -838,7 +904,7 @@ func (p *AccountPool) coolExitLocked(proxy string, until time.Time) bool {
 		if entry.Cooldown.reason == "captcha" && until.Sub(entry.Cooldown.until) < time.Minute {
 			continue
 		}
-		entry.Cooldown = cooldown{until: until, reason: "captcha"}
+		entry.Cooldown = p.newCooldownLocked(now, until, "captcha", "")
 		cooled = true
 		logging.Warn(entry.AccountID, "账号冷却", "至", until, "原因", reasonTexts["captcha"])
 	}
@@ -910,6 +976,9 @@ func failureScope(err error) (bool, string) {
 
 // usageReset 返回用量上限与模型降级对应的冷却截止时刻：视频与生图额度错误、带重置时刻的模型降级提示优先使用回答给出的重置时刻，其余用量上限与模型降级取官网已用满窗口的重置时刻
 func usageReset(client *gemini.Client, err error) time.Time {
+	if gemini.IsHighDemandModelMismatch(err) {
+		return time.Time{}
+	}
 	if reset := gemini.VideoQuotaReset(err); reset.After(time.Now()) {
 		return reset
 	}
@@ -1398,17 +1467,27 @@ func (p *AccountPool) nextFrom(now time.Time, modelID string, excludedAccountIDs
 		start = 0
 	}
 	for _, idleOnly := range []bool{true, false} {
-		candidate := func(entry *accountEntry) bool {
+		available := func(entry *accountEntry) bool {
 			return eligible(entry) && (!idleOnly || !entry.Client.Busy())
 		}
 		maxContextWindow := -1
+		preferredWindow := -1
 		for _, entry := range p.entries {
-			if candidate(entry) {
-				maxContextWindow = max(maxContextWindow, entry.Client.ContextWindow())
+			if available(entry) {
+				window := entry.Client.ContextWindow()
+				maxContextWindow = max(maxContextWindow, window)
+				if !now.Before(entry.modelAvoidUntil[modelID]) {
+					preferredWindow = max(preferredWindow, window)
+				}
 			}
 		}
 		if maxContextWindow < 0 {
 			continue
+		}
+		// 只在同等上下文容量的候选中避开高峰账号，不降级上下文或改变硬冷却。
+		candidate := func(entry *accountEntry) bool {
+			return available(entry) && (preferredWindow != maxContextWindow ||
+				!now.Before(entry.modelAvoidUntil[modelID]))
 		}
 		if p.strategy == LeastUsed {
 			if entry, idx := p.pickLeastUsed(now, start, candidate, maxContextWindow); entry != nil {

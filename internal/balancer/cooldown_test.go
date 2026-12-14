@@ -76,3 +76,52 @@ func TestModelMismatchCooldownUsesNoticeReset(t *testing.T) {
 		t.Fatalf("expected account-level cooldown to remain zero, got %v", pool.entry("acct").Cooldown.until)
 	}
 }
+
+func TestReportSuccessAtKeepsNewerCooldownsAndFailureCount(t *testing.T) {
+	p := NewAccountPool(time.Minute, time.Hour)
+	p.Register("a", AccountInfo{}, false)
+	p.MarkReady("a")
+	p.ReportFailure("a", "", &gemini.ProtocolError{HTTPStatus: 403, Code: 1060})
+	entry := p.entry("a")
+	old := entry.Cooldown
+	p.ReportFailure("a", "m", &gemini.ProtocolError{HTTPStatus: 429, Cause: &gemini.ModelMismatchError{ResetAt: time.Now().Add(time.Hour)}})
+	fresh := entry.ModelCooldowns["m"]
+	if old.gen == 0 || fresh.gen <= old.gen || fresh.setAt.IsZero() {
+		t.Fatalf("non-monotonic cooldown stamps: %+v then %+v", old, fresh)
+	}
+	started := fresh.setAt.Add(-time.Nanosecond)
+	// Keep a deterministic strict order even if two time.Now reads have equal resolution.
+	entry.Cooldown.setAt = started
+	fails := entry.ConsecutiveFails
+	p.ReportSuccessAt("a", "m", started)
+	if !entry.Cooldown.until.IsZero() || entry.ModelCooldowns["m"] != fresh || entry.ConsecutiveFails != fails {
+		t.Fatalf("stale completion cleared newer model cooldown or reset failures: %+v", entry)
+	}
+	p.ReportSuccessAt("a", "m", fresh.setAt)
+	if len(entry.ModelCooldowns) != 0 || entry.ConsecutiveFails != 0 {
+		t.Fatalf("same-generation success did not clear the old model cooldown: %+v", entry)
+	}
+}
+
+func TestRestoredAndExitCooldownsReceiveNewGenerations(t *testing.T) {
+	p := NewAccountPool(time.Minute, time.Hour)
+	p.Register("a", AccountInfo{Proxy: "fixture"}, false)
+	p.Register("b", AccountInfo{}, false)
+	p.MarkReady("a")
+	p.RestoreCooldowns([]Cooldown{
+		{Account: "a", Model: "m", Until: time.Now().Add(time.Hour)},
+		{Account: "b", Until: time.Now().Add(time.Hour)},
+	})
+	p.MarkReady("b")
+	first, second := p.entry("a").ModelCooldowns["m"], p.entry("b").Cooldown
+	p.CoolExit("fixture", time.Now().Add(time.Hour))
+	exit := p.entry("a").Cooldown
+	if first.gen == 0 || first.setAt.IsZero() || second.gen <= first.gen || second.setAt.IsZero() ||
+		exit.gen <= second.gen || exit.setAt.IsZero() {
+		t.Fatalf("restore or exit cooldown skipped its generation: %+v / %+v / %+v", first, second, exit)
+	}
+	p.ReportSuccessAt("a", "m", exit.setAt.Add(-time.Nanosecond))
+	if p.entry("a").Cooldown != exit {
+		t.Fatal("stale success cleared the newer exit cooldown")
+	}
+}

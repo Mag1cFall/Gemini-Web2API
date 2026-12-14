@@ -260,7 +260,7 @@ func retryAfterSeconds(c *gin.Context) int {
 	if until.IsZero() {
 		return 0
 	}
-	return max(int(math.Ceil((time.Until(until) - modelRecoveryWindow).Seconds())), 1)
+	return max(int(math.Ceil((time.Until(until) - recoveryWindow(scope.pool)).Seconds())), 1)
 }
 
 // responsesErrorCode 返回 Responses 失败对象的错误码，限流、上下文超限与输入拦截按 OpenAI 错误码写出，其余为 server_error
