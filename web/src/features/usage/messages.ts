@@ -10,8 +10,11 @@ export function continuationModeLabel(m: (typeof usageMessages)['zh-CN'], mode?:
       return m.continuationBranch
     case 'rebuild':
       return m.continuationRebuild
+    case '':
+    case undefined:
+      return '—'
     default:
-      return mode || '—'
+      return mode
   }
 }
 
@@ -341,7 +344,8 @@ export const usageMessages = defineMessages({
   },
   en: {
     continuationRate: 'Continuation hit rate',
-    continuationRateHelp: 'Share of continuation requests that resumed directly or branched from a parent turn. New chats are excluded.',
+    continuationRateHelp:
+      'Share of continuation requests that resumed directly or branched from a parent turn. New chats are excluded.',
     continuationMode: 'Continuation mode',
     rebuildReason: 'Rebuild reason',
     sentPromptBytes: 'Sent prompt bytes',
@@ -506,7 +510,8 @@ export const usageMessages = defineMessages({
   },
   ja: {
     continuationRate: '会話継続のヒット率',
-    continuationRateHelp: '継続リクエストのうち、直接継続または親ターンから分岐した割合。新規チャットは含みません。',
+    continuationRateHelp:
+      '継続リクエストのうち、直接継続または親ターンから分岐した割合。新規チャットは含みません。',
     continuationMode: '継続方式',
     rebuildReason: '再構築の理由',
     sentPromptBytes: '送信プロンプトのバイト数',
@@ -672,7 +677,8 @@ export const usageMessages = defineMessages({
   },
   ko: {
     continuationRate: '대화 이어가기 적중률',
-    continuationRateHelp: '이어가기 요청 중 바로 이어가거나 이전 턴에서 분기한 비율입니다. 새 대화는 제외합니다.',
+    continuationRateHelp:
+      '이어가기 요청 중 바로 이어가거나 이전 턴에서 분기한 비율입니다. 새 대화는 제외합니다.',
     continuationMode: '이어가기 방식',
     rebuildReason: '재구성 이유',
     sentPromptBytes: '전송한 프롬프트 바이트',
@@ -835,7 +841,8 @@ export const usageMessages = defineMessages({
   },
   fr: {
     continuationRate: 'Taux de reprise',
-    continuationRateHelp: 'Part des demandes de reprise poursuivies directement ou depuis un tour parent. Les nouvelles conversations sont exclues.',
+    continuationRateHelp:
+      'Part des demandes de reprise poursuivies directement ou depuis un tour parent. Les nouvelles conversations sont exclues.',
     continuationMode: 'Mode de reprise',
     rebuildReason: 'Motif de reconstruction',
     sentPromptBytes: 'Octets de prompt envoyés',
@@ -1006,7 +1013,8 @@ export const usageMessages = defineMessages({
   },
   de: {
     continuationRate: 'Fortsetzungsquote',
-    continuationRateHelp: 'Anteil der Fortsetzungsanfragen, die direkt oder ab einem früheren Gesprächsschritt fortgesetzt wurden. Neue Chats zählen nicht.',
+    continuationRateHelp:
+      'Anteil der Fortsetzungsanfragen, die direkt oder ab einem früheren Gesprächsschritt fortgesetzt wurden. Neue Chats zählen nicht.',
     continuationMode: 'Fortsetzungsmodus',
     rebuildReason: 'Grund für den Neuaufbau',
     sentPromptBytes: 'Gesendete Prompt-Bytes',
