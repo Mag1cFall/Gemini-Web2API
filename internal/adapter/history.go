@@ -85,22 +85,29 @@ func isHistoryKey(key string) bool {
 	return strings.HasPrefix(key, historyKeyPrefix)
 }
 
+func (bridge ToolBridge) historyTools() []ToolDefinition {
+	if bridge.disallowsHostedTools() {
+		return nil
+	}
+	return bridge.Definitions
+}
+
 // historyKeys 返回系统指令、提示词发送的工具定义与消息序列 turns 分别接上 replies 中各条消息后对应的会话键，tool_choice 为 none 时提示词不含工具定义；turns 只编码一次
 func historyKeys(principal, system string, bridge ToolBridge, turns []historyTurn, replies ...historyTurn) []string {
-	tools := bridge.Definitions
-	if bridge.disallowsHostedTools() {
-		tools = nil
-	}
+	tools := bridge.historyTools()
 	return historyKeysWithVersion(2, principal, system, tools, tools, bridge.JSONSchema, turns, replies...)
+}
+
+// historyNormalizedKeys 只忽略临时标记，仍区分实际发送的工具定义。
+func historyNormalizedKeys(principal, system string, bridge ToolBridge, turns []historyTurn, replies ...historyTurn) []string {
+	tools := bridge.historyTools()
+	return historyKeysWithVersion(4, principal, stripHistoryTags(system), tools, tools, bridge.JSONSchema,
+		flexibleHistoryTurns(turns), flexibleHistoryTurns(replies)...)
 }
 
 // historyFlexibleKeys 返回忽略工具定义列表差异的会话键（Version 3），用于在 ToolSearch 等动态增删工具时仍可续接原网页会话并在本轮重新声明工具
 func historyFlexibleKeys(principal, system string, bridge ToolBridge, turns []historyTurn, replies ...historyTurn) []string {
-	defaultsTools := bridge.Definitions
-	if bridge.disallowsHostedTools() {
-		defaultsTools = nil
-	}
-	return historyKeysWithVersion(3, principal, stripHistoryTags(system), nil, defaultsTools, bridge.JSONSchema,
+	return historyKeysWithVersion(3, principal, stripHistoryTags(system), nil, bridge.historyTools(), bridge.JSONSchema,
 		flexibleHistoryTurns(turns), flexibleHistoryTurns(replies)...)
 }
 
@@ -351,11 +358,16 @@ func continuedHistoryMatch(ctx context.Context, system string, bridge ToolBridge
 			continue
 		}
 		key := historyKeys(principal, system, bridge, turns[:index], turns[index])[0]
-		if _, _, _, ok := conversations.get(key); ok {
+		if _, ok := conversations.lookup(key, false); ok {
 			return key, false
 		}
+		normalized := historyNormalizedKeys(principal, system, bridge, turns[:index], turns[index])[0]
+		if _, ok := conversations.lookup(normalized, false); ok {
+			return normalized, false
+		}
+		// 无工具压缩请求不得通过忽略工具定义的 v3 键接管仍在使用工具的网页会话。
 		flexKey := historyFlexibleKeys(principal, system, bridge, turns[:index], turns[index])[0]
-		if _, _, _, ok := conversations.get(flexKey); ok {
+		if _, ok := conversations.lookup(flexKey, len(bridge.historyTools()) == 0); ok {
 			return flexKey, true
 		}
 		return "", false
@@ -414,9 +426,11 @@ func rememberHistory(ctx context.Context, pool *balancer.AccountPool, result gen
 	}
 	principal := historyPrincipal(ctx)
 	keys := historyKeys(principal, system, bridge, turns, replies...)
-	flexKeys := historyFlexibleKeys(principal, system, bridge, turns, replies...)
-	allKeys := append(keys, flexKeys...)
-	conversations.put(state, accountID, contextTokens, allKeys...)
+	keys = append(keys, historyNormalizedKeys(principal, system, bridge, turns, replies...)...)
+	allKeys := append(keys, historyFlexibleKeys(principal, system, bridge, turns, replies...)...)
+	conversations.putEntry(conversationEntry{
+		snapshot: state.Snapshot(), accountID: accountID, contextTokens: contextTokens, hasTools: len(bridge.historyTools()) > 0,
+	}, nil, allKeys...)
 	for _, key := range allKeys {
 		pool.BindSession(key, accountID)
 	}

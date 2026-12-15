@@ -58,20 +58,28 @@ func TestRecoveryWindowUsesConfiguredCooldownWithMinimum(t *testing.T) {
 	}
 }
 
-func TestContinuationRetryOnlyForEligibleUpstreamFailures(t *testing.T) {
+func TestContinuationFailureClassification(t *testing.T) {
+	highDemand := &gemini.ModelMismatchError{HighDemand: true}
+	reset := &gemini.ModelMismatchError{ResetAt: time.Now().Add(time.Hour)}
 	for _, tc := range []struct {
-		err  error
-		want bool
+		err                          error
+		regenerate, quota, rateLimit bool
 	}{
-		{&gemini.ModelMismatchError{HighDemand: true}, true},
-		{&gemini.ModelMismatchError{ResetAt: time.Now().Add(time.Hour)}, false},
-		{&outputMismatchError{err: &gemini.ProtocolError{HTTPStatus: http.StatusBadGateway}}, true},
-		{&gemini.ProtocolError{HTTPStatus: http.StatusBadGateway}, false},
-		{&outputMismatchError{err: &gemini.ProtocolError{HTTPStatus: http.StatusBadRequest}}, false},
-		{errors.New("transport"), false},
+		{highDemand, true, false, false},
+		{&gemini.ProtocolError{HTTPStatus: 429, Code: 429, Retryable: true, Cause: highDemand}, true, false, false},
+		{reset, false, true, false},
+		{&gemini.ProtocolError{HTTPStatus: 429, Code: 429, Retryable: true, Cause: reset}, false, true, true},
+		{&gemini.ProtocolError{HTTPStatus: 429, Retryable: true}, false, true, true},
+		{&gemini.ProtocolError{Code: 1037}, false, true, false},
+		{&outputMismatchError{err: &gemini.ProtocolError{HTTPStatus: 502, Retryable: true}, correction: correctReadPromise}, true, false, false},
+		{&gemini.ProtocolError{HTTPStatus: 502}, false, false, false},
+		{&outputMismatchError{err: &gemini.ProtocolError{HTTPStatus: 400}}, false, false, false},
+		{errors.New("transport"), false, false, false},
 	} {
-		if got := retryContinuationError(tc.err); got != tc.want {
-			t.Errorf("%T (%v): retry = %v, want %v", tc.err, tc.err, got, tc.want)
+		regenerate := retryableAccountError(tc.err) && transientGenerationError(tc.err)
+		quota, rateLimit := quotaSwitchError(tc.err), rateLimitError(tc.err)
+		if regenerate != tc.regenerate || quota != tc.quota || rateLimit != tc.rateLimit {
+			t.Errorf("%#v: regenerate=%t quota=%t rateLimit=%t", tc.err, regenerate, quota, rateLimit)
 		}
 	}
 }

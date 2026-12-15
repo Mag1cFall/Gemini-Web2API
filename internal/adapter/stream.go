@@ -519,11 +519,10 @@ func runGenerationAttempts(
 		if len(excludedAccountIDs) < availableAccounts || regenerating {
 			return true
 		}
-		return upstreamStatus(lastErr) == http.StatusTooManyRequests && !quotaSwitchExhausted() && recoverAccounts()
+		return rateLimitError(lastErr) && !quotaSwitchExhausted() && recoverAccounts()
 	}
 	// retryPending 表示上一次尝试失败后要换号重试，取得下一个账号时才写入重试日志
 	retryPending := false
-	retriedContinuation := false
 	rebuild := func(reason string) {
 		trace.SetContinuation("rebuild", reason)
 		sessionKey, newSession, requestAttempts = "", true, accountAttempts(availableAccounts)
@@ -589,7 +588,7 @@ func runGenerationAttempts(
 				}
 				return generationResult{}, accountID, &gemini.ProtocolError{HTTPStatus: 503, Message: fmt.Sprintf("The Gemini Web account that holds this conversation is unavailable (%s) and the conversation has no saved history to continue on another account", reason)}
 			}
-			if (lastErr == nil || upstreamStatus(lastErr) == http.StatusTooManyRequests && !quotaSwitchExhausted()) && recoverAccounts() {
+			if (lastErr == nil || rateLimitError(lastErr) && !quotaSwitchExhausted()) && recoverAccounts() {
 				continue
 			}
 			if lastErr != nil {
@@ -642,11 +641,6 @@ func runGenerationAttempts(
 			return generationResult{}, accountID, err
 		}
 		var mismatch *outputMismatchError
-		if !retriedContinuation && sessionKey != "" && !newSession && !visibleOutput() && retryContinuationError(err) {
-			retriedContinuation, retryPending = true, true
-			trace.AttemptFailed(accountID, upstreamStatus(err), err)
-			continue
-		}
 		if bridge.correction == correctReadPromise { // never loop a failed repair
 			return generationResult{}, accountID, err
 		}
@@ -685,7 +679,7 @@ func runGenerationAttempts(
 			continue
 		}
 		if rebuildable && sessionKey != "" && !newSession && !visibleOutput() && (isAccountContextError(err) || errors.Is(err, gemini.ErrGuestAttachments) || retryableAccountError(err)) {
-			transient := gemini.TransientError(err) || isOutputMismatchError(err)
+			transient := transientGenerationError(err)
 			isQuota := quotaSwitchError(err)
 			if isQuota && quotaSwitchExhausted() || !isAccountContextError(err) && !errors.Is(err, gemini.ErrGuestAttachments) && !isQuota && !transient && nonQuotaSwitchExhausted() {
 				trace.AttemptFailed(accountID, upstreamStatus(err), err)
@@ -732,7 +726,7 @@ func runGenerationAttempts(
 			regenerating = attemptRegenerating
 			continue
 		}
-		if (gemini.TransientError(err) || isOutputMismatchError(err)) && (sessionKey == "" || newSession) && regenerated < regenerations && !visibleOutput() {
+		if transientGenerationError(err) && (sessionKey == "" || newSession) && regenerated < regenerations && !visibleOutput() {
 			regenerated++
 			trace.AttemptFailed(accountID, upstreamStatus(err), err)
 			retryPending = true
@@ -749,7 +743,7 @@ func runGenerationAttempts(
 			limitHit = usedRequestAttempts >= requestAttempts || nonQuotaSwitchExhausted()
 		}
 		if (sessionKey != "" && !newSession) || limitHit || !retryableAccountError(err) || visibleOutput() {
-			retrying := upstreamStatus(err) == http.StatusTooManyRequests && !limitHit && retryableAccountError(err) && recoverAccounts()
+			retrying := rateLimitError(err) && !limitHit && retryableAccountError(err) && recoverAccounts()
 			trace.AttemptFailed(accountID, upstreamStatus(err), err)
 			retryPending = retrying
 			if retrying {
@@ -1236,10 +1230,8 @@ func retryableAccountError(err error) bool {
 	return true
 }
 
-func retryContinuationError(err error) bool {
-	var mismatch *outputMismatchError
-	return gemini.IsHighDemandModelMismatch(err) ||
-		(errors.As(err, &mismatch) && upstreamStatus(err) == http.StatusBadGateway)
+func transientGenerationError(err error) bool {
+	return gemini.TransientError(err) || isOutputMismatchError(err) || gemini.IsHighDemandModelMismatch(err)
 }
 
 func isOutputMismatchError(err error) bool {
@@ -1316,13 +1308,19 @@ func actualProviderModel(client *gemini.Client, requested gemini.Model, metadata
 	return requestedModel
 }
 
+// 高峰分流也返回 429，但不消耗额度，不应等待账号冷却或原地重试续接。
+func rateLimitError(err error) bool {
+	return upstreamStatus(err) == http.StatusTooManyRequests && !gemini.IsHighDemandModelMismatch(err)
+}
+
 // quotaSwitchError 判断错误是否属于额度用尽或频率限制，换号次数受 MAX_QUOTA_SWITCHES 控制
 func quotaSwitchError(err error) bool {
-	return upstreamStatus(err) == http.StatusTooManyRequests || usageLimitError(err)
+	return rateLimitError(err) || usageLimitError(err)
 }
 
 // usageLimitError 判断错误是否为官网用量上限 1037 或用量用满后的模型降级，此时先读取账号用量再按其重置时刻冷却
 func usageLimitError(err error) bool {
 	var protocolErr *gemini.ProtocolError
-	return errors.As(err, &protocolErr) && protocolErr.Code == 1037 || errors.Is(err, gemini.ErrModelMismatch)
+	return errors.As(err, &protocolErr) && protocolErr.Code == 1037 ||
+		errors.Is(err, gemini.ErrModelMismatch) && !gemini.IsHighDemandModelMismatch(err)
 }

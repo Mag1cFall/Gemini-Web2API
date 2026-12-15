@@ -78,6 +78,8 @@ func ClaudeMessagesHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 		var system string
 		var turns []historyTurn
 		var toolsChanged bool
+		policy := previousResponsePolicy(request.PreviousResponseID)
+		var compactAlias string
 		matchHistory := sessionKey == ""
 		if matchHistory {
 			system, _ = claude.ParseSystemPrompt(request.System)
@@ -108,9 +110,20 @@ func ClaudeMessagesHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 				writeClaudeCompactionPause(c, pool, request, responseID, contextResult)
 				return
 			}
-			if matchHistory && contextResult.compaction != nil {
-				turns = claudeHistoryTurns(request.Messages)
-				sessionKey, toolsChanged = "", false
+			if contextResult.compaction != nil {
+				if matchHistory {
+					turns = claudeHistoryTurns(request.Messages)
+				} else if key := conversationKey("", request.ConversationID, c.GetHeader("X-Conversation-ID")); key != "" {
+					// 新网页会话不读旧快照，但仍与同名会话串行更新别名。
+					release, err := conversations.acquire(c.Request.Context(), key)
+					if err != nil {
+						writeClaudeError(c, upstreamStatus(err), claudeUpstreamType(err), err.Error())
+						return
+					}
+					defer release()
+					_, compactAlias = conversations.resolveAlias(key)
+				}
+				sessionKey, policy, toolsChanged = "", sessionCreate, false
 			}
 		}
 		prepare := func(client *gemini.Client, continuation bool) (string, []gemini.FileData, error) {
@@ -153,7 +166,7 @@ func ClaudeMessagesHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 				return nil
 			}
 			result, accountID, err := runGeneration(
-				c.Request.Context(), pool, sessionKey, previousResponsePolicy(request.PreviousResponseID), request.Model, responseID, generationMedia{}, thinkingLevel, bridge,
+				c.Request.Context(), pool, sessionKey, policy, request.Model, responseID, generationMedia{}, thinkingLevel, bridge,
 				prepare, func(event gemini.Event) error {
 					if !usageOnly(event) {
 						stream.release()
@@ -212,6 +225,7 @@ func ClaudeMessagesHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 				_ = processor.EmitErrorType(claudeStreamErrorType(err), streamFailure(c, err))
 				return
 			}
+			conversations.rebindClaudeCompaction(pool, compactAlias, result.ResponseID)
 			calls = assignToolCallIDs(calls, responseID)
 			processor.SetConversationID(result.ConversationID)
 			if err := processor.ProcessEvent(gemini.Event{Kind: gemini.EventMetadata, Usage: result.Accumulator.Usage}); err != nil {
@@ -279,7 +293,7 @@ func ClaudeMessagesHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 
 		defer startNonstreamKeepalive(c)()
 		result, accountID, err := runGeneration(
-			c.Request.Context(), pool, sessionKey, previousResponsePolicy(request.PreviousResponseID), request.Model, responseID, generationMedia{}, thinkingLevel, bridge,
+			c.Request.Context(), pool, sessionKey, policy, request.Model, responseID, generationMedia{}, thinkingLevel, bridge,
 			prepare, nil, nil,
 		)
 		c.Set("account_id", accountID)
@@ -303,6 +317,7 @@ func ClaudeMessagesHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 			writeClaudeError(c, http.StatusBadGateway, "api_error", err.Error())
 			return
 		}
+		conversations.rebindClaudeCompaction(pool, compactAlias, result.ResponseID)
 		calls = assignToolCallIDs(calls, responseID)
 		content = renderCandidateMarkdown(content, primary, 0)
 		searched := bridge.WebSearch && len(primary.Citations) > 0
@@ -368,6 +383,16 @@ func ClaudeMessagesHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 		c.Header("X-Conversation-ID", result.ConversationID)
 		c.Header("X-Provider-Model", result.ProviderModel)
 		c.JSON(http.StatusOK, response)
+	}
+}
+
+func (r *conversationRegistry) rebindClaudeCompaction(pool *balancer.AccountPool, alias, responseID string) {
+	if alias == "" {
+		return
+	}
+	if state, accountID, tokens, ok := r.get(responseID); ok {
+		r.put(state, accountID, tokens, alias)
+		pool.BindSession(alias, accountID)
 	}
 }
 
@@ -442,8 +467,14 @@ func buildClaudePrompt(c *gin.Context, client *gemini.Client, request claude.Cla
 	}
 	toolNames := claudeToolNames(request.Messages)
 	activeUserTurn := -1
+	first := 0
+	for first < activeUserMsg && transcriptRole(messages[first].Role) == "system" {
+		first++
+	}
+	hasSummary := first <= activeUserMsg && transcriptRole(messages[first].Role) == "user" &&
+		claudeContinuationSummary(claudeMessageText(messages[first].Content))
 	for i, message := range messages {
-		includeMedia := continuation || activeUserMsg <= 0 || i >= activeUserMsg
+		includeMedia := continuation || i >= activeUserMsg || (i == first && hasSummary)
 		content, attachments, err := decodeMessageContentWithMedia(c.Request.Context(), message.Content, client, toolNames, includeMedia)
 		if err != nil {
 			return "", nil, err
@@ -470,7 +501,7 @@ func buildClaudePrompt(c *gin.Context, client *gemini.Client, request claude.Cla
 		}
 	}
 	if !continuation {
-		prompt, files := claudeReplayPrompt(turns, activeUserTurn, suffix, files)
+		prompt, files := claudeReplayPrompt(turns, activeUserTurn, hasSummary, suffix, files)
 		return prompt, files, nil
 	}
 	prompt, files := transcriptPrompt(turns, suffix, files)
@@ -487,7 +518,7 @@ func claudeActiveUserMessageIndex(messages []claude.Message) int {
 		if fallback < 0 {
 			fallback = i
 		}
-		if !isClaudeToolResultMessage(messages[i].Content) {
+		if !isClaudeToolResultMessage(messages[i].Content) && stripHistoryTags(claudeMessageText(messages[i].Content)) != "" {
 			return i
 		}
 	}
@@ -509,14 +540,19 @@ func isClaudeToolResultMessage(raw json.RawMessage) bool {
 	return false
 }
 
+func claudeContinuationSummary(text string) bool {
+	prefix, _, _ := strings.Cut(compactionSummaryContext, "%s")
+	text = strings.TrimSpace(text)
+	return strings.HasPrefix(text, prefix) || strings.HasPrefix(text, "This session is being continued from a previous conversation")
+}
+
 // claudeReplayPrompt 在全量重建时标出当前用户任务；超过内联上限时把更早历史归档到 message.txt，将系统提示、当前任务与后续工具结果保留在正文
-func claudeReplayPrompt(turns []transcriptTurn, activeUserTurn int, suffix string, files []gemini.FileData) (string, []gemini.FileData) {
+func claudeReplayPrompt(turns []transcriptTurn, activeUserTurn int, hasSummary bool, suffix string, files []gemini.FileData) (string, []gemini.FileData) {
 	systemEnd := 0
 	for systemEnd < len(turns) && turns[systemEnd].Role == "system" {
 		systemEnd++
 	}
-	hasPriorHistory := activeUserTurn > systemEnd
-	if hasPriorHistory && activeUserTurn >= 0 && activeUserTurn < len(turns) {
+	if activeUserTurn > systemEnd {
 		turns[activeUserTurn].Text = "[Current user request]\n" + turns[activeUserTurn].Text
 	}
 	prompt := renderTranscript(turns, suffix)
@@ -528,25 +564,35 @@ func claudeReplayPrompt(turns []transcriptTurn, activeUserTurn int, suffix strin
 		file.Data = []byte(body)
 		return append(files, file)
 	}
-	if hasPriorHistory && activeUserTurn > systemEnd {
+	archiveStart := systemEnd
+	if hasSummary {
+		archiveStart++
+	}
+	if activeUserTurn > archiveStart {
 		note := fmt.Sprintf("Earlier conversation history is in attachment %d (message.txt). Continue with the following messages.\n\n", len(files)+1)
-		if systemEnd > 0 {
-			inlineTurns := make([]transcriptTurn, 0, systemEnd+len(turns)-activeUserTurn)
-			inlineTurns = append(inlineTurns, turns[:systemEnd]...)
+		if archiveStart > 0 {
+			inlineTurns := make([]transcriptTurn, 0, archiveStart+len(turns)-activeUserTurn)
+			inlineTurns = append(inlineTurns, turns[:archiveStart]...)
 			inlineTurns = append(inlineTurns, turns[activeUserTurn:]...)
-			inlineTurns[systemEnd].Text = note + inlineTurns[systemEnd].Text
+			inlineTurns[archiveStart].Text = note + inlineTurns[archiveStart].Text
 			inline := renderTranscript(inlineTurns, suffix)
 			if utf8.RuneCountInString(inline) <= gemini.MaxPromptLength {
-				return inline, archive(renderTranscript(turns[systemEnd:activeUserTurn], ""))
+				return inline, archive(renderTranscript(turns[archiveStart:activeUserTurn], ""))
 			}
 		}
-		inline := note + renderTranscript(turns[activeUserTurn:], suffix)
-		if utf8.RuneCountInString(inline) <= gemini.MaxPromptLength {
-			return inline, archive(renderTranscript(turns[:activeUserTurn], ""))
+		if !hasSummary {
+			inline := note + renderTranscript(turns[activeUserTurn:], suffix)
+			if utf8.RuneCountInString(inline) <= gemini.MaxPromptLength {
+				return inline, archive(renderTranscript(turns[:activeUserTurn], ""))
+			}
 		}
 	}
 	if utf8.RuneCountInString(prompt) <= gemini.MaxPromptLength {
 		return prompt, files
+	}
+	if hasSummary {
+		rest := slices.Delete(slices.Clone(turns), systemEnd, archiveStart)
+		return turns[systemEnd].Text + "\n\n" + gemini.LongPromptInstruction + suffix, archive(renderTranscript(rest, ""))
 	}
 	return transcriptPrompt(turns, suffix, files)
 }

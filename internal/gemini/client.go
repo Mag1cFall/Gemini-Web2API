@@ -677,6 +677,10 @@ func (c *Client) stream(ctx context.Context, request GenerateRequest, emit func(
 			return err
 		}
 	}
+	if request.Feature == FeatureTask && request.Branch {
+		go session.terminate()
+		return conversationLostError("Task 不支持从旧回答分支续接，请重建会话")
+	}
 	inner := buildGeneratePayload(request, bootstrap.Language, bootstrap.Preferences, streamRequestID, contextID, temporaryChat, model.Mode != previousMode)
 	pollCtx, stopPoll := context.WithCancelCause(streamCtx)
 	defer stopPoll(nil)
@@ -751,21 +755,29 @@ func (c *Client) stream(ctx context.Context, request GenerateRequest, emit func(
 		}
 		return guard.Emit(event)
 	})
-	if cause := context.Cause(pollCtx); cause != nil && streamCtx.Err() == nil {
+	sendCause := context.Cause(pollCtx)
+	sendFailed := sendCause != nil && streamCtx.Err() == nil
+	clientErr := ctx.Err()
+	if clientErr == nil {
+		clientErr = streamIdleError(streamCtx)
+	}
+	// 中断的流仍可取回回答；只停止本次新分配的轮次，不能误停原回答。
+	snapshot := decodeState.Snapshot()
+	newTurn := snapshot.CID != "" && snapshot.RID != "" && snapshot.RID != prevRID
+	aborted := errors.Is(err, ErrModelMismatch) || ((err != nil || sendFailed) && !decoder.sawEnd && !decoder.sawComplete)
+	if newTurn && !streamInterrupted(err) && (clientErr != nil || aborted) {
+		go c.cancelGeneration(session, bootstrap, snapshot.CID, snapshot.RID, decoder.metadata.ControlToken, model, request.ThinkingLevel)
+	} else if sendFailed {
 		go session.terminate()
-		return failed(cause)
+	} else {
+		go session.close()
 	}
-	if idle := streamIdleError(streamCtx); idle != nil && ctx.Err() == nil {
-		snapshot := decodeState.Snapshot()
-		go c.cancelGeneration(session, bootstrap, snapshot.CID, snapshot.RID, decoder.metadata.ControlToken, model, request.ThinkingLevel)
-		return idle
+	if sendFailed {
+		return failed(sendCause)
 	}
-	if ctx.Err() != nil {
-		snapshot := decodeState.Snapshot()
-		go c.cancelGeneration(session, bootstrap, snapshot.CID, snapshot.RID, decoder.metadata.ControlToken, model, request.ThinkingLevel)
-		return ctx.Err()
+	if clientErr != nil {
+		return clientErr
 	}
-	go session.close()
 	if request.researchPlan != nil {
 		*request.researchPlan = decoder.researchConfirm
 	}
@@ -821,7 +833,7 @@ func (c *Client) restream(ctx context.Context, version uint64, request GenerateR
 // stopTimeout 是客户端取消后通知上游停止生成的最长等待
 const stopTimeout = 10 * time.Second
 
-// cancelGeneration 在客户端取消或生成流停顿后按官网停止回答的顺序发送结束消息与 NkpXw，再关闭生成会话
+// cancelGeneration 在客户端取消、生成流停顿或解码提前中止后按官网停止回答的顺序发送结束消息与 NkpXw，再关闭生成会话
 func (c *Client) cancelGeneration(session *channel, bootstrap Bootstrap, cid string, rid string, token string, model Model, level ThinkingLevel) {
 	ctx, cancel := context.WithTimeout(context.Background(), stopTimeout)
 	defer cancel()

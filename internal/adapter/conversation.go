@@ -43,6 +43,7 @@ type conversationEntry struct {
 	snapshot      gemini.ConversationSnapshot
 	accountID     string
 	contextTokens int
+	hasTools      bool // 历史键对应的有效工具；仅用于限制 v3 的无工具续接
 	expiresAt     time.Time
 	pendingTip    *tipClaim // 只用于 CID 条目；nil 表示网页尾部已确认
 }
@@ -76,20 +77,33 @@ func ConfigureSessionTTL(ttl time.Duration) {
 }
 
 func (r *conversationRegistry) get(key string) (*gemini.ConversationState, string, int, bool) {
-	if key == "" {
+	entry, ok := r.lookup(key, false)
+	if !ok {
 		return nil, "", 0, false
+	}
+	return gemini.NewConversationStateFrom(entry.snapshot), entry.accountID, entry.contextTokens, true
+}
+
+// 验证历史工具和续期在同一把锁内完成；不让被拒绝的压缩请求刷新会话。
+func (r *conversationRegistry) lookup(key string, rejectToolHistory bool) (conversationEntry, bool) {
+	if key == "" {
+		return conversationEntry{}, false
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
 	entry, ok := r.states[key]
-	if !ok || time.Now().After(entry.expiresAt) {
+	now := time.Now()
+	if !ok || now.After(entry.expiresAt) {
 		delete(r.states, key)
-		return nil, "", 0, false
+		return conversationEntry{}, false
 	}
-	entry.expiresAt = time.Now().Add(r.ttl)
+	if rejectToolHistory && entry.hasTools {
+		return conversationEntry{}, false
+	}
+	entry.expiresAt = now.Add(r.ttl)
 	r.states[key] = entry
-	return gemini.NewConversationStateFrom(entry.snapshot), entry.accountID, entry.contextTokens, true
+	return entry, true
 }
 
 // tipClaim 同时是发送次序的唯一凭据；有重叠请求时，单个成功不能证明网页的最终次序。
@@ -140,12 +154,14 @@ func (r *conversationRegistry) put(state *gemini.ConversationState, accountID st
 }
 
 func (r *conversationRegistry) putClaim(state *gemini.ConversationState, accountID string, contextTokens int, claim *tipClaim, keys ...string) {
+	r.putEntry(conversationEntry{snapshot: state.Snapshot(), accountID: accountID, contextTokens: contextTokens}, claim, keys...)
+}
+
+func (r *conversationRegistry) putEntry(entry conversationEntry, claim *tipClaim, keys ...string) {
 	r.mu.Lock()
 	now := time.Now()
 	r.cleanupLocked(now)
-	entry := conversationEntry{
-		snapshot: state.Snapshot(), accountID: accountID, contextTokens: contextTokens, expiresAt: now.Add(r.ttl),
-	}
+	entry.expiresAt = now.Add(r.ttl)
 	for _, key := range keys {
 		if key != "" {
 			v := entry
@@ -169,7 +185,7 @@ func (r *conversationRegistry) putClaim(state *gemini.ConversationState, account
 		if key != "" {
 			sessions = append(sessions, requestdb.StoredSession{
 				Key: key, CID: entry.snapshot.CID, RID: entry.snapshot.RID, RCID: entry.snapshot.RCID, Token: entry.snapshot.Token,
-				ModelMode: entry.snapshot.ModelMode, Turns: entry.snapshot.Turns, Account: accountID, ContextTokens: contextTokens, ExpiresAt: entry.expiresAt,
+				ModelMode: entry.snapshot.ModelMode, Turns: entry.snapshot.Turns, Account: entry.accountID, ContextTokens: entry.contextTokens, ExpiresAt: entry.expiresAt,
 			})
 		}
 	}
@@ -349,6 +365,8 @@ func configureSessionStore(pool *balancer.AccountPool, store *requestdb.Store) {
 				CID: session.CID, RID: session.RID, RCID: session.RCID, Token: session.Token, ModelMode: session.ModelMode, Turns: session.Turns,
 			},
 			accountID: session.Account, contextTokens: session.ContextTokens, expiresAt: session.ExpiresAt,
+			// 账本不存工具信息。恢复后无工具请求须命中 v2/v4，不能只凭 v3 续接。
+			hasTools:   isHistoryKey(session.Key),
 			pendingTip: uncertainTip, // 对 CID 条目，磁盘不证明上游没有已取消的轮次。
 		}
 	}
