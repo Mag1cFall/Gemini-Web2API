@@ -2,6 +2,7 @@ package requestdb
 
 import (
 	"encoding/json"
+	"strings"
 
 	"github.com/Mag1cFall/Gemini-Web2API/internal/gemini"
 )
@@ -19,7 +20,11 @@ func (store *Store) LoadModelNames() (map[string]gemini.ModelRename, map[string]
 		if err := rows.Scan(&old, &current, &hash); err != nil {
 			return nil, nil, err
 		}
-		renames[old] = gemini.ModelRename{Current: current, Hash: hash}
+		hashes := (gemini.ModelRename{Hash: hash}).AllHashes()
+		if len(hashes) == 0 {
+			continue
+		}
+		renames[old] = gemini.ModelRename{Current: current, Hash: hashes[0], Hashes: hashes}
 	}
 	if err := rows.Err(); err != nil {
 		return nil, nil, err
@@ -64,10 +69,11 @@ func (store *Store) SaveModelNames(accountID string, catalog gemini.AccountCatal
 		return err
 	}
 	for old, rename := range renames {
-		if rename.Current == "" || rename.Hash == "" {
+		hashes := rename.AllHashes()
+		if rename.Current == "" || len(hashes) == 0 {
 			continue
 		}
-		if _, err := tx.Exec(`INSERT INTO model_renames(old,current,hash) VALUES(?,?,?)`, old, rename.Current, rename.Hash); err != nil {
+		if _, err := tx.Exec(`INSERT INTO model_renames(old,current,hash) VALUES(?,?,?)`, old, rename.Current, strings.Join(hashes, ",")); err != nil {
 			_ = tx.Rollback()
 			return err
 		}

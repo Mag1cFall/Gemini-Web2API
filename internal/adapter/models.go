@@ -195,7 +195,20 @@ func catalogOf(accounts []balancer.CatalogAccount) []CatalogModel {
 	for _, old := range olds {
 		rename := renames[old]
 		target, ok := byID[rename.Current]
-		if _, exists := byID[old]; !ok || exists || !hashesByID[rename.Current][rename.Hash] {
+		if !ok {
+			continue
+		}
+		matchedHash := false
+		for h := range hashesByID[rename.Current] {
+			if rename.MatchHash(h) {
+				matchedHash = true
+				break
+			}
+		}
+		if !matchedHash {
+			continue
+		}
+		if _, exists := byID[old]; exists {
 			continue
 		}
 		target.ID, target.AliasOf, target.Default = old, rename.Current, false

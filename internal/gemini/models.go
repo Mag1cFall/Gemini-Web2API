@@ -299,7 +299,7 @@ func (c ModelCatalog) Resolve(value string) (Model, error) {
 		return c.models[index], nil
 	}
 	if rename, ok := renamedModel(id); ok {
-		if index, ok := c.lookup[rename.Current]; ok && c.models[index].Hash == rename.Hash {
+		if index, ok := c.lookup[rename.Current]; ok && rename.MatchHash(c.models[index].Hash) {
 			return c.models[index], nil
 		}
 	}

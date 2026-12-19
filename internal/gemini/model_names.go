@@ -27,10 +27,49 @@ type AccountCatalog struct {
 	Locked  []string       `json:"locked,omitempty"`
 }
 
-// ModelRename 是一条同一位置模型 hash 不变而公开 ID 变化时的改名记录
+// ModelRename 是一条同一位置模型 hash 不变而公开 ID 变化时的改名记录；不同订阅层级（如 Pro 与 Ultra）在同一位置可能对应不同 hash
 type ModelRename struct {
-	Current string `json:"current"`
-	Hash    string `json:"hash"`
+	Current string   `json:"current"`
+	Hash    string   `json:"hash"`
+	Hashes  []string `json:"hashes,omitempty"`
+}
+
+// MatchHash 判断给定模型 hash 是否属于这条改名记录（兼容单 hash 与跨层级多 hash）
+func (r ModelRename) MatchHash(hash string) bool {
+	if hash == "" {
+		return false
+	}
+	if r.Hash == hash {
+		return true
+	}
+	return slices.Contains(r.Hashes, hash)
+}
+
+// AllHashes 返回去重保序的全部已知模型 hash
+func (r ModelRename) AllHashes() []string {
+	out := make([]string, 0, len(r.Hashes)+1)
+	for _, raw := range append([]string{r.Hash}, r.Hashes...) {
+		for _, part := range strings.Split(raw, ",") {
+			h := strings.TrimSpace(part)
+			if h != "" && !slices.Contains(out, h) {
+				out = append(out, h)
+			}
+		}
+	}
+	return out
+}
+
+// withHash 返回追加了 hash 后的改名记录副本
+func (r ModelRename) withHash(hash string) ModelRename {
+	hashes := r.AllHashes()
+	if hash != "" && !slices.Contains(hashes, hash) {
+		hashes = append(hashes, hash)
+	}
+	primary := ""
+	if len(hashes) > 0 {
+		primary = hashes[0]
+	}
+	return ModelRename{Current: r.Current, Hash: primary, Hashes: hashes}
 }
 
 // ModelNameStore 保存公开 ID 的改名记录与各账号最近一次读取的目录
@@ -55,8 +94,9 @@ func LoadModelNames(store ModelNameStore) error {
 	}
 	renames := make(map[string]ModelRename, len(loaded))
 	for old, rename := range loaded {
-		if rename.Current != "" && rename.Hash != "" {
-			renames[old] = rename
+		hashes := rename.AllHashes()
+		if rename.Current != "" && len(hashes) > 0 {
+			renames[old] = ModelRename{Current: rename.Current, Hash: hashes[0], Hashes: hashes}
 		}
 	}
 	modelNames.Lock()
@@ -170,18 +210,24 @@ func observeCatalog(accountID, tier string, catalog ModelCatalog) {
 			existing := modelNames.renames[entry.ID]
 			reverse := modelNames.renames[next.ID]
 			switch {
-			case ids[entry.ID] || previousIDs[next.ID] || existing.Current == next.ID && existing.Hash == next.Hash:
+			case ids[entry.ID] || previousIDs[next.ID]:
 				continue
-			case reverse.Current == entry.ID && reverse.Hash == next.Hash:
+			case existing.Current == next.ID:
+				if !existing.MatchHash(next.Hash) {
+					modelNames.renames[entry.ID] = existing.withHash(next.Hash)
+					logging.Info(accountID, "模型改名补充层级hash", "旧 ID", entry.ID, "新 ID", next.ID, "hash", next.Hash)
+				}
+				continue
+			case reverse.Current == entry.ID && reverse.MatchHash(next.Hash):
 				current.Entries[index].Alternate = entry.ID
 				continue
 			}
 			for old, rename := range modelNames.renames {
-				if rename.Current == entry.ID && rename.Hash == entry.Hash {
-					modelNames.renames[old] = ModelRename{Current: next.ID, Hash: next.Hash}
+				if rename.Current == entry.ID && rename.MatchHash(entry.Hash) {
+					modelNames.renames[old] = ModelRename{Current: next.ID}.withHash(next.Hash)
 				}
 			}
-			modelNames.renames[entry.ID] = ModelRename{Current: next.ID, Hash: next.Hash}
+			modelNames.renames[entry.ID] = ModelRename{Current: next.ID}.withHash(next.Hash)
 			delete(modelNames.renames, next.ID)
 			logging.Info(accountID, "模型改名", "旧 ID", entry.ID, "新 ID", next.ID, "hash", next.Hash)
 		}
