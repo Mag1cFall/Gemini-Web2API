@@ -553,6 +553,11 @@ func thinkingRank(level ThinkingLevel) int {
 	}
 }
 
+// EffectiveThinkingLevel 返回该模型在请求指定思考强度时实际生效的官网思考强度
+func (m Model) EffectiveThinkingLevel(requested ThinkingLevel) ThinkingLevel {
+	return m.thinkingLevel(requested)
+}
+
 // thinkingLevel 返回模型可选思考强度中不高于请求强度的最强一档，都高于请求时取最弱一档
 func (m Model) thinkingLevel(requested ThinkingLevel) ThinkingLevel {
 	if len(m.ThinkingLevels) == 0 || slices.Contains(m.ThinkingLevels, requested) {

@@ -883,8 +883,9 @@ func runGenerationWithClient(
 	if len(createdSessions) == 0 && accumulator.Session.CID != "" {
 		createdSessions = append(createdSessions, accumulator.Session)
 	}
-	savedOnly := model.Feature.SavedChatOnly() || feature.SavedChatOnly() || model.FormatOption != 0
-	deleteLevel := thinkingLevel
+	effectiveLevel := model.EffectiveThinkingLevel(thinkingLevel)
+	savedOnly := model.Feature.SavedChatOnly() || feature.SavedChatOnly() || model.FormatOption != 0 || effectiveLevel.SavedChatOnly()
+	deleteLevel := effectiveLevel
 	if deleteLevel == 0 && len(model.ThinkingLevels) > 0 {
 		deleteLevel = model.ThinkingLevels[0]
 	}

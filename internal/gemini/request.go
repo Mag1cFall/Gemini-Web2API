@@ -38,6 +38,11 @@ func (l ThinkingLevel) String() string {
 	}
 }
 
+// SavedChatOnly 判断该思考强度是否需要普通会话：自 2026-12-18 起官网在 Temporary Chat 下会忽略 Medium/High 思考强度
+func (l ThinkingLevel) SavedChatOnly() bool {
+	return l == ThinkingMedium || l == ThinkingHigh
+}
+
 // Feature 表示网页输入框工具菜单选中的功能，取值为官网 featureMode 编号
 type Feature int
 

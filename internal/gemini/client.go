@@ -476,7 +476,7 @@ func (c *Client) stream(ctx context.Context, request GenerateRequest, emit func(
 	request.Gem = model.Gem
 	request.tools = bootstrap.Catalog.toolSelectionWith(request.Feature, request.AspectRatio, request.FormatOption, request.ImageCount)
 	request.personalIntelligence = bootstrap.Catalog.personalIntelligence
-	temporaryChat := c.TemporaryChats() && !request.Feature.SavedChatOnly() && request.FormatOption == 0 && !request.ClientTools
+	temporaryChat := c.TemporaryChats() && !request.Feature.SavedChatOnly() && !request.ThinkingLevel.SavedChatOnly() && request.FormatOption == 0 && !request.ClientTools
 	if request.Conversation.Snapshot().Saved {
 		temporaryChat = false
 	}
