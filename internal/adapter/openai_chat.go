@@ -484,20 +484,17 @@ func chatReplayPrompt(turns []transcriptTurn, turnFiles [][]gemini.FileData, suf
 			inlineTurns = append(inlineTurns, turns[lastUser:]...)
 			inlineTurns[systemEnd].Text = note + inlineTurns[systemEnd].Text
 			inline := renderTranscript(inlineTurns, suffix)
-			if utf8.RuneCountInString(inline) <= gemini.MaxPromptLength {
+			if utf8.RuneCountInString(inline) <= replayInlineLimit {
 				return inline, archive(renderTranscript(turns[systemEnd:lastUser], ""))
 			}
 		}
 		inline := note + renderTranscript(turns[lastUser:], suffix)
-		if utf8.RuneCountInString(inline) <= gemini.MaxPromptLength {
+		if utf8.RuneCountInString(inline) <= replayInlineLimit {
 			return inline, archive(renderTranscript(turns[:lastUser], ""))
 		}
 	}
-	if utf8.RuneCountInString(prompt) <= gemini.MaxPromptLength {
-		return prompt, files
-	}
 	inline := fmt.Sprintf("The complete input is in attachment %d (message.txt). Follow the latest request in that transcript.", len(files)+1)
-	if suffix != "" && utf8.RuneCountInString(inline+suffix) <= gemini.MaxPromptLength {
+	if suffix != "" && utf8.RuneCountInString(inline+suffix) <= replayInlineLimit {
 		return inline + suffix, archive(renderTranscript(turns, ""))
 	}
 	return inline, archive(prompt)

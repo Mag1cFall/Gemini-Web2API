@@ -313,3 +313,97 @@ func TestHistoryContinuationRedeclaresToolsAtHighContextAndOnToolChanges(t *test
 		t.Fatalf("expected declared=false when contextTokens >= redeclareToolsThreshold")
 	}
 }
+
+func TestClaudeOversizeSingleUserTurnArchivesAboveReplayInlineLimit(t *testing.T) {
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest("POST", "/v1/messages", nil)
+
+	mustJSON := func(v any) json.RawMessage {
+		b, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	bridge := ToolBridge{
+		Definitions: []ToolDefinition{{Name: "Read", Parameters: json.RawMessage(`{"type":"object"}`)}},
+	}
+
+	// 1. Post-compaction resume (messages=5, activeUserTurn == systemEnd) with leading <system-reminder>,
+	//    where summary fits inline but total exceeds replayInlineLimit (stays < MaxPromptLength).
+	compactionReq := claude.ClaudeRequest{
+		System: mustJSON("system-prompt-" + strings.Repeat("s", replayInlineLimit+5000)),
+		Messages: []claude.Message{
+			{Role: "user", Content: mustJSON("<system-reminder>meta</system-reminder>\nThis session is being continued from a previous conversation. key-summary-state")},
+			{Role: "assistant", Content: mustJSON([]any{map[string]any{"type": "tool_use", "id": "t1", "name": "Read", "input": map[string]any{"file_path": "a.go"}}})},
+			{Role: "user", Content: mustJSON([]any{map[string]any{"type": "tool_result", "tool_use_id": "t1", "content": "restored-file-body"}})},
+			{Role: "user", Content: mustJSON("<system-reminder>reminder</system-reminder>")},
+			{Role: "user", Content: mustJSON("<total_tokens>100</total_tokens>")},
+		},
+	}
+	prompt, files, err := buildClaudePrompt(c, nil, compactionReq, false, bridge)
+	if err != nil {
+		t.Fatalf("compaction buildClaudePrompt failed: %v", err)
+	}
+	if utf8.RuneCountInString(prompt) > replayInlineLimit {
+		t.Fatalf("compaction inline prompt exceeded replayInlineLimit: %d", utf8.RuneCountInString(prompt))
+	}
+	if len(files) != 1 || files[0].FileName != "message.txt" {
+		t.Fatalf("expected 1 message.txt archive, got %d files", len(files))
+	}
+	if !strings.Contains(prompt, "key-summary-state") || !strings.Contains(prompt, `"name":"Read"`) {
+		t.Fatalf("expected summary and tool protocol inline")
+	}
+	if !strings.Contains(string(files[0].Data), "restored-file-body") || !strings.Contains(string(files[0].Data), "system-prompt-") {
+		t.Fatalf("expected system prompt and trailing turns in message.txt")
+	}
+
+	// 2. Post-compaction where the summary user message itself exceeds replayInlineLimit.
+	hugeSummaryReq := claude.ClaudeRequest{
+		System: mustJSON("sys"),
+		Messages: []claude.Message{
+			{Role: "user", Content: mustJSON("This session is being continued from a previous conversation. " + strings.Repeat("u", replayInlineLimit+5000))},
+		},
+	}
+	prompt, files, err = buildClaudePrompt(c, nil, hugeSummaryReq, false, bridge)
+	if err != nil {
+		t.Fatalf("huge summary buildClaudePrompt failed: %v", err)
+	}
+	if utf8.RuneCountInString(prompt) > replayInlineLimit || len(files) != 1 || files[0].FileName != "message.txt" {
+		t.Fatalf("expected huge summary archived to message.txt, got runes=%d files=%d", utf8.RuneCountInString(prompt), len(files))
+	}
+	if !strings.Contains(prompt, `"name":"Read"`) || !strings.Contains(string(files[0].Data), "This session is being continued") {
+		t.Fatalf("expected tool protocol inline and full summary in message.txt")
+	}
+
+	// 3. Single-user-turn multi-step tool loop rebuild above replayInlineLimit (< MaxPromptLength).
+	toolLoopReq := claude.ClaudeRequest{
+		System: mustJSON("sys"),
+		Messages: []claude.Message{
+			{Role: "user", Content: mustJSON("fix the bug")},
+			{Role: "assistant", Content: mustJSON([]any{map[string]any{"type": "tool_use", "id": "t1", "name": "Read", "input": map[string]any{"file_path": "big.go"}}})},
+			{Role: "user", Content: mustJSON([]any{map[string]any{"type": "tool_result", "tool_use_id": "t1", "content": "tool-output-" + strings.Repeat("r", replayInlineLimit+5000)}})},
+		},
+	}
+	prompt, files, err = buildClaudePrompt(c, nil, toolLoopReq, false, bridge)
+	if err != nil {
+		t.Fatalf("tool loop buildClaudePrompt failed: %v", err)
+	}
+	if utf8.RuneCountInString(prompt) > replayInlineLimit || len(files) != 1 || files[0].FileName != "message.txt" {
+		t.Fatalf("expected tool loop archived to message.txt, got runes=%d files=%d", utf8.RuneCountInString(prompt), len(files))
+	}
+	if !strings.Contains(prompt, `"name":"Read"`) || !strings.Contains(string(files[0].Data), "tool-output-") {
+		t.Fatalf("expected tool protocol inline and tool output in message.txt")
+	}
+
+	// 4. Oversize continuation delta (with and without tools) also archives above replayInlineLimit.
+	for _, b := range []ToolBridge{bridge, {}} {
+		deltaPrompt, deltaFiles, err := buildClaudePrompt(c, nil, toolLoopReq, true, b)
+		if err != nil {
+			t.Fatalf("oversize delta failed: %v", err)
+		}
+		if utf8.RuneCountInString(deltaPrompt) > replayInlineLimit || len(deltaFiles) != 1 || deltaFiles[0].FileName != "message.txt" {
+			t.Fatalf("expected oversize delta archived to message.txt, got runes=%d files=%d", utf8.RuneCountInString(deltaPrompt), len(deltaFiles))
+		}
+	}
+}

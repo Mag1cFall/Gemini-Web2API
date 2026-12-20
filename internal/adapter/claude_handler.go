@@ -542,7 +542,7 @@ func isClaudeToolResultMessage(raw json.RawMessage) bool {
 
 func claudeContinuationSummary(text string) bool {
 	prefix, _, _ := strings.Cut(compactionSummaryContext, "%s")
-	text = strings.TrimSpace(text)
+	text = strings.TrimSpace(stripHistoryTags(text))
 	return strings.HasPrefix(text, prefix) || strings.HasPrefix(text, "This session is being continued from a previous conversation")
 }
 
@@ -576,23 +576,23 @@ func claudeReplayPrompt(turns []transcriptTurn, activeUserTurn int, hasSummary b
 			inlineTurns = append(inlineTurns, turns[activeUserTurn:]...)
 			inlineTurns[archiveStart].Text = note + inlineTurns[archiveStart].Text
 			inline := renderTranscript(inlineTurns, suffix)
-			if utf8.RuneCountInString(inline) <= gemini.MaxPromptLength {
+			if utf8.RuneCountInString(inline) <= replayInlineLimit {
 				return inline, archive(renderTranscript(turns[archiveStart:activeUserTurn], ""))
 			}
 		}
 		if !hasSummary {
 			inline := note + renderTranscript(turns[activeUserTurn:], suffix)
-			if utf8.RuneCountInString(inline) <= gemini.MaxPromptLength {
+			if utf8.RuneCountInString(inline) <= replayInlineLimit {
 				return inline, archive(renderTranscript(turns[:activeUserTurn], ""))
 			}
 		}
 	}
-	if utf8.RuneCountInString(prompt) <= gemini.MaxPromptLength {
-		return prompt, files
-	}
 	if hasSummary {
-		rest := slices.Delete(slices.Clone(turns), systemEnd, archiveStart)
-		return turns[systemEnd].Text + "\n\n" + gemini.LongPromptInstruction + suffix, archive(renderTranscript(rest, ""))
+		inline := turns[systemEnd].Text + "\n\n" + gemini.LongPromptInstruction + suffix
+		if utf8.RuneCountInString(inline) <= replayInlineLimit {
+			rest := slices.Delete(slices.Clone(turns), systemEnd, archiveStart)
+			return inline, archive(renderTranscript(rest, ""))
+		}
 	}
 	return transcriptPrompt(turns, suffix, files)
 }

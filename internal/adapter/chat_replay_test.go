@@ -68,11 +68,13 @@ func TestChatRebuildKeepsAttachmentOwnersAndCurrentInstruction(t *testing.T) {
 func TestChatRebuildOversizeCurrentToolResultIsLossless(t *testing.T) {
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	c.Request = httptest.NewRequest("POST", "/v1/chat/completions", nil)
-	result := "begin-tool-result" + strings.Repeat("汉", gemini.MaxPromptLength) + "end-tool-result"
-	b, _ := json.Marshal(result)
-	req := ChatRequest{Messages: []ChatMessage{{Role: "user", Content: json.RawMessage(`"active instruction"`)}, {Role: "assistant", ToolCalls: []OpenAIToolCall{responsesPriorToolCall("tool", "Read", "{}")}}, {Role: "tool", ToolCallID: "tool", Content: b}}}
-	prompt, files, err := buildOpenAIChatPrompt(c, nil, req, false, ToolBridge{})
-	if err != nil || utf8.RuneCountInString(prompt) > gemini.MaxPromptLength || len(files) != 1 || !strings.Contains(string(files[0].Data), result) || !strings.Contains(string(files[0].Data), "active instruction") {
-		t.Fatal("oversize tool result or active instruction was lost")
+	for _, size := range []int{replayInlineLimit + 5000, gemini.MaxPromptLength} {
+		result := "begin-tool-result" + strings.Repeat("汉", size) + "end-tool-result"
+		b, _ := json.Marshal(result)
+		req := ChatRequest{Messages: []ChatMessage{{Role: "user", Content: json.RawMessage(`"active instruction"`)}, {Role: "assistant", ToolCalls: []OpenAIToolCall{responsesPriorToolCall("tool", "Read", "{}")}}, {Role: "tool", ToolCallID: "tool", Content: b}}}
+		prompt, files, err := buildOpenAIChatPrompt(c, nil, req, false, ToolBridge{})
+		if err != nil || utf8.RuneCountInString(prompt) > replayInlineLimit || len(files) != 1 || !strings.Contains(string(files[0].Data), result) || !strings.Contains(string(files[0].Data), "active instruction") {
+			t.Fatalf("size=%d oversize tool result or active instruction was lost (runes=%d files=%d err=%v)", size, utf8.RuneCountInString(prompt), len(files), err)
+		}
 	}
 }
