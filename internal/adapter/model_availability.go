@@ -79,7 +79,7 @@ func modelKnown(ctx context.Context, pool *balancer.AccountPool, modelName strin
 
 // tierError 返回模型只在更高订阅层级可用时的 403 错误：请求范围内账号目录中该模型为上锁的升级项，或它只出现在请求范围外其他层级账号最近一次读取的目录中；都不是时返回 nil
 func tierError(ctx context.Context, pool *balancer.AccountPool, modelName string) error {
-	id := gemini.CanonicalModelID(config.MapModel(modelName))
+	id := gemini.ModelGroup(config.MapModel(modelName))
 	catalogs := gemini.AccountCatalogs()
 	counts := make(map[string]int)
 	scoped := make(map[string]bool)
@@ -99,12 +99,12 @@ func tierError(ctx context.Context, pool *balancer.AccountPool, modelName string
 		catalog := catalogs[account]
 		tier := cmp.Or(catalog.Tier, "guest")
 		if scoped[account] {
-			locked = locked || slices.Contains(catalog.Locked, id)
+			locked = locked || slices.ContainsFunc(catalog.Locked, func(lockedID string) bool { return gemini.ModelGroup(lockedID) == id })
 		}
 		if _, sameTier := counts[tier]; sameTier {
 			continue
 		}
-		if slices.ContainsFunc(catalog.Entries, func(entry gemini.CatalogEntry) bool { return entry.ID == id }) && !slices.Contains(required, tier) {
+		if slices.ContainsFunc(catalog.Entries, func(entry gemini.CatalogEntry) bool { return gemini.ModelGroup(entry.ID) == id }) && !slices.Contains(required, tier) {
 			required = append(required, tier)
 		}
 	}

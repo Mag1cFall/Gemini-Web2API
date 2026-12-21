@@ -934,18 +934,7 @@ func (c *Client) ResolveModel(id string) (Model, error) {
 	if err != nil {
 		return Model{}, err
 	}
-	return c.resolve(bootstrap.Catalog, id)
-}
-
-// resolve 按目录查找模型，目录中没有时按该账号目录同一位置上交替出现的当前 ID 查找
-func (c *Client) resolve(catalog ModelCatalog, id string) (Model, error) {
-	model, err := catalog.Resolve(id)
-	if err != nil {
-		if current, ok := alternateModel(c.accountID, id); ok {
-			return catalog.Resolve(current)
-		}
-	}
-	return model, err
+	return bootstrap.Catalog.Resolve(id)
 }
 
 func (c *Client) fetchModelCatalog(ctx context.Context, bootstrap Bootstrap, reqID int64) (ModelCatalog, AccountTier, error) {
@@ -1159,7 +1148,7 @@ func (c *Client) resolveRequestModel(catalog ModelCatalog, id string) (Model, er
 	if strings.TrimSpace(id) == "" {
 		return catalog.Default()
 	}
-	return c.resolve(catalog, id)
+	return catalog.Resolve(id)
 }
 
 func (c *Client) bootstrapSnapshot() (Bootstrap, error) {

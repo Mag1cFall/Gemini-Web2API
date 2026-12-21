@@ -292,14 +292,14 @@ func (c ModelCatalog) List() []Model {
 	return models
 }
 
-// Resolve 依次按当前目录（公开 ID、官方名称或 hash）、改名记录与 gemini-default 查找模型，ID 可带 models/ 或 google/ 前缀
+// Resolve 依次按当前目录（公开 ID、官方名称或 hash）、与它指同一模型的其他公开 ID（SameModelIDs）与 gemini-default 查找模型，ID 可带 models/ 或 google/ 前缀
 func (c ModelCatalog) Resolve(value string) (Model, error) {
 	id := NormalizeModelID(value)
 	if index, ok := c.lookup[id]; ok {
 		return c.models[index], nil
 	}
-	if rename, ok := renamedModel(id); ok {
-		if index, ok := c.lookup[rename.Current]; ok && c.models[index].Hash == rename.Hash {
+	for _, same := range SameModelIDs(id) {
+		if index, ok := c.lookup[same]; ok {
 			return c.models[index], nil
 		}
 	}

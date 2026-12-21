@@ -3,7 +3,9 @@ package adapter
 import (
 	"context"
 	"fmt"
+	"maps"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -54,10 +56,18 @@ func AllCatalog(pool *balancer.AccountPool) []CatalogModel {
 	return catalogOf(pool.CatalogAccounts())
 }
 
-// catalogOf 汇总 accounts 的全部模型目录（含在设置中关闭的模型），追加 gemini-default、MODEL_MAPPING 中指向已有模型的别名与改名前的旧 ID
+// groupUsage 是同一模型分组（gemini.ModelGroup）在各账号目录中的就绪账号与上下文窗口范围
+type groupUsage struct {
+	accounts             []string
+	minWindow, maxWindow int
+}
+
+// catalogOf 汇总 accounts 的全部模型目录（含在设置中关闭的模型），追加 gemini-default、MODEL_MAPPING 中指向已有模型的别名与同一模型的其他公开 ID
+//
+// 账号数与上下文窗口按同一模型分组汇总，分组内各公开 ID 相同
 func catalogOf(accounts []balancer.CatalogAccount) []CatalogModel {
 	byID := make(map[string]CatalogModel)
-	hashesByID := make(map[string]map[string]bool)
+	usage := make(map[string]*groupUsage)
 	defaultVotes := make(map[string]int)
 	defaults := CatalogModel{Model: gemini.Model{ID: gemini.DefaultModelID, DisplayName: "Default", Description: "Each account's official default model", Capabilities: []string{"generateContent", "streamGenerateContent"}}}
 	hasOpenDefault := false
@@ -75,15 +85,10 @@ func catalogOf(accounts []balancer.CatalogAccount) []CatalogModel {
 			}
 			defaults.MaxInputTokenLimit = max(defaults.MaxInputTokenLimit, contextWindow)
 		}
+		counted := make(map[string]bool)
 		for _, model := range client.Models() {
 			if model.Default {
 				defaultVotes[model.ID]++
-			}
-			if model.Hash != "" {
-				if hashesByID[model.ID] == nil {
-					hashesByID[model.ID] = make(map[string]bool)
-				}
-				hashesByID[model.ID][model.Hash] = true
 			}
 			availability := byID[model.ID]
 			predefined := availability.PredefinedGem || model.PredefinedGem
@@ -91,20 +96,28 @@ func catalogOf(accounts []balancer.CatalogAccount) []CatalogModel {
 				availability.Model = model
 			}
 			availability.PredefinedGem = predefined
-			if account.Ready {
-				availability.AccountCount++
-				availability.Accounts = append(availability.Accounts, account.ID)
-			}
-			if availability.MinInputTokenLimit == 0 || contextWindow < availability.MinInputTokenLimit {
-				availability.MinInputTokenLimit = contextWindow
-			}
-			if contextWindow > availability.MaxInputTokenLimit {
-				availability.MaxInputTokenLimit = contextWindow
-			}
 			byID[model.ID] = availability
+			group := gemini.ModelGroup(model.ID)
+			if counted[group] {
+				continue
+			}
+			counted[group] = true
+			total := usage[group]
+			if total == nil {
+				total = &groupUsage{minWindow: contextWindow}
+				usage[group] = total
+			}
+			if account.Ready {
+				total.accounts = append(total.accounts, account.ID)
+			}
+			total.minWindow, total.maxWindow = min(total.minWindow, contextWindow), max(total.maxWindow, contextWindow)
 		}
 	}
 	for id, model := range byID {
+		total := usage[gemini.ModelGroup(id)]
+		model.Accounts = slices.Clone(total.accounts)
+		model.AccountCount = len(model.Accounts)
+		model.MinInputTokenLimit, model.MaxInputTokenLimit = total.minWindow, total.maxWindow
 		model.Hidden = config.IsModelHidden(model.ID, model.PredefinedGem)
 		byID[id] = model
 	}
@@ -186,21 +199,21 @@ func catalogOf(accounts []balancer.CatalogAccount) []CatalogModel {
 		target.Hidden = config.IsModelHidden(alias, false) || !hasOpen
 		models = append(models, target)
 	}
-	renames := gemini.ModelRenames()
-	olds := make([]string, 0, len(renames))
-	for old := range renames {
-		olds = append(olds, old)
+	listed := make(map[string]bool)
+	for _, model := range models {
+		listed[model.ID] = true
 	}
-	sort.Strings(olds)
-	for _, old := range olds {
-		rename := renames[old]
-		target, ok := byID[rename.Current]
-		if _, exists := byID[old]; !ok || exists || !hashesByID[rename.Current][rename.Hash] {
-			continue
+	for _, id := range slices.Sorted(maps.Keys(byID)) {
+		for _, same := range gemini.SameModelIDs(id) {
+			if listed[same] {
+				continue
+			}
+			listed[same] = true
+			target := byID[id]
+			target.ID, target.AliasOf, target.Default = same, id, false
+			target.Hidden = target.Hidden || config.IsModelHidden(same, false)
+			models = append(models, target)
 		}
-		target.ID, target.AliasOf, target.Default = old, rename.Current, false
-		target.Hidden = target.Hidden || config.IsModelHidden(old, false)
-		models = append(models, target)
 	}
 	return models
 }
