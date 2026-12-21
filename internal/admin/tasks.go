@@ -47,6 +47,11 @@ func (task accountTask) clone() accountTask {
 
 // start 登记任务并在不随请求取消的 context 中依次以各账号运行 run，单个账号失败时记下原因后继续，任务被取消后停止；有账号失败时任务结束为 failed，否则为 done
 func (tasks *accountTasks) start(parent context.Context, kind string, labels []string, run func(ctx context.Context, index int) error) accountTask {
+	return tasks.startConcurrent(parent, kind, labels, 1, run)
+}
+
+// startConcurrent 登记任务并以最多 concurrency 个并发工作协程运行各账号，单个账号失败时记下原因并继续，任务被取消后跳过尚未开始的账号
+func (tasks *accountTasks) startConcurrent(parent context.Context, kind string, labels []string, concurrency int, run func(ctx context.Context, index int) error) accountTask {
 	ctx, cancel := context.WithCancel(context.WithoutCancel(parent))
 	entry := &accountTaskEntry{task: accountTask{ID: rand.Text(), Kind: kind, State: "running", StartedAt: time.Now().UTC()}, cancel: cancel}
 	for _, label := range labels {
@@ -63,20 +68,32 @@ func (tasks *accountTasks) start(parent context.Context, kind string, labels []s
 	tasks.mu.Unlock()
 	go func() {
 		defer cancel()
+		workers := max(min(concurrency, len(labels)), 1)
+		jobs := make(chan int, len(labels))
 		for index := range labels {
-			if ctx.Err() != nil {
-				break
-			}
-			update(func(task *accountTask) { task.Items[index].State = "running" })
-			err := run(ctx, index)
-			update(func(task *accountTask) {
-				item := &task.Items[index]
-				item.State = "done"
-				if err != nil {
-					item.State, item.Error = "failed", err.Error()
+			jobs <- index
+		}
+		close(jobs)
+		var group sync.WaitGroup
+		for range workers {
+			group.Go(func() {
+				for index := range jobs {
+					if ctx.Err() != nil {
+						return
+					}
+					update(func(task *accountTask) { task.Items[index].State = "running" })
+					err := run(ctx, index)
+					update(func(task *accountTask) {
+						item := &task.Items[index]
+						item.State = "done"
+						if err != nil {
+							item.State, item.Error = "failed", err.Error()
+						}
+					})
 				}
 			})
 		}
+		group.Wait()
 		update(func(task *accountTask) {
 			task.State = "done"
 			if slices.ContainsFunc(task.Items, func(item accountTaskItem) bool { return item.State == "failed" }) {

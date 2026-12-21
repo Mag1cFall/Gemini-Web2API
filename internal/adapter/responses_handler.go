@@ -102,12 +102,13 @@ func ResponsesHandler(pool *balancer.AccountPool, store *requestdb.Store) gin.Ha
 			writeOpenAIError(c, upstreamStatus(err), openAIUpstreamCode(err), err.Error())
 			return
 		}
-		thinkingLevel, includeThoughts, err := responsesThinkingSettings(request)
+		thinkingLevel, includeThoughts, thinkingExplicit, err := responsesThinkingSettings(request)
 		if err != nil {
 			writeOpenAIError(c, http.StatusBadRequest, "invalid_request", err.Error())
 			return
 		}
 		thinkingLevel, includeThoughts = suffix.apply(thinkingLevel, includeThoughts)
+		thinkingExplicit = thinkingExplicit || suffix.level != 0
 
 		bridge, err := responsesToolBridge(request)
 		if err != nil {
@@ -140,7 +141,7 @@ func ResponsesHandler(pool *balancer.AccountPool, store *requestdb.Store) gin.Ha
 		}
 		responseID := fmt.Sprintf("resp_%d", time.Now().UnixNano())
 		created := time.Now().Unix()
-		media := generationMedia{requireImage: bridge.RequireImageGeneration, aspectRatio: bridge.AspectRatio}
+		media := generationMedia{requireImage: bridge.RequireImageGeneration, aspectRatio: bridge.AspectRatio, thinkingExplicit: thinkingExplicit}
 		if request.Background && !request.Stream {
 			startBackgroundResponse(c, pool, store, request, responsesRun{
 				id: responseID, created: created, sessionKey: sessionKey, policy: policy, rebuilt: rebuilt, media: media,
@@ -173,6 +174,9 @@ func ResponsesHandler(pool *balancer.AccountPool, store *requestdb.Store) gin.Ha
 			}
 			stream.setPulse(writer.progress)
 			projection := newStreamProjection(bridge, includeThoughts)
+			if isLocalMCPModel(request.Model) {
+				projection.holdForLocalMCP()
+			}
 			result, accountID, err := runGeneration(
 				ctx, pool, sessionKey, policy, request.Model, responseID, media, thinkingLevel, bridge,
 				responsesPrompt(c, request, rebuilt, sessionKey, bridge), func(event gemini.Event) error {
@@ -608,6 +612,7 @@ func buildResponsesObject(id string, created int64, previousResponseID string, r
 	}
 	output = append(output, responseCodeInterpreterItems(primary, id)...)
 	output = append(output, responseImageGenerationItems(primary, id)...)
+	output = append(output, responsesMCPCallItems(result.MCPCalls)...)
 	markdownOutput := responsesMarkdownOutput(primary)
 	content = renderCandidateMarkdown(content, markdownOutput, 0)
 	if strings.TrimSpace(content) != "" {
@@ -992,6 +997,26 @@ func (w *responseSequenceWriter) finishOutput(response gin.H) error {
 			if err := w.emit("response.custom_tool_call_input.done", gin.H{"item_id": id, "output_index": index, "input": input}); err != nil {
 				return err
 			}
+		case "mcp_call":
+			arguments, _ := item["arguments"].(string)
+			if err := w.emit("response.mcp_call.in_progress", gin.H{"item_id": id, "output_index": index}); err != nil {
+				return err
+			}
+			if err := w.emit("response.mcp_call_arguments.delta", gin.H{"item_id": id, "output_index": index, "delta": arguments}); err != nil {
+				return err
+			}
+			if err := w.emit("response.mcp_call_arguments.done", gin.H{"item_id": id, "output_index": index, "arguments": arguments}); err != nil {
+				return err
+			}
+			if item["error"] != nil {
+				if err := w.emit("response.mcp_call.failed", gin.H{"item_id": id, "output_index": index}); err != nil {
+					return err
+				}
+			} else {
+				if err := w.emit("response.mcp_call.completed", gin.H{"item_id": id, "output_index": index}); err != nil {
+					return err
+				}
+			}
 		case "code_interpreter_call":
 			code, _ := item["code"].(string)
 			if err := w.emit("response.code_interpreter_call.in_progress", gin.H{"item_id": id, "output_index": index}); err != nil {
@@ -1143,6 +1168,11 @@ func addedResponseItem(item gin.H) gin.H {
 		added["arguments"] = ""
 	case "custom_tool_call":
 		added["input"] = ""
+	case "mcp_call":
+		delete(added, "status")
+		added["arguments"] = ""
+		added["output"] = nil
+		added["error"] = nil
 	case "code_interpreter_call":
 		added["code"] = ""
 		added["outputs"] = nil

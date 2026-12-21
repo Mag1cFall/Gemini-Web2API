@@ -110,6 +110,14 @@ func (r *researchThoughts) progress(candidate []any) error {
 	return nil
 }
 
+// turnDecodedError 表示 hNvQHb 已取回本轮回答，但在解码或模型核对阶段返回了明确错误
+type turnDecodedError struct {
+	err error
+}
+
+func (e *turnDecodedError) Error() string { return e.err.Error() }
+func (e *turnDecodedError) Unwrap() error { return e.err }
+
 // awaitTurn 以 hNvQHb 轮询会话中本轮回答，读到后按生成流解析该回答：调用方仍持有账号请求槽时轮询期间让出、返回前重新占用并调用让出协调器的恢复函数，请求槽已被首事件等待让出时保持让出；连续 turnMissingPolls 次读不到本轮回答时返回可重试错误；decoder 为已输出部分回答的生成流解码器，为 nil 时从头输出；progress 接收进行中的候选，researchConfirm 非空时写入该回答计划卡片的确认按钮文字
 func (c *Client) awaitTurn(ctx context.Context, state *ConversationState, decoder *FrameDecoder, model Model, level ThinkingLevel, progress func([]any) error, researchConfirm *string, emit func(Event) error) error {
 	trace := logging.FromContext(ctx)
@@ -206,7 +214,10 @@ func (c *Client) awaitTurn(ctx context.Context, state *ConversationState, decode
 			if researchConfirm != nil {
 				*researchConfirm = decoder.researchConfirm
 			}
-			return err
+			if err != nil {
+				return &turnDecodedError{err: err}
+			}
+			return nil
 		}
 	}
 }

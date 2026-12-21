@@ -5,7 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"sync/atomic"
+	"sync"
 	"time"
 
 	http "github.com/bogdanfinn/fhttp"
@@ -77,58 +77,97 @@ func idleError(ctx context.Context, idle time.Duration, err error) error {
 // rpcTimeout 是单个 batchexecute RPC 的时限
 const rpcTimeout = 600 * time.Second
 
-// streamIdleTimeout 是生成流距上一个语义事件的最长等待，心跳不算进展
+// streamFirstEventTimeout 是生成流收到首个内容事件前的最长等待，心跳与非内容事件不算进展
+var streamFirstEventTimeout = 600 * time.Second
+
+// streamIdleTimeout 是生成流收到首个内容事件后距上一个内容事件的最长等待，心跳与非内容事件不算进展
 var streamIdleTimeout = 600 * time.Second
 
 // errStreamIdle 表示生成流长时间没有语义事件
 var errStreamIdle = errors.New("官网的回答长时间没有新内容")
 
-// idleKey 是生成流上下文中最近进展时间的键
+// streamIdleCause 记录实际触发生成流空闲超时的等待上限
+type streamIdleCause struct {
+	timeout time.Duration
+}
+
+func (e *streamIdleCause) Error() string {
+	return fmt.Sprintf("官网的回答 %s 没有新内容", e.timeout)
+}
+
+func (e *streamIdleCause) Is(target error) bool {
+	return target == errStreamIdle
+}
+
+// idleKey 是生成流上下文中空闲检测状态的键
 type idleKey struct{}
 
-// watchStreamIdle 返回在 streamIdleTimeout 内没有进展时取消的上下文
+// idleState 保存生成流最近一次内容进展的时间、是否已收到内容事件与超时定时器
+type idleState struct {
+	mu      sync.Mutex
+	last    time.Time
+	started bool
+	stopped bool
+	timer   *time.Timer
+}
+
+// watchStreamIdle 返回在首个内容前超过 streamFirstEventTimeout、首个内容后超过 streamIdleTimeout 没有进展时取消的上下文
 func watchStreamIdle(parent context.Context) (context.Context, func()) {
-	last := &atomic.Int64{}
-	last.Store(time.Now().UnixNano())
-	ctx, cancel := context.WithCancelCause(context.WithValue(parent, idleKey{}, last))
-	done := make(chan struct{})
-	go func() {
-		ticker := time.NewTicker(time.Second)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-done:
-				return
-			case <-ctx.Done():
-				return
-			case now := <-ticker.C:
-				if now.Sub(time.Unix(0, last.Load())) >= streamIdleTimeout {
-					cancel(errStreamIdle)
-					return
-				}
-			}
+	state := &idleState{last: time.Now()}
+	ctx, cancel := context.WithCancelCause(context.WithValue(parent, idleKey{}, state))
+	var check func()
+	check = func() {
+		state.mu.Lock()
+		if state.stopped {
+			state.mu.Unlock()
+			return
 		}
-	}()
+		limit := streamFirstEventTimeout
+		if state.started {
+			limit = streamIdleTimeout
+		}
+		if remaining := limit - time.Since(state.last); remaining > 0 {
+			state.timer.Reset(remaining)
+			state.mu.Unlock()
+			return
+		}
+		state.stopped = true
+		state.mu.Unlock()
+		cancel(&streamIdleCause{timeout: limit})
+	}
+	state.mu.Lock()
+	state.timer = time.AfterFunc(streamFirstEventTimeout, check)
+	state.mu.Unlock()
 	return ctx, func() {
-		close(done)
+		state.mu.Lock()
+		state.stopped = true
+		state.timer.Stop()
+		state.mu.Unlock()
 		cancel(nil)
 	}
 }
 
-// progress 记录生成流的一次进展
+// progress 记录生成流的一次内容进展，首个内容到达后将空闲上限切换为 streamIdleTimeout
 func progress(ctx context.Context) {
-	if last, ok := ctx.Value(idleKey{}).(*atomic.Int64); ok {
-		last.Store(time.Now().UnixNano())
+	if state, ok := ctx.Value(idleKey{}).(*idleState); ok {
+		state.mu.Lock()
+		state.last = time.Now()
+		if !state.started && !state.stopped {
+			state.started = true
+			state.timer.Reset(streamIdleTimeout)
+		}
+		state.mu.Unlock()
 	}
 }
 
 // streamIdleError 在生成流因长时间没有进展被取消时返回可换号重试的上游错误
 func streamIdleError(ctx context.Context) error {
-	if !errors.Is(context.Cause(ctx), errStreamIdle) {
+	var cause *streamIdleCause
+	if !errors.As(context.Cause(ctx), &cause) {
 		return nil
 	}
 	return &ProtocolError{
 		HTTPStatus: 504, Code: 504, Retryable: true, Cause: errStreamIdle,
-		Message: fmt.Sprintf("官网的回答 %s 没有新内容", streamIdleTimeout),
+		Message: cause.Error(),
 	}
 }

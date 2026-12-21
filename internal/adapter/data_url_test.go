@@ -49,3 +49,19 @@ func TestDataURLWithoutMIME(t *testing.T) {
 		t.Errorf("source without media_type = %+v, %v", image, err)
 	}
 }
+
+// TestGeneratedFileNameUnique 验证连续解码相同图片时自动生成的文件名互不重复
+func TestGeneratedFileNameUnique(t *testing.T) {
+	quoted, _ := json.Marshal("data:image/png;base64," + samplePNG)
+	seen := make(map[string]bool)
+	for range 16 {
+		_, image, err := decodeImagePart(context.Background(), map[string]json.RawMessage{"image_url": quoted}, nil)
+		if err != nil {
+			t.Fatalf("decodeImagePart failed: %v", err)
+		}
+		if seen[image.FileName] {
+			t.Fatalf("重复文件名: %s", image.FileName)
+		}
+		seen[image.FileName] = true
+	}
+}

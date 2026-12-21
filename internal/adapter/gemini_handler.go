@@ -167,12 +167,13 @@ func GeminiRouterHandler(pool *balancer.AccountPool, store *requestdb.Store) gin
 			writeGeminiError(c, upstreamStatus(err), geminiUpstreamStatus(err), err.Error())
 			return
 		}
-		thinkingLevel, includeThoughts, err := geminiRequestThinkingSettings(request)
+		thinkingLevel, includeThoughts, thinkingExplicit, err := geminiRequestThinkingSettings(request)
 		if err != nil {
 			writeGeminiError(c, http.StatusBadRequest, "INVALID_ARGUMENT", err.Error())
 			return
 		}
 		thinkingLevel, includeThoughts = suffix.apply(thinkingLevel, includeThoughts)
+		thinkingExplicit = thinkingExplicit || suffix.level != 0
 
 		bridge, unsupported, err := geminiToolBridge(request)
 		if err != nil {
@@ -197,7 +198,7 @@ func GeminiRouterHandler(pool *balancer.AccountPool, store *requestdb.Store) gin
 				key, policy = "", sessionCreate
 			}
 			result, accountID, err := runGeneration(
-				c.Request.Context(), pool, key, policy, model, responseID, generationMedia{aspectRatio: bridge.AspectRatio}, thinkingLevel, bridge,
+				c.Request.Context(), pool, key, policy, model, responseID, generationMedia{aspectRatio: bridge.AspectRatio, thinkingExplicit: thinkingExplicit}, thinkingLevel, bridge,
 				func(client *gemini.Client, continuation bool) (string, []gemini.FileData, error) {
 					return buildGeminiPrompt(c, client, request, continuation, bridge.declared(continuation && isHistoryKey(key)))
 				}, onEvent, projection,
@@ -834,6 +835,9 @@ func buildGeminiResponse(result generationResult, bridge ToolBridge, includeThou
 	}
 	if result.ConversationID != "" {
 		response["conversationId"] = result.ConversationID
+	}
+	if len(result.MCPCalls) > 0 {
+		response["mcpCalls"] = result.MCPCalls
 	}
 	response["usageMetadata"] = geminiUsage(result.Accumulator.Usage)
 	return response, nil

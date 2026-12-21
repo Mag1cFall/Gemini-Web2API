@@ -21,6 +21,7 @@ Convert Google Gemini Web into OpenAI, Claude, and Gemini compatible APIs.
 - **Request ledger**: SQLite stores per-request usage, with statistics by model, account, and protocol and cost estimates at Gemini API prices
 - **Gems**: each account's own Gems and Google's pre-made Gems are available as `gem-<Gem ID>` model IDs
 - **Proxy pool**: multiple HTTP, HTTPS, SOCKS4 and SOCKS5 proxies form a pool; each account stays bound to one of them, proxies are checked periodically, and accounts move automatically when their proxy fails; fixed per-account proxies, direct connections and the system proxy are supported
+- **Local tools**: after you turn them on in the admin console's Local tools page, clients that choose a `-task-local` model (such as `gemini-helium-task-local`) let the model on the Gemini website list, read, search, write and edit a local folder you pick; see [Local tools](#local-tools)
 - **Model aliases**: maps external model names to current Gemini models
 - **Protocol-only runtime**: runs without a browser or frontend scripts after account setup
 
@@ -32,6 +33,7 @@ Convert Google Gemini Web into OpenAI, Claude, and Gemini compatible APIs.
 | `gemini-4-carbon` | 4 Carbon | Most complex work | 32,768-1,048,576 |  |
 | `gemini-4-neon` | 4 Neon | Deeper analysis | 32,768-1,048,576 |  |
 | `gemini-auto` | Auto | Adapts to your needs | 32,768-1,048,576 |  |
+| `gemini-3.5-flash-lite` | 3.5 Flash-Lite | Official Temporary Chat model (never saved to website history; currently shares `gemini-auto` path and verifies the upstream model name) | 32,768-1,048,576 |  |
 | `gemini-4-hydrogen-task`, `gemini-4-carbon-task`, `gemini-4-neon-task` | Task | Tasks performed on your behalf |  |  |
 | `gemini-default` | Default | Each account's official default model |  |  |
 | `gemini-3.1-flash-image` | Nano Banana 2 | Image generation and editing |  |  |
@@ -43,7 +45,7 @@ Convert Google Gemini Web into OpenAI, Claude, and Gemini compatible APIs.
 | `gemini-deep-research`, `gemini-<model>-deep-research` | Deep Research | Research reports (selectable per account catalog model) |  |  |
 | `gemini-guided-learning` | Guided Learning | Guided learning (hidden by default; toggle on Models page) |  |  |
 
-- **Model catalog**: at startup the service reads each account's live Gemini Web model catalog and official tools; `/v1/models` is the runtime source of truth. IDs are derived from the model names in the website menu, the website's usage descriptions become `description`, and new models appear automatically; model IDs may carry a `models/` or `google/` prefix
+- **Model catalog**: at startup the service reads each account's live Gemini Web model catalog and official tools; `/v1/models` is the runtime source of truth. IDs are derived from the model names in the website menu, the website's usage descriptions become `description`, and new models appear automatically; model IDs may carry a `models/` or `google/` prefix. The Temporary Chat model entry is derived from the model name each account's Temporary Chat most recently returned (initially `3.5 Flash-Lite`) and persisted in `data/requests.db`; if the reported name changes, that request returns an error and updates the entry name, and the entry is omitted when the name matches a model already in that account's menu
 - **Visible models**: the Models page in the console toggles whether each model is exposed in the API, writing `HIDDEN_MODELS` back to `.env` and taking effect immediately; `gemini-canvas`, `gemini-guided-learning`, and Google pre-made Gems (`predefined-gems`) are hidden by default while custom Gems, regular models, and newly added upstream models stay open; hidden models are omitted from `/v1/models` and return 403 stating the model is closed in settings
 - **Model renames**: after the website renames a model, the old ID keeps working and follows the new ID to whatever model the website currently serves under it (across subscription tiers, and for accounts imported before or after the rename); the new ID also works on accounts that have not loaded the new catalog yet; `/v1/models` lists the other name with `alias_of` pointing to its ID; only when both the name and the model in a position change is the model retired, and its old ID never points to another model. Renames are stored in `data/requests.db` and survive restarts, and old IDs in `MODEL_MAPPING`, `MODEL_ACCOUNTS`, and `FIRST_EVENT_HEDGE_MODELS` keep working
 - **Subscription tiers**: a model that only a higher subscription tier offers returns 403 with the required tier and the current accounts' tiers
@@ -51,7 +53,7 @@ Convert Google Gemini Web into OpenAI, Claude, and Gemini compatible APIs.
 - **Tool models**: tool IDs appear only for accounts that have the corresponding official tool and run on that account's official default model
 - **Images**: the image IDs work with conversational image requests and `/v1/images/*` (`n` up to 10); `size` and `imageConfig.aspectRatio` support 1:1, 9:16, 3:4, 4:3, 16:9, 2:3, 21:9, 1:8, and 8:1 (`gemini-gif` and `gemini-video-gif` snap to 16:9 or 9:16)
 - **Video**: for video IDs, `imageConfig.aspectRatio` supports landscape 16:9 and portrait 9:16
-- **Chat history**: Task, Deep Research, animated GIF, music, and video requests, as well as requests with medium or high thinking on models that offer thinking levels, use saved chats; with `GEMINI_SAVE_HISTORY=false` (the default), newly created chats from these requests are deleted from the account history once generation has ended for over a minute, no request is running in them and their continuation has expired (after `SESSION_TTL` with `GEMINI_CONTINUE_SESSION=true`); all of them are deleted when the service stops and cannot be continued after a restart (Task chats are deleted together with their task records)
+- **Chat history**: chat models that offer thinking levels, such as Helium, Neon and Carbon, as well as Task, Deep Research, animated GIF, music, and video requests, use saved chats (Gemini's Temporary Chat answers with 3.5 Flash-Lite in place of models that offer thinking levels); `gemini-auto` and image generation use Temporary Chat (Gemini currently answers `gemini-auto` with 3.5 Flash-Lite); with `GEMINI_SAVE_HISTORY=false` (the default), saved chats appear in the website history first and are deleted once generation has ended for over a minute, no request is running in them and their continuation has expired (after `SESSION_TTL` with `GEMINI_CONTINUE_SESSION=true`); all of them are deleted when the service stops, any left over are deleted after the next start, and they cannot be continued after a restart (Task chats are deleted together with their task records)
 - **Deep Research**: the research plan and progress are returned as reasoning and the report as text, with the report's citations returned as web sources in each protocol's citation fields; a run usually takes over ten minutes, so set the client request timeout longer than that; `deep-research*` agents in `/v1beta/interactions` map to `gemini-deep-research` (the web interface has no separate Deep Research Max tier)
 - **Quotas**: context windows, model access, and quotas depend on the account's plan and region; account usage is shown on the admin Accounts page
 - **Token usage**: text input, visible output, and reasoning summaries are counted with a local Gemini tokenizer; the token counting endpoints estimate images, audio, video, and PDFs with the Gemini API counting rules
@@ -224,6 +226,15 @@ An account can also have a fixed proxy, which takes priority over the pool; `dir
 ```
 
 The proxy given to `setup --proxy` or in the console import form is written to `geminiWeb2api.proxy` in the account auth file `auth/<account>/storage-state.json`. Without one, import requests go through a proxy from `PROXY` and the account gets a proxy from the pool at runtime. The proxy exit must be in a region where Gemini is available.
+
+## Local tools
+
+- **Turning on**: open the Local tools page in the admin console sidebar, switch it on, pick a working folder and save. The service starts an MCP server on this machine and, through a public endpoint, registers one custom app on the Gemini website for each account that can use it; `/v1/models` then lists a `-task-local` entry for each Task model (such as `gemini-helium-task-local`); local tools work with Task models only
+- **Tools**: `list_dir`, `read_file`, `search_files`, `write_file` and `edit_file` only reach files inside the working folder, and `.env*`, `.ssh`, `*.pem`, `*.key` and the service's own `auth` folder are blocked; with "Allow shell commands" on there is also `run_command`, which starts in the working folder and can reach files outside it
+- **Permissions**: read-only (list, read and search), confirm writes (each write waits on the Local tools page, where you expand its full content and allow or deny it), and auto-allow writes
+- **Public endpoint**: by default a built-in free SSH reverse tunnel is used and switched before it expires; tool requests and results pass through the tunnel to Google. For sensitive folders, enter your own HTTPS endpoint as the custom public URL and reverse-proxy it to the local listen address (`127.0.0.1:8018` by default)
+- **Output**: the website calls the tools, and calls and results are returned in each protocol's format: `mcp_calls` in Chat Completions, `mcp_call` in Responses, `mcp_tool_use` and `mcp_tool_result` in Anthropic Messages, and `mcpCalls` in Gemini; `-task-local` requests can also carry the client's own function tools
+- **Accounts**: only accounts for which the website offers custom apps can be used; the Local tools page shows each account's registration status and why it is unavailable, plus recent calls and their errors. `-task-local` requests only go to accounts with a registered app, one at a time per account, without first-output hedging; turning local tools off or removing an account deletes that account's app from the website
 
 ## API Endpoints
 
@@ -399,6 +410,7 @@ Use `http://127.0.0.1:8007/v1` as the OpenAI SDK base URL. Claude and Google Gen
 | --- | --- | --- |
 | `GEMINI_SAVE_HISTORY` | Write conversations to Gemini Web history | `false` |
 | `GEMINI_CONTINUE_SESSION` | Continue multi-turn conversations in the Gemini Web conversation of the previous turn and send only the new messages (experimental) | `false` |
+| `TASK_THINKING` | Advertise the base Chat model's thinking levels on `-task` models and forward explicitly requested levels (experimental, deviates from official Task policy) | `false` |
 | `NONSTREAM_KEEPALIVE` | Write a newline every 10 seconds while a non-streaming request waits for its result | `true` |
 | `FAKE_STREAM` | Collect the complete result before sending a streaming response | `false` |
 | `GEMINI_AUTH_STATES` | Auth file or directory, comma-separated | `auth` |
@@ -430,6 +442,12 @@ Use `http://127.0.0.1:8007/v1` as the OpenAI SDK base URL. Claude and Google Gen
 | `MAX_ACCOUNT_SWITCHES` | How many times one request may switch accounts after a non-quota error such as a 5xx or a dropped stream; `0` keeps the first account | empty (each available account is tried once) |
 | `MAX_QUOTA_SWITCHES` | Maximum account switches on quota exhaustion or rate limits (429) within one request: `off` for unlimited, `0` to disable switching, or a positive integer | `off` |
 | `ACCOUNT_SWITCH_INTERVAL` | Minimum wait in seconds from a failed attempt before switching to the next account within one request: `off` or positive integer seconds | `off` |
+| `LOCAL_MCP_ENABLED` | Turns on local tools | `false` |
+| `LOCAL_MCP_DIR` | Working folder that local tools can reach | empty |
+| `LOCAL_MCP_MODE` | Local tools permissions: `readonly`, `confirm` (confirm writes) or `auto` (auto-allow writes) | `confirm` |
+| `LOCAL_MCP_ALLOW_COMMAND` | Offers `run_command` under `confirm` and `auto` | `false` |
+| `LOCAL_MCP_PUBLIC_URL` | Your own HTTPS public endpoint; when set, the built-in tunnel is not used | empty |
+| `LOCAL_MCP_LISTEN_ADDR` | Local listener address (`host:port`) for the local workspace tools server; takes effect immediately after saving, and if the new address cannot be bound an error is recorded and the previous listener stays active | empty (`127.0.0.1:8018` with a custom public URL, random loopback port with the built-in tunnel) |
 
 - `MODEL_MAPPING` takes comma-separated `alias:model-id` pairs
 - Accounts that fail startup initialization retry at the `ACCOUNT_COOLDOWN` interval

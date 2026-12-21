@@ -9,12 +9,21 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode"
 	"unicode/utf8"
 
 	"github.com/Mag1cFall/Gemini-Web2API/internal/gemini"
 )
+
+// generatedFileSeq 在同一时钟步长内为自动命名的附件分配递增序号，避免命中上传缓存
+var generatedFileSeq atomic.Uint64
+
+// generatedFileName 为未提供文件名的内联或远程附件生成唯一文件名
+func generatedFileName(prefix, mediaType string, data []byte) string {
+	return fmt.Sprintf("%s_%d_%d%s", prefix, time.Now().UnixNano(), generatedFileSeq.Add(1), mimeTypeToExt(cmp.Or(mediaType, http.DetectContentType(data))))
+}
 
 // writeTextSegment 把同一消息的一个文本段写入提示词，与前文相接处两侧都不是空白时以换行分隔
 func writeTextSegment(builder *strings.Builder, text string) {
@@ -213,7 +222,7 @@ func decodeImagePart(ctx context.Context, part map[string]json.RawMessage, clien
 		if err != nil {
 			return "", nil, fmt.Errorf("下载远程图片失败: %w", err)
 		}
-		filename := fmt.Sprintf("image_%d%s", time.Now().UnixNano(), mimeTypeToExt(cmp.Or(source.MediaType, http.DetectContentType(data))))
+		filename := generatedFileName("image", source.MediaType, data)
 		return "[Image]", &gemini.FileData{Data: data, FileName: filename, MimeType: source.MediaType}, nil
 	}
 	if imageURL != "" {
@@ -235,7 +244,7 @@ func decodeImagePart(ctx context.Context, part map[string]json.RawMessage, clien
 	if err != nil {
 		return "", nil, fmt.Errorf("图片 base64 解码失败: %w", err)
 	}
-	filename := fmt.Sprintf("image_%d%s", time.Now().UnixNano(), mimeTypeToExt(cmp.Or(source.MediaType, http.DetectContentType(data))))
+	filename := generatedFileName("image", source.MediaType, data)
 	return "[Image]", &gemini.FileData{Data: data, FileName: filename, MimeType: source.MediaType}, nil
 }
 
@@ -295,7 +304,7 @@ func decodeFilePart(ctx context.Context, part map[string]json.RawMessage, client
 			return "", nil, fmt.Errorf("下载远程文件失败: %w", err)
 		}
 		if filename == "" {
-			filename = fmt.Sprintf("file_%d%s", time.Now().UnixNano(), mimeTypeToExt(cmp.Or(source.MediaType, http.DetectContentType(data))))
+			filename = generatedFileName("file", source.MediaType, data)
 		}
 		return "[File]", &gemini.FileData{Data: data, FileName: filename, MimeType: source.MediaType}, nil
 	}
@@ -321,7 +330,7 @@ func decodeFilePart(ctx context.Context, part map[string]json.RawMessage, client
 		return "", nil, fmt.Errorf("文件 base64 解码失败: %w", err)
 	}
 	if filename == "" {
-		filename = fmt.Sprintf("file_%d%s", time.Now().UnixNano(), mimeTypeToExt(cmp.Or(source.MediaType, http.DetectContentType(data))))
+		filename = generatedFileName("file", source.MediaType, data)
 	}
 	return "[File]", &gemini.FileData{Data: data, FileName: filename, MimeType: source.MediaType}, nil
 }

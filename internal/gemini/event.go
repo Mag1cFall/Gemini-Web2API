@@ -13,6 +13,7 @@ const (
 	EventCitations     EventKind = "citations"
 	EventMedia         EventKind = "media"
 	EventImageProgress EventKind = "image_progress"
+	EventMCPTool       EventKind = "mcp_tool"
 	EventMetadata      EventKind = "metadata"
 	EventError         EventKind = "error"
 	EventDone          EventKind = "done"
@@ -56,6 +57,17 @@ type Usage struct {
 // OutputTokens 返回包含可见思考的输出 token 数
 func (u Usage) OutputTokens() int {
 	return u.CompletionTokens + u.ThoughtTokens
+}
+
+// MCPToolCall 记录官网自定义应用回调本机 MCP 服务的一次完整工具执行
+type MCPToolCall struct {
+	ID          string `json:"id"`
+	ServerLabel string `json:"server_label"`
+	Name        string `json:"name"`
+	Arguments   string `json:"arguments"`
+	Output      string `json:"output"`
+	IsError     bool   `json:"is_error,omitempty"`
+	DurationMS  int64  `json:"duration_ms,omitempty"`
 }
 
 // EventMetadataData 表示页面协议返回的附加元数据

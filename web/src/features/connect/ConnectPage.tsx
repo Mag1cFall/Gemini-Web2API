@@ -680,9 +680,11 @@ function ClientConfigs() {
       {rows.map(([label, value, display]) => (
         <div
           key={label}
-          className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-1 border-t border-border py-2 pr-2 pl-4 first:border-t-0 sm:grid-cols-[200px_minmax(0,1fr)_auto]"
+          className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-1 border-t border-border py-2 pr-2 pl-4 first:border-t-0 sm:grid-cols-[minmax(200px,max-content)_minmax(0,1fr)_auto]"
         >
-          <dt className="text-sm text-foreground-muted max-sm:col-span-2">{label}</dt>
+          <dt className="text-sm text-foreground-muted max-sm:col-span-2 sm:whitespace-nowrap">
+            {label}
+          </dt>
           <dd className="min-w-0 font-mono text-sm break-all">{display ?? value}</dd>
           <CopyButton
             value={value}

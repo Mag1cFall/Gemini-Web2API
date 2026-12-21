@@ -9,12 +9,37 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 
 	"github.com/Mag1cFall/Gemini-Web2API/internal/balancer"
 	"github.com/Mag1cFall/Gemini-Web2API/internal/config"
 	"github.com/Mag1cFall/Gemini-Web2API/internal/gemini"
 	"github.com/gin-gonic/gin"
 )
+
+// taskThinking 是允许在 -task 模型上使用 Chat 思考强度的实验性开关
+var taskThinking atomic.Bool
+
+// SetTaskThinking 设置是否允许在 -task 模型上使用 Chat 思考强度
+func SetTaskThinking(enabled bool) {
+	taskThinking.Store(enabled)
+}
+
+// allowTaskThinking 返回传给上游生成请求的 ThinkingExplicit：仅在开启 TASK_THINKING 时放行
+func allowTaskThinking(explicit bool) bool {
+	return explicit && taskThinking.Load()
+}
+
+// effectiveModel 在开启 TASK_THINKING 时把 -task 条目的思考档位替换为同一模型的 Chat 策略档位
+func effectiveModel(client *gemini.Client, model gemini.Model) gemini.Model {
+	if !taskThinking.Load() || model.Feature != gemini.FeatureTask {
+		return model
+	}
+	if levels := client.ChatThinkingLevels(model); len(levels) > 0 {
+		model.ThinkingLevels = levels
+	}
+	return model
+}
 
 // CatalogModel 是公开目录中的一个模型及其在账号间的上下文窗口范围
 type CatalogModel struct {
@@ -87,6 +112,7 @@ func catalogOf(accounts []balancer.CatalogAccount) []CatalogModel {
 		}
 		counted := make(map[string]bool)
 		for _, model := range client.Models() {
+			model = effectiveModel(client, model)
 			if model.Default {
 				defaultVotes[model.ID]++
 			}
@@ -94,6 +120,7 @@ func catalogOf(accounts []balancer.CatalogAccount) []CatalogModel {
 			predefined := availability.PredefinedGem || model.PredefinedGem
 			if availability.ID == "" || len(model.ThinkingLevels) > len(availability.ThinkingLevels) {
 				availability.Model = model
+				availability.AliasOf = model.AliasOf
 			}
 			availability.PredefinedGem = predefined
 			byID[model.ID] = availability
@@ -173,6 +200,7 @@ func catalogOf(accounts []balancer.CatalogAccount) []CatalogModel {
 			if err != nil {
 				continue
 			}
+			resolved = effectiveModel(account.Client, resolved)
 			matched = true
 			if !config.IsModelHidden(resolved.ID, resolved.PredefinedGem) {
 				hasOpen = true
@@ -245,8 +273,31 @@ func lookupModel(ctx context.Context, pool *balancer.AccountPool, id string) (Ca
 	return CatalogModel{}, &gemini.ProtocolError{HTTPStatus: http.StatusNotFound, Message: modelNotFoundMessage(ctx, pool, id)}
 }
 
-// modelNotFoundMessage 返回模型不存在的说明并列出请求 API key 可用账号中的模型
+// localModelNames 返回请求范围内已登记的本机工具模型名；尚无已登记条目时返回可派生的 Task 模型名加 -local 后缀
+func localModelNames(ctx context.Context, pool *balancer.AccountPool) []string {
+	models := requestCatalog(ctx, pool)
+	var registered, candidates []string
+	for _, model := range models {
+		if model.CustomAppID != "" {
+			registered = append(registered, model.ID)
+		} else if model.Gem == "" && !model.TemporaryChat && model.Feature == gemini.FeatureTask {
+			candidates = append(candidates, model.ID+gemini.LocalModelSuffix)
+		}
+	}
+	if len(registered) > 0 {
+		return registered
+	}
+	return candidates
+}
+
+// modelNotFoundMessage 返回模型不存在的说明并列出请求 API key 可用账号中的模型；非 Task 的 -local 名称说明本机工具只支持 Task 模型
 func modelNotFoundMessage(ctx context.Context, pool *balancer.AccountPool, id string) string {
+	if strings.HasSuffix(gemini.NormalizeModelID(config.MapModel(id)), gemini.LocalModelSuffix) {
+		if names := localModelNames(ctx, pool); len(names) > 0 {
+			return fmt.Sprintf("模型 %q 不可用：本机工具只支持 Task 模型，可用模型：%s", id, strings.Join(names, ", "))
+		}
+		return fmt.Sprintf("模型 %q 不可用：本机工具只支持 Task 模型（例如 gemini-helium-task-local）", id)
+	}
 	models := requestCatalog(ctx, pool)
 	ids := make([]string, 0, len(models))
 	for _, model := range models {
@@ -260,7 +311,7 @@ func modelNotFoundMessage(ctx context.Context, pool *balancer.AccountPool, id st
 
 func openAIModelObject(model CatalogModel) gin.H {
 	owner := "google"
-	if model.Feature != 0 || model.AliasOf != "" {
+	if model.Feature != 0 || model.AliasOf != "" || model.CustomAppID != "" {
 		owner = "gemini-web2api"
 	}
 	object := gin.H{

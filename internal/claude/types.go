@@ -73,17 +73,18 @@ type Message struct {
 }
 
 type ContentBlock struct {
-	Type      string                  `json:"type"`
-	Text      string                  `json:"text,omitempty"`
-	Thinking  string                  `json:"thinking,omitempty"`
-	Signature string                  `json:"signature,omitempty"`
-	ID        string                  `json:"id,omitempty"`
-	Name      string                  `json:"name,omitempty"`
-	Input     *map[string]interface{} `json:"input,omitempty"`
-	ToolUseID string                  `json:"tool_use_id,omitempty"`
-	Content   json.RawMessage         `json:"content,omitempty"`
-	IsError   *bool                   `json:"is_error,omitempty"`
-	Citations []map[string]any        `json:"citations,omitempty"`
+	Type       string                  `json:"type"`
+	Text       string                  `json:"text,omitempty"`
+	Thinking   string                  `json:"thinking,omitempty"`
+	Signature  string                  `json:"signature,omitempty"`
+	ID         string                  `json:"id,omitempty"`
+	Name       string                  `json:"name,omitempty"`
+	ServerName string                  `json:"server_name,omitempty"`
+	Input      *map[string]interface{} `json:"input,omitempty"`
+	ToolUseID  string                  `json:"tool_use_id,omitempty"`
+	Content    json.RawMessage         `json:"content,omitempty"`
+	IsError    *bool                   `json:"is_error,omitempty"`
+	Citations  []map[string]any        `json:"citations,omitempty"`
 	// EncryptedContent 是 compaction 块的加密内容，本服务写为 null
 	EncryptedContent json.RawMessage `json:"encrypted_content,omitempty"`
 }

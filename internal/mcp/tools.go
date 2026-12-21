@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/Mag1cFall/Gemini-Web2API/internal/adapter"
+	"github.com/Mag1cFall/Gemini-Web2API/internal/config"
 	"github.com/Mag1cFall/Gemini-Web2API/internal/gemini"
 	"github.com/gin-gonic/gin"
 )
@@ -145,7 +146,7 @@ func (s *server) tools() []gin.H {
 		if item.selectsModel {
 			var models []string
 			for _, model := range catalog {
-				if model.Feature == item.feature && model.AliasOf == "" && model.Gem == "" && !(item.feature == gemini.FeatureVideo && model.FormatOption != 0) {
+				if model.CustomAppID == "" && model.Feature == item.feature && model.AliasOf == "" && model.Gem == "" && !(item.feature == gemini.FeatureVideo && model.FormatOption != 0) {
 					models = append(models, model.ID)
 				}
 			}
@@ -164,13 +165,26 @@ func (s *server) tools() []gin.H {
 	return definitions
 }
 
-// model 返回请求的模型，未指定时返回目录中该功能的模型，功能为 0 时返回目录的默认模型
+// model 返回请求的模型，未指定时返回目录中该功能的模型，功能为 0 时返回目录的默认模型；拒绝挂载本机应用的 -local 模型
 func (s *server) model(args arguments, feature gemini.Feature) (string, error) {
-	if model := args.str("model"); model != "" {
-		return model, nil
+	if requested := args.str("model"); requested != "" {
+		base, err := adapter.StripModelSuffix(requested)
+		if err != nil {
+			return "", err
+		}
+		normalized := gemini.NormalizeModelID(config.MapModel(base))
+		if strings.HasSuffix(normalized, gemini.LocalModelSuffix) {
+			return "", fmt.Errorf("local MCP models are not supported by this tool")
+		}
+		for _, model := range adapter.Catalog(s.pool) {
+			if model.CustomAppID != "" && strings.EqualFold(model.ID, normalized) {
+				return "", fmt.Errorf("local MCP models are not supported by this tool")
+			}
+		}
+		return requested, nil
 	}
 	for _, model := range adapter.Catalog(s.pool) {
-		if model.Feature == feature && model.FormatOption == 0 && model.AliasOf == "" && (feature != 0 || model.Default) {
+		if model.CustomAppID == "" && model.Feature == feature && model.FormatOption == 0 && model.AliasOf == "" && (feature != 0 || model.Default) {
 			return model.ID, nil
 		}
 	}

@@ -458,7 +458,7 @@ export function AccountPage() {
                         >
                           <div className="min-w-0 flex-1">
                             <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
-                              <span className="text-sm font-medium text-foreground">
+                              <span className="text-sm font-medium whitespace-nowrap text-foreground">
                                 {entry.name}
                               </span>
                               {entry.name !== entry.id && (

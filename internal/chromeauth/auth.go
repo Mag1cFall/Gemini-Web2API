@@ -29,6 +29,9 @@ const (
 
 var slugPattern = regexp.MustCompile(`[^a-z0-9]+`)
 
+// MaxImportConcurrency 是同一出口上并发导入 Chrome 账号与校验的上限
+const MaxImportConcurrency = 4
+
 // Account 描述本机 Chrome 中可发现的 Google 账号，同一 Profile 登录的每个账号各占一项
 type Account struct {
 	Profile     string `json:"profile"`
@@ -40,6 +43,15 @@ type Account struct {
 	Reason string `json:"reason,omitempty"`
 	// token 是 token_service 中该账号的续签材料
 	token tokenRecord
+	// acceptLanguage 是发现阶段解析好的 Profile Accept-Language
+	acceptLanguage string
+}
+
+// PreparedImport 是已完成 OAuthMultilogin 签发 Cookie、尚未做首页与用量校验的待导入账号
+type PreparedImport struct {
+	State        auth.StorageState
+	Path         string
+	RequestProxy string
 }
 
 // tokenRecord 是 token_service 中一个账号的加密 refresh token 与 wrapped binding key
@@ -151,7 +163,7 @@ func ImportCookies(ctx context.Context, options CookieImportOptions) (string, in
 		return "", 0, err
 	}
 	pending := pendingImport{state: auth.StorageState{Cookies: cookies, Metadata: metadata}, path: path, output: options.Output, requestProxy: requestProxy}
-	paths, modelCount, err := validateAndWriteImports(ctx, []pendingImport{pending})
+	paths, modelCount, err := validateAndWriteImport(ctx, pending)
 	if err != nil {
 		return "", 0, withMissingCookieHint(cookies, err)
 	}
@@ -239,7 +251,26 @@ func UpdateAccountCookies(ctx context.Context, options CookieImportOptions) (str
 	return "", 0, fmt.Errorf("这份 Cookie 不属于 %s", cmp.Or(expectedEmail, id))
 }
 
-// Import 用 OAuth 续签材料为选中的账号生成协议账号状态，返回各状态文件的路径与模型数
+// PrepareAccount 为单个选中账号完成 OAuthMultilogin 签发 Cookie，不做首页校验或落盘
+func (c *Chrome) PrepareAccount(ctx context.Context, options ImportOptions) (PreparedImport, error) {
+	selected, err := selectAccounts(c.accounts, options.Profiles, options.Emails)
+	if err != nil {
+		return PreparedImport{}, err
+	}
+	if len(selected) != 1 {
+		return PreparedImport{}, fmt.Errorf("预期选择 1 个账号，实际 %d 个", len(selected))
+	}
+	if _, err := c.masterKey(); err != nil {
+		return PreparedImport{}, err
+	}
+	item, err := c.importAccount(ctx, selected[0], options)
+	if err != nil {
+		return PreparedImport{}, fmt.Errorf("导入 %s: %w", selected[0].Email, err)
+	}
+	return PreparedImport{State: item.state, Path: item.path, RequestProxy: item.requestProxy}, nil
+}
+
+// Import 用 OAuth 续签材料为选中的账号并发生成并验证协议账号状态，全部通过后写入磁盘，返回各状态文件的路径与模型数
 func (c *Chrome) Import(ctx context.Context, options ImportOptions) ([]string, int, error) {
 	selected, err := selectAccounts(c.accounts, options.Profiles, options.Emails)
 	if err != nil {
@@ -248,15 +279,82 @@ func (c *Chrome) Import(ctx context.Context, options ImportOptions) ([]string, i
 	if len(selected) == 0 {
 		return nil, 0, fmt.Errorf("没有选择要导入的账号")
 	}
-	pending := make([]pendingImport, 0, len(selected))
-	for _, account := range selected {
-		item, err := c.importAccount(ctx, account, options)
-		if err != nil {
-			return nil, 0, fmt.Errorf("导入 %s: %w", account.Email, err)
-		}
-		pending = append(pending, item)
+	if _, err := c.masterKey(); err != nil {
+		return nil, 0, err
 	}
-	return validateAndWriteImports(ctx, pending)
+	type importedItem struct {
+		pending pendingImport
+		models  []string
+	}
+	imported, err := runBounded(ctx, len(selected), func(workCtx context.Context, index int) (importedItem, error) {
+		account := selected[index]
+		item, impErr := c.importAccount(workCtx, account, options)
+		if impErr != nil {
+			return importedItem{}, fmt.Errorf("导入 %s: %w", account.Email, impErr)
+		}
+		models, valErr := validatePendingItem(workCtx, &item)
+		if valErr != nil {
+			return importedItem{}, valErr
+		}
+		return importedItem{pending: item, models: models}, nil
+	})
+	if err != nil {
+		return nil, 0, err
+	}
+	pending := make([]pendingImport, len(imported))
+	modelSets := make([][]string, len(imported))
+	for index, item := range imported {
+		pending[index] = item.pending
+		modelSets[index] = item.models
+	}
+	return writeValidatedImports(pending, modelSets)
+}
+
+func runBounded[T any](ctx context.Context, count int, fn func(context.Context, int) (T, error)) ([]T, error) {
+	results := make([]T, count)
+	workCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var (
+		errMu    sync.Mutex
+		firstErr error
+	)
+	recordErr := func(err error) {
+		errMu.Lock()
+		if firstErr == nil || (errors.Is(firstErr, context.Canceled) && !errors.Is(err, context.Canceled)) {
+			firstErr = err
+		}
+		errMu.Unlock()
+		cancel()
+	}
+	jobs := make(chan int, count)
+	for index := range count {
+		jobs <- index
+	}
+	close(jobs)
+	var group sync.WaitGroup
+	for range min(MaxImportConcurrency, count) {
+		group.Go(func() {
+			for index := range jobs {
+				if workCtx.Err() != nil {
+					return
+				}
+				result, err := fn(workCtx, index)
+				if err != nil {
+					recordErr(err)
+					return
+				}
+				results[index] = result
+			}
+		})
+	}
+	group.Wait()
+	if firstErr != nil {
+		return nil, firstErr
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return results, nil
 }
 
 func selectAccounts(accounts []Account, profiles []string, emails []string) ([]Account, error) {
@@ -401,7 +499,9 @@ func (c *Chrome) importAccount(ctx context.Context, account Account, options Imp
 	if err != nil {
 		return pendingImport{}, err
 	}
-	if metadata.Language, err = readProfileLanguage(c.root, account.Profile); err != nil {
+	if account.acceptLanguage != "" {
+		metadata.Language = account.acceptLanguage
+	} else if metadata.Language, err = readProfileLanguage(c.root, account.Profile); err != nil {
 		return pendingImport{}, err
 	}
 	cookies, bound, err := fetchGoogleCookies(ctx, browserIdentity{chrome: gemini.ChromeVersion(id), language: metadata.Language}, account.GaiaID, token, account.token.bindingKey, requestProxy)
@@ -427,52 +527,60 @@ var newValidationClient = func(source gemini.AccountSource, proxyURL string) (va
 	return gemini.NewClient(source, proxyURL, false)
 }
 
-// validateAndWriteImports 以首页、模型目录与用量请求验证每个账号，全部通过后写入认证状态，返回各状态文件的路径与模型数
-func validateAndWriteImports(ctx context.Context, pending []pendingImport) ([]string, int, error) {
+// validatePendingItem 以首页、模型目录与用量请求验证单个账号并返回其模型 ID 列表
+func validatePendingItem(ctx context.Context, item *pendingImport) ([]string, error) {
+	sourceID := cmp.Or(item.state.Metadata.ID, "cookie")
+	source := gemini.AccountSource{
+		ID: sourceID, Cookies: auth.GeminiCookies(item.state.Cookies),
+		Language: item.state.Metadata.Language, AuthUser: item.state.Metadata.AuthUser, Chrome: gemini.ChromeVersion(sourceID),
+		DisableTelemetry: true,
+		Save: func(cookies []gemini.Cookie) error {
+			item.state.Cookies = auth.StateCookies(cookies)
+			return nil
+		},
+	}
+	client, err := newValidationClient(source, item.requestProxy)
+	if err != nil {
+		return nil, fmt.Errorf("验证账号 %s: %w", sourceID, err)
+	}
+	accountContext, cancel := context.WithTimeout(ctx, 30*time.Second)
+	err = client.Init(accountContext)
+	if err == nil {
+		if _, usageErr := client.FetchUsage(accountContext); usageErr != nil && !errors.Is(usageErr, gemini.ErrUsageUnavailable) {
+			err = usageErr
+		}
+	}
+	cancel()
+	email := client.Email()
+	models := client.Models()
+	client.CloseIdleConnections()
+	if err != nil {
+		return nil, fmt.Errorf("验证账号 %s: %w", sourceID, withImportProxyHint(item.requestProxy, err))
+	}
+	if trimmed := strings.ToLower(strings.TrimSpace(email)); trimmed != "" {
+		item.state.Metadata.Email = trimmed
+	}
+	if item.state.Metadata.ID == "" {
+		id := AccountID(email)
+		if id == "" {
+			return nil, fmt.Errorf("未从首页识别到账号邮箱，请通过 --id 指定账号名称")
+		}
+		item.state.Metadata.ID = id
+		item.path = filepath.Join(item.output, id, storageFileName)
+		item.state.Metadata = auth.Inherit(item.path, item.state.Metadata)
+	}
+	ids := make([]string, 0, len(models))
+	for _, model := range models {
+		ids = append(ids, model.ID)
+	}
+	return ids, nil
+}
+
+func writeValidatedImports(pending []pendingImport, modelSets [][]string) ([]string, int, error) {
 	models := make(map[string]struct{})
-	for index := range pending {
-		item := &pending[index]
-		sourceID := cmp.Or(item.state.Metadata.ID, "cookie")
-		source := gemini.AccountSource{
-			ID: sourceID, Cookies: auth.GeminiCookies(item.state.Cookies),
-			Language: item.state.Metadata.Language, AuthUser: item.state.Metadata.AuthUser, Chrome: gemini.ChromeVersion(sourceID),
-			DisableTelemetry: true,
-			Save: func(cookies []gemini.Cookie) error {
-				item.state.Cookies = auth.StateCookies(cookies)
-				return nil
-			},
-		}
-		client, err := newValidationClient(source, item.requestProxy)
-		if err != nil {
-			return nil, 0, fmt.Errorf("验证账号 %s: %w", sourceID, err)
-		}
-		accountContext, cancel := context.WithTimeout(ctx, 30*time.Second)
-		err = client.Init(accountContext)
-		if err == nil {
-			if _, usageErr := client.FetchUsage(accountContext); usageErr != nil && !errors.Is(usageErr, gemini.ErrUsageUnavailable) {
-				err = usageErr
-			}
-		}
-		cancel()
-		email := client.Email()
-		client.CloseIdleConnections()
-		if err != nil {
-			return nil, 0, fmt.Errorf("验证账号 %s: %w", sourceID, withImportProxyHint(item.requestProxy, err))
-		}
-		if trimmed := strings.ToLower(strings.TrimSpace(email)); trimmed != "" {
-			item.state.Metadata.Email = trimmed
-		}
-		if item.state.Metadata.ID == "" {
-			id := AccountID(email)
-			if id == "" {
-				return nil, 0, fmt.Errorf("未从首页识别到账号邮箱，请通过 --id 指定账号名称")
-			}
-			item.state.Metadata.ID = id
-			item.path = filepath.Join(item.output, id, storageFileName)
-			item.state.Metadata = auth.Inherit(item.path, item.state.Metadata)
-		}
-		for _, model := range client.Models() {
-			models[model.ID] = struct{}{}
+	for _, set := range modelSets {
+		for _, id := range set {
+			models[id] = struct{}{}
 		}
 	}
 	paths := make([]string, len(pending))
@@ -487,6 +595,15 @@ func validateAndWriteImports(ctx context.Context, pending []pendingImport) ([]st
 		paths[index] = file.Path()
 	}
 	return paths, len(models), nil
+}
+
+// validateAndWriteImport 以首页、模型目录与用量请求验证单个账号，通过后写入认证状态
+func validateAndWriteImport(ctx context.Context, item pendingImport) ([]string, int, error) {
+	ids, err := validatePendingItem(ctx, &item)
+	if err != nil {
+		return nil, 0, err
+	}
+	return writeValidatedImports([]pendingImport{item}, [][]string{ids})
 }
 
 // AccountID 返回邮箱对应的账号 ID

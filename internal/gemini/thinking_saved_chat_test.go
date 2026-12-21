@@ -9,19 +9,22 @@ import (
 	"testing"
 )
 
-// TestStreamThinkingLevelSelectsChat 验证不保存历史时经 Client.Stream 发出的生成请求：有思考档位的模型以中、高思考强度在普通会话中发送并写入该档位，低思考强度仍为临时对话，没有思考档位的模型带高思考强度仍为临时对话
-func TestStreamThinkingLevelSelectsChat(t *testing.T) {
+// TestStreamThinkingModelUsesSavedChat 验证不保存历史时经 Client.Stream 发出的生成请求：有思考档位的模型无论请求哪一档或不指定都在普通会话中发送并写入实际档位，没有思考档位的模型（如“自动”）为临时对话
+func TestStreamThinkingModelUsesSavedChat(t *testing.T) {
 	levels := []ThinkingLevel{ThinkingLow, ThinkingMedium, ThinkingHigh}
 	for _, c := range []struct {
 		name      string
 		levels    []ThinkingLevel
 		requested ThinkingLevel
+		sent      ThinkingLevel
 		temporary bool
 	}{
-		{"high", levels, ThinkingHigh, false},
-		{"medium", levels, ThinkingMedium, false},
-		{"low", levels, ThinkingLow, true},
-		{"no-levels-high", nil, ThinkingHigh, true},
+		{"high", levels, ThinkingHigh, ThinkingHigh, false},
+		{"medium", levels, ThinkingMedium, ThinkingMedium, false},
+		{"low", levels, ThinkingLow, ThinkingLow, false},
+		{"unspecified", levels, 0, ThinkingLow, false},
+		{"no-levels-high", nil, ThinkingHigh, ThinkingHigh, true},
+		{"no-levels-unspecified", nil, 0, 0, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			client, err := NewClient(AccountSource{
@@ -59,11 +62,11 @@ func TestStreamThinkingLevelSelectsChat(t *testing.T) {
 			if c.temporary && inner[45] != float64(1) || !c.temporary && inner[45] != nil {
 				t.Fatalf("inner[45] = %v，临时对话 = %v", inner[45], c.temporary)
 			}
-			if inner[80] != float64(c.requested) {
-				t.Fatalf("inner[80] = %v，want %d", inner[80], c.requested)
+			if c.sent == 0 && inner[80] != nil || c.sent != 0 && inner[80] != float64(c.sent) {
+				t.Fatalf("inner[80] = %v，want %d", inner[80], c.sent)
 			}
-			if session.CID == "" || session.Saved == c.temporary || session.ThinkingLevel != c.requested {
-				t.Fatalf("OnSession 快照 = %+v，want Saved=%v ThinkingLevel=%d", session, !c.temporary, c.requested)
+			if session.CID == "" || session.Saved == c.temporary || session.ThinkingLevel != c.sent {
+				t.Fatalf("OnSession 快照 = %+v，want Saved=%v ThinkingLevel=%d", session, !c.temporary, c.sent)
 			}
 		})
 	}

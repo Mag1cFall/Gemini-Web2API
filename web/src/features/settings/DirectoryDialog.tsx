@@ -6,8 +6,10 @@ import { Button } from '@/components/ui/button'
 import { Callout } from '@/components/ui/callout'
 import { ClampText } from '@/components/ui/clamp'
 import { Dialog, DialogClose, DialogContent } from '@/components/ui/dialog'
+import { toast } from '@/components/ui/toast'
 import { settingsMessages } from '@/features/settings/messages'
-import { api } from '@/lib/api'
+import { api, ApiError } from '@/lib/api'
+import { isDesktop } from '@/lib/desktop'
 import { fill, useMessages } from '@/lib/i18n'
 
 // Directories 对应 GET /api/directories 的响应，parent 为空表示已到根目录
@@ -22,13 +24,15 @@ function separator(path: string) {
   return path.includes('\\') ? '\\' : '/'
 }
 
-// DirectoryDialog 浏览服务所在机器的目录并选择一个，start 为起始路径，相对路径相对数据目录
+// DirectoryDialog 浏览服务所在机器的目录并选择一个，start 为起始路径，相对路径相对数据目录，title 缺省为选择认证目录
 export function DirectoryDialog({
   start,
+  title,
   onChoose,
   onClose,
 }: {
   start: string
+  title?: string | undefined
   onChoose: (path: string) => void
   onClose: () => void
 }) {
@@ -47,7 +51,7 @@ export function DirectoryDialog({
       }}
     >
       <DialogContent
-        title={m.browseTitle}
+        title={title ?? m.browseTitle}
         description={current && <code className="font-mono break-all">{current.path}</code>}
         closeLabel={m.cancel}
         footer={
@@ -114,4 +118,59 @@ export function DirectoryDialog({
       </DialogContent>
     </Dialog>
   )
+}
+
+// useDirectoryPicker 选择服务所在机器的目录：桌面窗口调用系统选择框，浏览器端或系统选择框不可用时打开 DirectoryDialog，dialog 需渲染在页面中
+export function useDirectoryPicker() {
+  const m = useMessages(settingsMessages)
+  const [browsing, setBrowsing] = useState<{
+    start: string
+    replace: (path: string) => void
+    title?: string | undefined
+  }>()
+  const [picking, setPicking] = useState(false)
+  const browse = (start: string, replace: (path: string) => void, title?: string) => {
+    if (!isDesktop) {
+      setBrowsing({ start, replace, title })
+      return
+    }
+    setPicking(true)
+    void api<{ path: string }>('/api/paths/pick?path=' + encodeURIComponent(start), {
+      method: 'POST',
+    })
+      .then(
+        (result) => {
+          if (result.path) replace(result.path)
+        },
+        (error: unknown) => {
+          if (error instanceof ApiError && error.status === 404) {
+            setBrowsing({ start, replace, title })
+            return
+          }
+          toast({
+            tone: 'error',
+            title: fill(m.browseFailed, {
+              message: error instanceof Error ? error.message : String(error),
+            }),
+          })
+        },
+      )
+      .finally(() => {
+        setPicking(false)
+      })
+  }
+  const dialog = browsing && (
+    <DirectoryDialog
+      start={browsing.start}
+      title={browsing.title}
+      onChoose={(path) => {
+        browsing.replace(path)
+        setBrowsing(undefined)
+      }}
+      onClose={() => {
+        setBrowsing(undefined)
+      }}
+    />
+  )
+  return { browse, picking, dialog }
 }

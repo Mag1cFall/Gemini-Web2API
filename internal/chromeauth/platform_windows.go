@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode"
 
 	_ "modernc.org/sqlite"
@@ -27,7 +28,10 @@ func DefaultChromeRoot() (string, error) {
 	return filepath.Join(localAppData, "Google", "Chrome", "User Data"), nil
 }
 
+const discoverConcurrency = 8
+
 // Discover 只读列出本机 Chrome Google 账号
+// 按自然序排列 Profile，并发读取各 Profile 的 Preferences 与 Web Data 副本
 func Discover(chromeRoot string) ([]Account, error) {
 	data, err := os.ReadFile(filepath.Join(chromeRoot, "Local State"))
 	if err != nil {
@@ -55,33 +59,52 @@ func Discover(chromeRoot string) ([]Account, error) {
 	sort.Slice(profiles, func(i int, j int) bool {
 		return naturalLess(profiles[i], profiles[j])
 	})
+	perProfile := make([][]Account, len(profiles))
+	workers := min(discoverConcurrency, len(profiles))
+	jobs := make(chan int, len(profiles))
+	for index := range profiles {
+		jobs <- index
+	}
+	close(jobs)
+	var group sync.WaitGroup
+	for range workers {
+		group.Go(func() {
+			for index := range jobs {
+				profile := profiles[index]
+				info := state.Profile.InfoCache[profile]
+				identities, acceptLanguage, err := profilePreferences(chromeRoot, profile)
+				if err != nil || len(identities) == 0 {
+					perProfile[index] = []Account{{Profile: profile, DisplayName: info.Name, Email: info.UserName}}
+					continue
+				}
+				records, recordsErr := readTokenServices(chromeRoot, profile)
+				seen := make(map[string]bool, len(identities))
+				var items []Account
+				for _, identity := range identities {
+					if identity.GaiaID == "" || seen[identity.GaiaID] {
+						continue
+					}
+					seen[identity.GaiaID] = true
+					record, found := records[identity.GaiaID]
+					account := Account{Profile: profile, GaiaID: identity.GaiaID, DisplayName: info.Name, Email: identity.Email, acceptLanguage: acceptLanguage}
+					switch {
+					case recordsErr != nil:
+						account.Reason = ReasonReadFailed
+					case found && !strings.HasPrefix(string(record.encryptedToken), "v20"):
+						account.Reason = ReasonNeedsReauth
+					default:
+						account.Importable, account.token = found, record
+					}
+					items = append(items, account)
+				}
+				perProfile[index] = items
+			}
+		})
+	}
+	group.Wait()
 	accounts := make([]Account, 0, len(profiles))
-	for _, profile := range profiles {
-		info := state.Profile.InfoCache[profile]
-		identities, err := profileIdentities(chromeRoot, profile)
-		if err != nil || len(identities) == 0 {
-			accounts = append(accounts, Account{Profile: profile, DisplayName: info.Name, Email: info.UserName})
-			continue
-		}
-		records, recordsErr := readTokenServices(chromeRoot, profile)
-		seen := make(map[string]bool, len(identities))
-		for _, identity := range identities {
-			if identity.GaiaID == "" || seen[identity.GaiaID] {
-				continue
-			}
-			seen[identity.GaiaID] = true
-			record, found := records[identity.GaiaID]
-			account := Account{Profile: profile, GaiaID: identity.GaiaID, DisplayName: info.Name, Email: identity.Email}
-			switch {
-			case recordsErr != nil:
-				account.Reason = ReasonReadFailed
-			case found && !strings.HasPrefix(string(record.encryptedToken), "v20"):
-				account.Reason = ReasonNeedsReauth
-			default:
-				account.Importable, account.token = found, record
-			}
-			accounts = append(accounts, account)
-		}
+	for _, items := range perProfile {
+		accounts = append(accounts, items...)
 	}
 	return accounts, nil
 }
@@ -92,19 +115,31 @@ type profileIdentity struct {
 	Email  string `json:"email"`
 }
 
-// profileIdentities 读取 Profile 中登录的全部 Google 账号
-func profileIdentities(chromeRoot string, profile string) ([]profileIdentity, error) {
+// profilePreferences 读取 Profile 中登录的全部 Google 账号与 Accept-Language
+func profilePreferences(chromeRoot string, profile string) ([]profileIdentity, string, error) {
 	data, err := os.ReadFile(filepath.Join(chromeRoot, profile, "Preferences"))
 	if err != nil {
-		return nil, fmt.Errorf("读取 %s Preferences: %w", profile, err)
+		return nil, "", fmt.Errorf("读取 %s Preferences: %w", profile, err)
 	}
 	var preferences struct {
 		Accounts []profileIdentity `json:"account_info"`
+		Intl     struct {
+			AcceptLanguages   string `json:"accept_languages"`
+			SelectedLanguages string `json:"selected_languages"`
+		} `json:"intl"`
 	}
 	if err := json.Unmarshal(data, &preferences); err != nil {
-		return nil, fmt.Errorf("解析 %s Preferences: %w", profile, err)
+		return nil, "", fmt.Errorf("解析 %s Preferences: %w", profile, err)
 	}
-	return preferences.Accounts, nil
+	languages := strings.TrimSpace(preferences.Intl.AcceptLanguages)
+	if languages == "" {
+		languages = strings.TrimSpace(preferences.Intl.SelectedLanguages)
+	}
+	acceptLanguage := ""
+	if languages != "" {
+		acceptLanguage = chromeAcceptLanguage(languages)
+	}
+	return preferences.Accounts, acceptLanguage, nil
 }
 
 // copyFile 把 src 复制为 dst

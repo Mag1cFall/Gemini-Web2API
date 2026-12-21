@@ -129,7 +129,7 @@ func (m *Manager) applyProxyCheckEffects(statuses []proxypool.Status, moved []st
 	}
 	m.moveAccounts(moved)
 	for _, proxyURL := range blocked {
-		m.pool.CoolExit(proxyURL, time.Now().Add(balancer.CaptchaCooldown))
+		m.pool.CoolExit(proxyURL, time.Now().Add(balancer.CaptchaCooldown), "")
 	}
 }
 
@@ -150,8 +150,18 @@ func (m *Manager) moveAccounts(ids []string) {
 	wait.Wait()
 }
 
-// handleCaptcha 在账号被人机验证页拦截后停用它的出口 balancer.CaptchaCooldown：出口来自代理池且还有其他可用代理时，绑定该出口的账号与访客会话改用其他代理，仍经该出口的账号冷却到同一时刻
+// probeExit 经代理以新连接打开一次官网首页，返回耗时；被人机验证拦截时错误为 gemini.ErrCaptcha
+var probeExit = gemini.ProbeProxy
+
+// handleCaptcha 在账号被人机验证页拦截后停用它的出口 balancer.CaptchaCooldown：经代理的出口先以新连接探测一次，探测通过（如每个连接换出口 IP 的轮换代理）时解除同出口其他账号的冷却，只有该账号暂停；出口来自代理池且还有其他可用代理时，绑定该出口的账号与访客会话改用其他代理，仍经该出口的账号冷却到同一时刻
 func (m *Manager) handleCaptcha(accountID string, proxy string, pooled bool) {
+	if proxy != "" {
+		if _, err := probeExit(m.ctx, proxy); err == nil {
+			m.pool.ReleaseExit(proxy, accountID)
+			logging.Warn(accountID, "账号被人机验证拦截，经同一代理重新连接的探测通过，只暂停该账号", "出口", proxypool.Redact(proxy))
+			return
+		}
+	}
 	until := time.Now().Add(balancer.CaptchaCooldown)
 	logging.Warn(accountID, "出口被人机验证拦截，暂停使用", "出口", cmp.Or(proxypool.Redact(proxy), "直连"), "恢复时间", until)
 	if pooled {
@@ -159,7 +169,7 @@ func (m *Manager) handleCaptcha(accountID string, proxy string, pooled bool) {
 			m.moveAccounts(moved)
 		}
 	}
-	m.pool.CoolExit(proxy, until)
+	m.pool.CoolExit(proxy, until, accountID)
 }
 
 // ProxyStatus 返回代理池中每个代理的状态

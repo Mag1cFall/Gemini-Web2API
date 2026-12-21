@@ -3,6 +3,7 @@ import {
   Cable,
   ChartColumn,
   ChevronDown,
+  FolderCog,
   LayoutDashboard,
   LoaderCircle,
   type LucideIcon,
@@ -33,22 +34,32 @@ import {
   trapTabKey,
   usePresence,
 } from '@/components/ui/dialog'
+import { CountBadge } from '@/components/ui/page'
 import { Loading } from '@/components/ui/states'
 import { Tooltip } from '@/components/ui/tooltip'
 import { useSession } from '@/features/service/queries'
-import { useSettingsDirty } from '@/features/settings/dirty'
+import { useDirtyPage } from '@/features/settings/dirty'
+import { useConfig, useLocalMCP } from '@/features/settings/queries'
 import { fill, useMessages } from '@/lib/i18n'
 import { useNow } from '@/lib/time'
 
 // prefetchDelayMs 是侧栏悬停或聚焦后预加载页面代码的延迟毫秒数
 const prefetchDelayMs = 150
 
-// NavItem 是一个导航目的地
+// NavItem 是一个导航目的地，badge 显示在文字右侧
 interface NavItem {
   to: string
   label: string
   icon: LucideIcon
   end?: boolean
+  badge?: ReactNode
+}
+
+// LocalMCPPendingBadge 是侧栏“本机工具”项上待批准写操作的数量，本机工具关闭或没有待批准时不显示
+function LocalMCPPendingBadge() {
+  const enabled = useConfig().data?.local_mcp_enabled ?? false
+  const count = useLocalMCP(enabled).data?.pending.length ?? 0
+  return count > 0 ? <CountBadge>{count}</CountBadge> : null
 }
 
 // navClass 是导航项的外观：悬停与选中为浅灰圆角底，选中项左缘为 4×16 品牌蓝竖条
@@ -96,6 +107,7 @@ function NavRow({
       <Tooltip overflow label={item.label} side="right">
         <span className="min-w-0 flex-1 truncate">{item.label}</span>
       </Tooltip>
+      {item.badge}
       {dot && <span aria-hidden className="size-2 shrink-0 rounded-full bg-primary" />}
     </NavLink>
   )
@@ -121,6 +133,7 @@ function NavGroup({
   icon: Icon,
   items,
   collapsed,
+  dirtyPage,
   onToggle,
 }: {
   id: string
@@ -128,6 +141,7 @@ function NavGroup({
   icon: LucideIcon
   items: NavItem[]
   collapsed: boolean
+  dirtyPage: string
   onToggle: (id: string) => void
 }) {
   return (
@@ -157,7 +171,7 @@ function NavGroup({
         <ul className="flex flex-col gap-1 pt-1">
           {items.map((item) => (
             <li key={item.to}>
-              <NavRow item={item} />
+              <NavRow item={item} dot={dirtyPage === item.to} />
             </li>
           ))}
         </ul>
@@ -334,7 +348,7 @@ export function Layout() {
   const authenticated = session.data?.authenticated === true
   const connection = useAdminEvents(authenticated)
   const [collapsed, setCollapsed] = useState(readCollapsed)
-  const settingsDirty = useSettingsDirty()
+  const dirtyPage = useDirtyPage()
   useRememberLocation()
   useEffect(() => {
     if (drawer === null) return
@@ -400,6 +414,12 @@ export function Layout() {
       items: [
         { to: '/models', label: m.models, icon: Boxes },
         { to: '/playground', label: m.playground, icon: MessageSquare },
+        {
+          to: '/local-tools',
+          label: m.localTools,
+          icon: FolderCog,
+          badge: <LocalMCPPendingBadge />,
+        },
       ],
     },
   ]
@@ -417,6 +437,7 @@ export function Layout() {
               key={group.id}
               {...group}
               collapsed={collapsed.includes(group.id)}
+              dirtyPage={dirtyPage}
               onToggle={toggle}
             />
           ))}
@@ -425,7 +446,7 @@ export function Layout() {
       <div className="border-t-2 border-nav-active px-1 py-2">
         <NavRow
           item={{ to: '/settings', label: m.settings, icon: Settings }}
-          dot={settingsDirty}
+          dot={dirtyPage === '/settings'}
           className={navClass.replace('pl-[42px]', 'pl-4').replace('gap-3', 'gap-2')}
         />
       </div>

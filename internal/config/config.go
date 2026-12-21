@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"net"
+	"net/url"
 	"os"
 	"slices"
 	"strconv"
@@ -24,12 +25,13 @@ const PredefinedGemsSelector = "predefined-gems"
 var Defaults = map[string]string{
 	"LISTEN_ADDR": "127.0.0.1:8007", "OPEN_UI": "", "GEMINI_AUTH_STATES": "auth", "PROXY_API_KEY": "", "PROXY": "",
 	"ACCOUNT_COOLDOWN": "2m", "SESSION_TTL": "30m", "INIT_TIMEOUT": "20s", "MODEL_MAPPING": "", "HIDDEN_MODELS": "gemini-canvas,gemini-guided-learning," + PredefinedGemsSelector,
-	"GEMINI_SAVE_HISTORY": "false", "GEMINI_CONTINUE_SESSION": "false",
+	"GEMINI_SAVE_HISTORY": "false", "GEMINI_CONTINUE_SESSION": "false", "TASK_THINKING": "false",
 	"LOG_LEVEL": "info", "LOG_FORMAT": "text", "REQUEST_BODY_LOG": "false", "LOG_FILE": "true", "LOG_MAX_TOTAL_MB": "500",
 	"PER_ACCOUNT_CONCURRENCY": "1", "ROUTING_STRATEGY": "round-robin", "ADMIN_AUTH_ENABLED": "false", "ADMIN_USERNAME": "admin",
 	"ADMIN_PASSWORD": "", "API_KEY_ACCOUNTS": "", "FIRST_EVENT_HEDGE": "off", "FIRST_EVENT_HEDGE_MODELS": "gemini-4-carbon", "FIRST_EVENT_TIMEOUT": "off",
 	"NONSTREAM_KEEPALIVE": "true", "FAKE_STREAM": "false",
 	"ACCOUNT_ORDER": "", "MODEL_ACCOUNTS": "", "MAX_ACCOUNT_SWITCHES": "", "MAX_QUOTA_SWITCHES": "off", "ACCOUNT_SWITCH_INTERVAL": "off",
+	"LOCAL_MCP_ENABLED": "false", "LOCAL_MCP_DIR": "", "LOCAL_MCP_MODE": "confirm", "LOCAL_MCP_ALLOW_COMMAND": "false", "LOCAL_MCP_PUBLIC_URL": "", "LOCAL_MCP_LISTEN_ADDR": "",
 }
 
 // InvalidValue 是加载时取值无效、改用默认值的配置项，含 API key 的 API_KEY_ACCOUNTS 不记 Value
@@ -56,6 +58,8 @@ type Config struct {
 	SaveHistory  bool
 	// ContinueSession 为真时后续请求续接已登记的网页会话，为假时每个请求新建网页会话
 	ContinueSession bool
+	// TaskThinking 为真时在 /v1/models 为 -task 模型列出同模型的 Chat 思考强度，并允许在 -task 请求上显式指定这些档位
+	TaskThinking bool
 	// NonstreamKeepalive 为真时非流式请求等待结果期间每 10 秒写出一个换行
 	NonstreamKeepalive bool
 	// FakeStream 为真时流式请求收齐完整结果后再按流式输出
@@ -92,6 +96,18 @@ type Config struct {
 	MaxQuotaSwitches string
 	// AccountSwitchInterval 是同一请求内换号前的最短等待间隔：off 或正整数秒
 	AccountSwitchInterval string
+	// LocalMCPEnabled 为真时开启本机工具（进程内 MCP 服务、反向隧道与官网自定义应用自动登记）
+	LocalMCPEnabled bool
+	// LocalMCPDir 是授权本机工具访问的工作目录
+	LocalMCPDir string
+	// LocalMCPMode 是本机工具权限档：readonly、confirm 或 auto
+	LocalMCPMode string
+	// LocalMCPAllowCommand 为真时在 confirm 与 auto 档暴露 run_command 工具
+	LocalMCPAllowCommand bool
+	// LocalMCPPublicURL 为用户自备的公网 HTTPS 入口地址，非空时跳过内置 SSH 隧道
+	LocalMCPPublicURL string
+	// LocalMCPListenAddr 是本机 MCP 服务监听地址，留空时内置隧道用随机回环端口、自定义公网入口用 127.0.0.1:8018
+	LocalMCPListenAddr string
 	// Invalid 是加载时取值无效、改用默认值启动的配置项
 	Invalid []InvalidValue
 	// Locked 是由进程环境变量（env）或启动参数（flag）决定、设置页不能修改的配置项
@@ -122,6 +138,7 @@ func Load() Config {
 		AdminPassword:         os.Getenv("ADMIN_PASSWORD"),
 		AccountOrder:          SplitList(os.Getenv("ACCOUNT_ORDER")),
 		FirstEventHedgeModels: SplitList(envOrDefault("FIRST_EVENT_HEDGE_MODELS")),
+		LocalMCPDir:           strings.TrimSpace(os.Getenv("LOCAL_MCP_DIR")),
 	}
 	reject := func(key string, reason string) {
 		value := strings.TrimSpace(os.Getenv(key))
@@ -155,10 +172,14 @@ func Load() Config {
 	cfg.MaxAccountSwitches = ParseAccountSwitches(value("MAX_ACCOUNT_SWITCHES"))
 	cfg.MaxQuotaSwitches = value("MAX_QUOTA_SWITCHES")
 	cfg.AccountSwitchInterval = value("ACCOUNT_SWITCH_INTERVAL")
+	cfg.LocalMCPMode = value("LOCAL_MCP_MODE")
+	cfg.LocalMCPPublicURL = value("LOCAL_MCP_PUBLIC_URL")
+	cfg.LocalMCPListenAddr = value("LOCAL_MCP_LISTEN_ADDR")
 	for key, target := range map[string]*bool{
-		"GEMINI_SAVE_HISTORY": &cfg.SaveHistory, "GEMINI_CONTINUE_SESSION": &cfg.ContinueSession, "REQUEST_BODY_LOG": &cfg.RequestBodyLog,
+		"GEMINI_SAVE_HISTORY": &cfg.SaveHistory, "GEMINI_CONTINUE_SESSION": &cfg.ContinueSession, "TASK_THINKING": &cfg.TaskThinking, "REQUEST_BODY_LOG": &cfg.RequestBodyLog,
 		"ADMIN_AUTH_ENABLED": &cfg.AdminAuthEnabled, "LOG_FILE": &cfg.LogFile,
 		"NONSTREAM_KEEPALIVE": &cfg.NonstreamKeepalive, "FAKE_STREAM": &cfg.FakeStream,
+		"LOCAL_MCP_ENABLED": &cfg.LocalMCPEnabled, "LOCAL_MCP_ALLOW_COMMAND": &cfg.LocalMCPAllowCommand,
 	} {
 		*target, _ = strconv.ParseBool(value(key))
 	}
@@ -302,6 +323,12 @@ func Validate(key string, value string) (string, error) {
 		if _, _, err := net.SplitHostPort(value); err != nil {
 			return "", errors.New("必须是 主机:端口")
 		}
+	case "LOCAL_MCP_LISTEN_ADDR":
+		if value != "" {
+			if _, _, err := net.SplitHostPort(value); err != nil {
+				return "", errors.New("必须是 主机:端口")
+			}
+		}
 	case "OPEN_UI":
 		if value != "" {
 			parsed, err := strconv.ParseBool(value)
@@ -310,9 +337,22 @@ func Validate(key string, value string) (string, error) {
 			}
 			return strconv.FormatBool(parsed), nil
 		}
-	case "GEMINI_SAVE_HISTORY", "GEMINI_CONTINUE_SESSION", "REQUEST_BODY_LOG", "ADMIN_AUTH_ENABLED", "LOG_FILE", "NONSTREAM_KEEPALIVE", "FAKE_STREAM":
+	case "GEMINI_SAVE_HISTORY", "GEMINI_CONTINUE_SESSION", "TASK_THINKING", "REQUEST_BODY_LOG", "ADMIN_AUTH_ENABLED", "LOG_FILE", "NONSTREAM_KEEPALIVE", "FAKE_STREAM", "LOCAL_MCP_ENABLED", "LOCAL_MCP_ALLOW_COMMAND":
 		if _, err := strconv.ParseBool(value); err != nil {
 			return "", errors.New("必须是 true 或 false")
+		}
+	case "LOCAL_MCP_MODE":
+		value = strings.ToLower(value)
+		if value != "readonly" && value != "confirm" && value != "auto" {
+			return "", errors.New("取 readonly、confirm 或 auto")
+		}
+	case "LOCAL_MCP_PUBLIC_URL":
+		if value != "" {
+			parsed, err := url.Parse(value)
+			if err != nil || !strings.EqualFold(parsed.Scheme, "https") || parsed.Hostname() == "" {
+				return "", errors.New("必须是有效的 https:// 地址")
+			}
+			return strings.TrimRight(value, "/"), nil
 		}
 	case "LOG_MAX_TOTAL_MB", "PER_ACCOUNT_CONCURRENCY":
 		number, err := strconv.Atoi(value)

@@ -17,7 +17,7 @@ import { toast } from '@/components/ui/toast'
 import { Tooltip } from '@/components/ui/tooltip'
 import type { AccountsUsage } from '@/features/accounts/types'
 import { sessionKey, useSession, useStatus } from '@/features/service/queries'
-import { discardSettings, useSettingsDirty } from '@/features/settings/dirty'
+import { discardSettings, useDirtyPage } from '@/features/settings/dirty'
 import { settingsMessages } from '@/features/settings/messages'
 import { api, appURL } from '@/lib/api'
 import { isDesktop, maximisedEvent, nativeTitleBar, windowControl } from '@/lib/desktop'
@@ -150,7 +150,7 @@ export function Header({ minimal = false, onMenu }: { minimal?: boolean; onMenu?
   const m = useMessages(appMessages)
   const settingsText = useMessages(settingsMessages)
   const { language, setLanguage } = useI18n()
-  const settingsDirty = useSettingsDirty()
+  const settingsDirty = useDirtyPage() !== ''
   const [confirmLogout, setConfirmLogout] = useState(false)
   const client = useQueryClient()
   const navigate = useNavigate()

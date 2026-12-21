@@ -94,6 +94,7 @@ type RequestInfo struct {
 	Media               int       `json:"media,omitempty"`
 	Tools               int       `json:"tools,omitempty"`
 	ToolCalls           int       `json:"tool_calls,omitempty"`
+	LocalMCP            bool      `json:"local_mcp,omitempty"`
 	FinishReason        string    `json:"finish_reason,omitempty"`
 	Usage               *Usage    `json:"usage,omitempty"`
 	Error               string    `json:"error,omitempty"`
@@ -196,6 +197,16 @@ func (r *Request) SetAPIKey(id, mask string) {
 	r.mu.Lock()
 	r.info.APIKey = id
 	r.info.APIKeyMask = mask
+	r.mu.Unlock()
+}
+
+// SetLocalMCP 记录请求是否通过官网自定义应用通道挂载了本机工具
+func (r *Request) SetLocalMCP(used bool) {
+	if r = r.self(); r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.info.LocalMCP = used
 	r.mu.Unlock()
 }
 

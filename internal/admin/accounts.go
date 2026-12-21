@@ -255,7 +255,7 @@ func (h *handler) chromeProfiles(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"supported": true, "profiles": profiles})
 }
 
-// importChrome 在后台任务中逐个导入选中的本机 Chrome 账号，返回 202 与任务
+// importChrome 在后台任务中并发导入选中的本机 Chrome 账号，返回 202 与任务
 func (h *handler) importChrome(c *gin.Context) {
 	var input struct {
 		Emails []string `json:"emails"`
@@ -269,7 +269,7 @@ func (h *handler) importChrome(c *gin.Context) {
 		return
 	}
 	importAccount := h.Accounts.ChromeImporter(strings.TrimSpace(input.Proxy))
-	task := h.tasks.start(c.Request.Context(), "chrome", input.Emails, func(ctx context.Context, index int) error {
+	task := h.tasks.startConcurrent(c.Request.Context(), "chrome", input.Emails, chromeauth.MaxImportConcurrency, func(ctx context.Context, index int) error {
 		return importAccount(ctx, input.Emails[index])
 	})
 	c.JSON(http.StatusAccepted, gin.H{"task": task})
