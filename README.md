@@ -45,7 +45,7 @@
 
 - **模型目录**：服务启动时读取各账号的 Gemini Web 模型目录与官网工具，运行后以 `/v1/models` 为准；模型 ID 由官网菜单的型号名生成，官网的用途说明作为 `description`，账号收到新模型后自动公开；模型 ID 可带 `models/` 或 `google/` 前缀
 - **开放模型**：管理端“模型”页可逐个选择模型是否在 API 中开放，保存为 `HIDDEN_MODELS` 写回 `.env` 并立即生效；默认隐藏 `gemini-canvas`、`gemini-guided-learning` 与 Google 预置 Gem（`predefined-gems`），账号自建 Gem、普通模型与上游新增模型默认开放；隐藏的模型不出现在 `/v1/models`，请求时返回 403 说明已在设置中关闭
-- **模型改名**：官网给同一位置的同一模型改名后，旧 ID 继续可用并解析到改名后的模型，`/v1/models` 以 `alias_of` 写明旧 ID 的去向；同一位置换成另一个模型时，原模型的 ID 随原模型下架。改名记录保存在 `data/requests.db`，重启后仍然有效，`MODEL_MAPPING`、`MODEL_ACCOUNTS` 与 `FIRST_EVENT_HEDGE_MODELS` 中的旧 ID 同样生效
+- **模型改名**：官网改名后旧 ID 继续可用，跟随改名后的 ID 解析到官网当前的模型（不同订阅层级、改名前后才导入的账号同样适用）；新 ID 在还没读到新目录的账号上也可用；`/v1/models` 以 `alias_of` 写明另一个名字对应的 ID；同一位置名字与模型都换掉的才算下架，原 ID 不指向别的模型。改名记录保存在 `data/requests.db`，重启后仍然有效，`MODEL_MAPPING`、`MODEL_ACCOUNTS` 与 `FIRST_EVENT_HEDGE_MODELS` 中的旧 ID 同样生效
 - **订阅层级**：只有更高订阅层级才有的模型返回 403，写明所需层级与当前账号的层级
 - **目录字段**：`available_account_count` 是可用账号数，`default` 标出默认模型，`thinking_levels` 列出可选思考强度
 - **工具模型**：工具 ID 只在账号具备对应官网工具时出现，由该账号的官网默认模型执行
