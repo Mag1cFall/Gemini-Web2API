@@ -476,7 +476,7 @@ func (c *Client) stream(ctx context.Context, request GenerateRequest, emit func(
 	request.Gem = model.Gem
 	request.tools = bootstrap.Catalog.toolSelectionWith(request.Feature, request.AspectRatio, request.FormatOption, request.ImageCount)
 	request.personalIntelligence = bootstrap.Catalog.personalIntelligence
-	temporaryChat := c.TemporaryChats() && !request.Feature.SavedChatOnly() && request.FormatOption == 0 && !request.ClientTools
+	temporaryChat := c.TemporaryChats() && request.allowsTemporaryChat(model)
 	if request.Conversation.Snapshot().Saved {
 		temporaryChat = false
 	}
@@ -687,10 +687,16 @@ func (c *Client) stream(ctx context.Context, request GenerateRequest, emit func(
 	next.Turns++
 	next.Saved = !temporaryChat
 	decodeState := NewConversationStateFrom(next)
+	decoder := NewFrameDecoder()
 	if request.OnSession != nil {
 		defer func() {
-			if snapshot := decodeState.Snapshot(); snapshot.CID != "" {
+			snapshot := decodeState.Snapshot()
+			if decoder.lost.CID != "" {
+				snapshot = decoder.lost
+			}
+			if snapshot.CID != "" {
 				snapshot.ModelMode = model.Mode
+				snapshot.ThinkingLevel = request.ThinkingLevel
 				request.OnSession(snapshot)
 			}
 		}()
@@ -722,7 +728,6 @@ func (c *Client) stream(ctx context.Context, request GenerateRequest, emit func(
 	if request.Feature == FeatureVideo && request.FormatOption == 0 {
 		pollProgress = videoPollRefusal
 	}
-	decoder := NewFrameDecoder()
 	decoder.heartbeat = trace.UpstreamHeartbeat
 	decoder.awaitIncomplete = request.researchPlan != nil
 	prevRID := next.RID

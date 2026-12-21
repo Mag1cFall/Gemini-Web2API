@@ -51,7 +51,7 @@
 - **工具模型**：工具 ID 只在账号具备对应官网工具时出现，由该账号的官网默认模型执行
 - **图片**：图片 ID 用于对话生图和 `/v1/images/*`（`n` 支持 1 至 10 张），`size` 与 `imageConfig.aspectRatio` 支持 1:1、9:16、3:4、4:3、16:9、2:3、21:9、1:8、8:1（`gemini-gif` 与 `gemini-video-gif` 动图对齐到官网 16:9 或 9:16）
 - **视频**：视频 ID 的 `imageConfig.aspectRatio` 支持横向 16:9 与竖向 9:16
-- **会话历史**：Task、Deep Research、GIF 动图、音乐与视频请求使用普通会话；`GEMINI_SAVE_HISTORY=false`（默认）时，这些请求新建的会话在生成结束超过一分钟且没有续接后或服务停止时自动从账号历史中删除（Task 会话同时删除关联任务记录）
+- **会话历史**：Task、Deep Research、GIF 动图、音乐与视频请求，以及模型有思考档位时思考强度为中或高的请求使用普通会话；`GEMINI_SAVE_HISTORY=false`（默认）时，这些请求新建的会话在生成结束超过一分钟、没有进行中的请求且续接已过期（`GEMINI_CONTINUE_SESSION=true` 时按 `SESSION_TTL`）后自动从账号历史中删除，服务停止时全部删除、重启后不能续接（Task 会话同时删除关联任务记录）
 - **Deep Research**：研究计划与进度作为思考内容返回，报告作为正文返回，报告中的引用以各协议的引用字段给出网页来源；一次通常需要十几分钟，客户端请求超时要设得更长；`/v1beta/interactions` 中的 `deep-research*` 代理映射到 `gemini-deep-research`（网页端没有独立的 Deep Research Max 档位）
 - **配额**：上下文窗口、模型权限和配额由账号的套餐与地区决定，账号用量在管理端账号页查看
 - **token usage**：文本输入、可见输出和思考摘要按 Gemini tokenizer 计算；计数接口中的图片、音频、视频与 PDF 按 Gemini API 计数规则估算
@@ -177,7 +177,7 @@ Cookie 来自登录了多个 Google 账号的浏览器时，用 `--authuser` 指
 程序启动时自动读取当前目录的 `.env`，setup 与日常服务使用同一个 `PROXY`。默认配置可以直接使用；需要调整时参照仓库中的 [`.env.example`](.env.example) 编写 `.env`。
 
 ```dotenv
-# 默认使用 Gemini Temporary Chat，不写入官网历史记录
+# 默认使用 Gemini Temporary Chat，必须使用普通会话的请求结束后从官网历史删除
 GEMINI_SAVE_HISTORY=false
 
 # 本地 2API 访问密钥，多个 key 用逗号分隔

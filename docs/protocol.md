@@ -1000,7 +1000,7 @@ sec-fetch-dest, sec-fetch-storage-access, referer, accept-encoding, accept-langu
 
 会话的选择与续接：
 
-- **Temporary Chat 与普通会话**：`GEMINI_SAVE_HISTORY=false` 时使用 Temporary Chat。登录账号带客户端工具定义或使用 Task、Deep Research、视频、音乐与 GIF 模型的请求使用普通会话，续接这些普通会话的请求即使不带工具定义或换用普通模型也使用普通会话；这些普通会话不写入账本库的会话表，生成结束后从账号历史删除，见 [Task](#task) 的“不保存历史时的清理”
+- **Temporary Chat 与普通会话**：`GEMINI_SAVE_HISTORY=false` 时使用 Temporary Chat。登录账号带客户端工具定义、使用 Task、Deep Research、视频、音乐与 GIF 模型，或以有思考档位的模型请求中、高思考强度的请求使用普通会话，续接这些普通会话的请求即使不带工具定义或换用普通模型也使用普通会话；这些普通会话不写入账本库的会话表，生成结束后从账号历史删除，见 [Task](#task) 的“不保存历史时的清理”
 - **显式 session**：`GEMINI_CONTINUE_SESSION=true` 时，显式网页 session 保存三元组与续接令牌并固定到产生它的账号
 - **按历史续接的会话键**：`GEMINI_CONTINUE_SESSION=true` 时，不带 session 的 Chat、Anthropic Messages、Responses 与 Gemini `generateContent`、`streamGenerateContent` 请求以 system（Gemini 为 `systemInstruction`）、提示词中发送的函数定义（`tool_choice` 为 `none` 时不发送）、响应 JSON Schema 与最后一个 assistant 轮（Gemini 为 model 轮）及之前的消息计算会话键。该键由本服务上一轮回答登记且所属账号有空闲请求槽时续接该网页 session，只发送最后一个 assistant 轮之后的消息，续接失败时新建会话发送完整历史；其余无 session 请求相互独立
 - **登记的键**：在生成媒体下载内联后，按回答正文、渲染后的正文、带来源链接的正文、Gemini 结构化内容段（`inlineData`、`executableCode`、`codeExecutionResult`，含流式正文在前的顺序）与 Responses `image_generation_call` 回传形态各算一次并去重；工具调用参数按键排序，工具调用 ID、思考块与 `cache_control` 不参与
@@ -1347,11 +1347,11 @@ Task 写 featureMode `40` 与 `inner[83]=1`，没有 `inner[54]`、`inner[55]`�
 - **`MUAZcd`**：打开未读 Task 或点击 “Mark as read” 时发出，清除蓝点并写入 `goal[16]`
 - **定时任务**：`/scheduled` 汇总展示 Remy Schedule（槽 24 为 `1`）与旧版 Scheduled Action（槽 24 为 `2`）；删除会话只移除该会话关联的旧版 Scheduled Action，其他定时任务保持原样
 
-**不保存历史时的清理：** `GEMINI_SAVE_HISTORY=false` 时，登录账号的下列普通会话登记为待删除的临时会话：使用 Task、Deep Research、视频、音乐与 GIF 模型的会话（无论是否带客户端工具）、带客户端工具定义的会话，以及续接这些会话的轮次。上游已分配 `CID` 的尝试都会登记，包括模型元数据到达前取消或失败的尝试；这些会话不写入账本库的会话表。
+**不保存历史时的清理：** `GEMINI_SAVE_HISTORY=false` 时，登录账号的下列普通会话登记为待删除的临时会话：使用 Task、Deep Research、视频、音乐与 GIF 模型的会话（无论是否带客户端工具）、带客户端工具定义的会话、以有思考档位的模型请求中、高思考强度的会话（包括从 Temporary Chat 续接时换成普通会话的同一会话），以及续接这些会话的轮次。续接失效、上游在新会话中作答时，登记上游新分配的会话。上游已分配 `CID` 的尝试都会登记，包括模型元数据到达前取消或失败的尝试；这些会话不写入账本库的会话表。
 
 1. **时机**：每分钟检查一次，会话没有未过期的续接键指向它且生成结束超过一分钟时删除；服务停止时删除全部待删除会话；管理端预热选中 Task 模型时在预热结束后立即删除
 2. **流程**：与官网侧栏删除一致，先发 `GzXR5e`（`["c_CID"]`），成功后发 `qWymEb`（`["c_CID",[1,null,0,1]]`）；`qWymEb` 返回非空任务列表时对每项 `taskId` 逐条发 `Q4Gw3c`（`[null,["TASK_ID"]]`），跳过占位 ID `agency-placeholder-task-id` 与重复项
-3. **扩展头**：带会话所用模型的 mode、变体键与思考强度，没有指定强度时取模型的第一档
+3. **扩展头**：带会话所用模型的 mode、变体键与最后一轮实际发送的思考强度
 4. **失败**：`GzXR5e` 失败时记警告，会话留在账号历史中；`qWymEb` 或单条 `Q4Gw3c` 失败只记警告，会话的删除结果保持
 
 `GEMINI_SAVE_HISTORY=true` 时不做清理，与官网相同地留存会话与任务记录。

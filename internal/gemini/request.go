@@ -38,6 +38,16 @@ func (l ThinkingLevel) String() string {
 	}
 }
 
+// SavedChatOnly 报告该思考强度是否在普通会话中发送，中、高思考强度在官网临时对话中不展开思考
+func (l ThinkingLevel) SavedChatOnly() bool {
+	return l == ThinkingMedium || l == ThinkingHigh
+}
+
+// allowsTemporaryChat 报告请求能否以 model 在临时对话中发送：功能、输出格式与客户端工具都不要求普通会话，model 有思考档位时本轮思考强度也不是中、高
+func (r GenerateRequest) allowsTemporaryChat(model Model) bool {
+	return !r.Feature.SavedChatOnly() && !(len(model.ThinkingLevels) > 0 && r.ThinkingLevel.SavedChatOnly()) && r.FormatOption == 0 && !r.ClientTools
+}
+
 // Feature 表示网页输入框工具菜单选中的功能，取值为官网 featureMode 编号
 type Feature int
 
@@ -91,6 +101,6 @@ type GenerateRequest struct {
 	Branch bool
 	// ClientTools 表示请求带客户端执行的工具，这类请求不使用 Temporary Chat
 	ClientTools bool
-	// OnSession 在本次尝试退出时回调，报告最终可见的会话快照，不是新建会话通知
+	// OnSession 在本次尝试退出时回调，报告最终可见的会话快照，续接失效时报告上游新分配的会话，不是新建会话通知
 	OnSession func(ConversationSnapshot)
 }
