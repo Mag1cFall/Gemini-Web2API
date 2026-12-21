@@ -51,7 +51,7 @@ Convert Google Gemini Web into OpenAI, Claude, and Gemini compatible APIs.
 - **Tool models**: tool IDs appear only for accounts that have the corresponding official tool and run on that account's official default model
 - **Images**: the image IDs work with conversational image requests and `/v1/images/*` (`n` up to 10); `size` and `imageConfig.aspectRatio` support 1:1, 9:16, 3:4, 4:3, 16:9, 2:3, 21:9, 1:8, and 8:1 (`gemini-gif` and `gemini-video-gif` snap to 16:9 or 9:16)
 - **Video**: for video IDs, `imageConfig.aspectRatio` supports landscape 16:9 and portrait 9:16
-- **Chat history**: Task, Deep Research, animated GIF, music, and video requests use saved chats; with `GEMINI_SAVE_HISTORY=false` (the default), newly created chats from these requests are deleted from the account history once generation has ended for over a minute without a follow-up, or when the service stops (Task chats are deleted together with their task records)
+- **Chat history**: Task, Deep Research, animated GIF, music, and video requests, as well as requests with medium or high thinking on models that offer thinking levels, use saved chats; with `GEMINI_SAVE_HISTORY=false` (the default), newly created chats from these requests are deleted from the account history once generation has ended for over a minute, no request is running in them and their continuation has expired (after `SESSION_TTL` with `GEMINI_CONTINUE_SESSION=true`); all of them are deleted when the service stops and cannot be continued after a restart (Task chats are deleted together with their task records)
 - **Deep Research**: the research plan and progress are returned as reasoning and the report as text, with the report's citations returned as web sources in each protocol's citation fields; a run usually takes over ten minutes, so set the client request timeout longer than that; `deep-research*` agents in `/v1beta/interactions` map to `gemini-deep-research` (the web interface has no separate Deep Research Max tier)
 - **Quotas**: context windows, model access, and quotas depend on the account's plan and region; account usage is shown on the admin Accounts page
 - **Token usage**: text input, visible output, and reasoning summaries are counted with a local Gemini tokenizer; the token counting endpoints estimate images, audio, video, and PDFs with the Gemini API counting rules
@@ -177,7 +177,7 @@ When the service runs on a server without Chrome, generate a pairing token on th
 The executable automatically reads `.env` from the current directory. Setup and the daily service share the same `PROXY`. Write `.env` from the repository's [`.env.example`](.env.example) only when configuration needs to change.
 
 ```dotenv
-# Use Gemini Temporary Chat without writing website history
+# Use Gemini Temporary Chat; requests that need a saved chat are deleted from website history after they finish
 GEMINI_SAVE_HISTORY=false
 
 # Local 2API access keys, comma-separated

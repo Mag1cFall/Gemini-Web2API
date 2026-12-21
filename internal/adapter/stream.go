@@ -746,6 +746,7 @@ func runGenerationWithClient(
 	branch := false
 	contextTokens := 0
 	existingCID := ""
+	existingSaved := false
 	if sessionKey != "" {
 		var boundAccountID string
 		var ok bool
@@ -760,7 +761,7 @@ func runGenerationWithClient(
 		} else {
 			continuation = true
 			snapshot := conversation.Snapshot()
-			existingCID = snapshot.CID
+			existingCID, existingSaved = snapshot.CID, snapshot.Saved
 			branch = !conversations.isLatest(snapshot)
 		}
 		if boundAccountID != accountID {
@@ -883,25 +884,17 @@ func runGenerationWithClient(
 	if len(createdSessions) == 0 && accumulator.Session.CID != "" {
 		createdSessions = append(createdSessions, accumulator.Session)
 	}
-	effectiveLevel := model.EffectiveThinkingLevel(thinkingLevel)
-	savedOnly := model.Feature.SavedChatOnly() || feature.SavedChatOnly() || model.FormatOption != 0 || effectiveLevel.SavedChatOnly()
-	deleteLevel := effectiveLevel
-	if deleteLevel == 0 && len(model.ThinkingLevels) > 0 {
-		deleteLevel = model.ThinkingLevels[0]
-	}
 	for _, snapshot := range createdSessions {
 		if snapshot.CID == "" {
 			continue
 		}
-		if !conversations.isTemporary(snapshot.CID) {
-			if snapshot.CID == existingCID || !client.TemporaryChats() || len(bridge.Definitions) == 0 && !savedOnly {
-				continue
-			}
+		if !conversations.isTemporary(snapshot.CID) && (!client.TemporaryChats() || !snapshot.Saved || snapshot.CID == existingCID && existingSaved) {
+			continue
 		}
 		if snapshot.ModelMode == 0 {
 			snapshot.ModelMode = model.Mode
 		}
-		conversations.markTemporaryChat(snapshot, accountID, model.Variant, deleteLevel)
+		conversations.markTemporaryChat(snapshot, accountID, model.Variant, snapshot.ThinkingLevel)
 	}
 	if (cutter != nil && cutter.matched != "" || limit != nil && limit.hit) && errors.Is(err, context.Canceled) && ctx.Err() == nil {
 		err = nil

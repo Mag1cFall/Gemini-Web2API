@@ -37,10 +37,12 @@ type FrameDecoder struct {
 	imageProgress   Phase
 	media           map[string]struct{}
 	lastSession     ConversationSnapshot
-	metadata        EventMetadataData
-	sawComplete     bool
-	sawError        bool
-	sawEnd          bool
+	// lost 是续接失效时上游新分配的会话
+	lost        ConversationSnapshot
+	metadata    EventMetadataData
+	sawComplete bool
+	sawError    bool
+	sawEnd      bool
 	// background 表示生成流以后台生成记录或运行中的 Task 状态结束，成品由 hNvQHb 读取
 	background bool
 	// videoBackground 表示生成流已收到 video_generation 后台进度，即使主候选伴随拒答文字先标完成，未收到媒体前仍需进入 hNvQHb 轮询
@@ -236,6 +238,7 @@ func (d *FrameDecoder) reset() {
 	d.imageProgress = PhaseUnknown
 	d.media = make(map[string]struct{})
 	d.lastSession = ConversationSnapshot{}
+	d.lost = ConversationSnapshot{}
 	d.metadata = EventMetadataData{}
 	d.sawComplete = false
 	d.sawError = false
@@ -252,6 +255,7 @@ func conversationLostError(message string) *ProtocolError {
 func (d *FrameDecoder) decodePayload(payload []any, state *ConversationState, emit func(Event) error) error {
 	session := d.sessionFromPayload(payload, state.Snapshot())
 	if d.continuedCID != "" && session.CID != d.continuedCID {
+		d.lost = session
 		return conversationLostError(fmt.Sprintf("续接的网页会话 %s 已在 Gemini Web 中失效，上游在新会话 %s 中作答", d.continuedCID, session.CID))
 	}
 	if session != d.lastSession {

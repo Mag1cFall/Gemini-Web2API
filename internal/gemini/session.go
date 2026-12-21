@@ -13,6 +13,8 @@ type ConversationSnapshot struct {
 	Turns     int
 	// Saved 表示会话不是 Temporary Chat，续接时同样不使用 Temporary Chat
 	Saved bool
+	// ThinkingLevel 是本轮实际发送的思考强度，只在 GenerateRequest.OnSession 的快照中给出
+	ThinkingLevel ThinkingLevel
 }
 
 // ConversationState 保存线程安全的网页会话状态
