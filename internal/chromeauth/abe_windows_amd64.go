@@ -58,8 +58,8 @@ var (
 //go:embed native/abe_helper_amd64.bin
 var abeHelperDLL []byte
 
-// retrieveV20Key 读取 Chrome App-Bound v20 主密钥
-func retrieveV20Key(chromeRoot string) ([]byte, error) {
+// retrieveTokenKey 读取 Chrome App-Bound v20 主密钥
+func retrieveTokenKey(chromeRoot string) ([]byte, error) {
 	encrypted, err := readAppBoundCiphertext(chromeRoot)
 	if err != nil {
 		return nil, err

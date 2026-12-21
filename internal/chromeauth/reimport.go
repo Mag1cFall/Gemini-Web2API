@@ -43,11 +43,11 @@ func FindChromeMaterial(gaiaID string, profile string) (ChromeMaterial, error) {
 
 // Decrypt 以 Chrome App-Bound 主密钥解密 refresh token，返回可保存的续签材料
 func (m ChromeMaterial) Decrypt() (auth.OAuthMaterial, error) {
-	masterKey, err := retrieveV20Key(m.chromeRoot)
+	masterKey, err := retrieveTokenKey(m.chromeRoot)
 	if err != nil {
 		return auth.OAuthMaterial{}, err
 	}
-	token, err := decryptV20Token(masterKey, m.Encrypted)
+	token, err := decryptToken(masterKey, m.Encrypted)
 	if err != nil {
 		return auth.OAuthMaterial{}, err
 	}

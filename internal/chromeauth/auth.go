@@ -105,7 +105,7 @@ func OpenChrome(chromeRoot string) (*Chrome, error) {
 	}
 	return &Chrome{
 		root: chromeRoot, accounts: accounts,
-		masterKey: sync.OnceValues(func() ([]byte, error) { return retrieveV20Key(chromeRoot) }),
+		masterKey: sync.OnceValues(func() ([]byte, error) { return retrieveTokenKey(chromeRoot) }),
 	}, nil
 }
 
@@ -364,6 +364,20 @@ func ValidateProxy(value string) (string, error) {
 	}
 }
 
+func decryptToken(masterKey []byte, encrypted []byte) (string, error) {
+	if len(encrypted) < 3 {
+		return "", fmt.Errorf("refresh token 密文格式无效")
+	}
+	switch string(encrypted[:3]) {
+	case "v20":
+		return decryptV20Token(masterKey, encrypted)
+	case "v10":
+		return decryptV10Token(masterKey, encrypted)
+	default:
+		return "", fmt.Errorf("refresh token 密文版本不支持: %q", string(encrypted[:3]))
+	}
+}
+
 func decryptV20Token(masterKey []byte, encrypted []byte) (string, error) {
 	if len(encrypted) < 3+12+16 || string(encrypted[:3]) != "v20" {
 		return "", fmt.Errorf("refresh token 密文版本不是 v20")
@@ -383,6 +397,44 @@ func decryptV20Token(masterKey []byte, encrypted []byte) (string, error) {
 	return string(plaintext), nil
 }
 
+func decryptV10Token(masterKey []byte, encrypted []byte) (string, error) {
+	if len(encrypted) < 3+aes.BlockSize || string(encrypted[:3]) != "v10" {
+		return "", fmt.Errorf("refresh token 密文版本不是 v10")
+	}
+	ciphertext := encrypted[3:]
+	if len(ciphertext)%aes.BlockSize != 0 {
+		return "", fmt.Errorf("refresh token 密文长度无效")
+	}
+	block, err := aes.NewCipher(masterKey)
+	if err != nil {
+		return "", fmt.Errorf("创建 AES 解密器: %w", err)
+	}
+	iv := []byte("                ") // 16 ASCII spaces (Chromium OSCrypt macOS IV)
+	plaintext := make([]byte, len(ciphertext))
+	cipher.NewCBCDecrypter(block, iv).CryptBlocks(plaintext, ciphertext)
+	unpadded, err := pkcs7Unpad(plaintext, aes.BlockSize)
+	if err != nil {
+		return "", fmt.Errorf("refresh token 解密失败: %w", err)
+	}
+	return string(unpadded), nil
+}
+
+func pkcs7Unpad(data []byte, blockSize int) ([]byte, error) {
+	if len(data) == 0 || len(data)%blockSize != 0 {
+		return nil, fmt.Errorf("填充长度无效")
+	}
+	pad := int(data[len(data)-1])
+	if pad == 0 || pad > blockSize || pad > len(data) {
+		return nil, fmt.Errorf("填充字节无效")
+	}
+	for _, b := range data[len(data)-pad:] {
+		if int(b) != pad {
+			return nil, fmt.Errorf("填充校验失败")
+		}
+	}
+	return data[:len(data)-pad], nil
+}
+
 // importAccount 为一个账号签发 Cookie 并组成待验证的认证状态
 func (c *Chrome) importAccount(ctx context.Context, account Account, options ImportOptions) (pendingImport, error) {
 	id := AccountID(account.Email)
@@ -397,7 +449,7 @@ func (c *Chrome) importAccount(ctx context.Context, account Account, options Imp
 	if err != nil {
 		return pendingImport{}, err
 	}
-	token, err := decryptV20Token(masterKey, account.token.encryptedToken)
+	token, err := decryptToken(masterKey, account.token.encryptedToken)
 	if err != nil {
 		return pendingImport{}, err
 	}
