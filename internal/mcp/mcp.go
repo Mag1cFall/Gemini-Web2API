@@ -2,43 +2,21 @@
 package mcp
 
 import (
-	"bytes"
 	"encoding/json"
-	"io"
 	"net/http"
 	"slices"
 
 	"github.com/Mag1cFall/Gemini-Web2API/internal/balancer"
+	"github.com/Mag1cFall/Gemini-Web2API/internal/jsonrpc"
 	"github.com/gin-gonic/gin"
 )
 
 // protocolVersions 是支持的 MCP 协议版本，第一个为最新版本
 var protocolVersions = []string{"2025-06-18", "2025-03-26", "2024-11-05"}
 
-// bodyLimit 是一次 JSON-RPC 请求正文的最大字节数
-const bodyLimit = 64 << 20
-
-// request 是 JSON-RPC 2.0 请求或通知
-type request struct {
-	JSONRPC string          `json:"jsonrpc"`
-	ID      json.RawMessage `json:"id,omitempty"`
-	Method  string          `json:"method"`
-	Params  json.RawMessage `json:"params,omitempty"`
-}
-
-// response 是 JSON-RPC 2.0 响应
-type response struct {
-	JSONRPC string          `json:"jsonrpc"`
-	ID      json.RawMessage `json:"id"`
-	Result  any             `json:"result,omitempty"`
-	Error   *rpcError       `json:"error,omitempty"`
-}
-
-// rpcError 是 JSON-RPC 错误对象
-type rpcError struct {
-	Code    int    `json:"code"`
-	Message string `json:"message"`
-}
+type request = jsonrpc.Request
+type response = jsonrpc.Response
+type rpcError = jsonrpc.Error
 
 // server 处理 MCP 请求，工具经 api 调用本服务的公开 API
 type server struct {
@@ -56,21 +34,15 @@ func Handler(api http.Handler, pool *balancer.AccountPool, version string) gin.H
 			c.Status(http.StatusMethodNotAllowed)
 			return
 		}
-		body, err := io.ReadAll(io.LimitReader(c.Request.Body, bodyLimit))
-		if err != nil {
-			c.JSON(http.StatusBadRequest, response{JSONRPC: "2.0", Error: &rpcError{Code: -32700, Message: err.Error()}})
+		messages, isBatch, decErr := jsonrpc.DecodeBody(c.Request.Body)
+		if decErr != nil {
+			c.JSON(http.StatusBadRequest, response{JSONRPC: "2.0", Error: decErr})
 			return
 		}
-		body = bytes.TrimSpace(body)
-		if len(body) > 0 && body[0] == '[' {
-			var batch []request
-			if err := json.Unmarshal(body, &batch); err != nil || len(batch) == 0 {
-				c.JSON(http.StatusBadRequest, response{JSONRPC: "2.0", Error: &rpcError{Code: -32700, Message: "invalid JSON-RPC batch"}})
-				return
-			}
+		if isBatch {
 			var replies []response
-			for index := range batch {
-				if reply := s.dispatch(c, &batch[index]); reply != nil {
+			for index := range messages {
+				if reply := s.dispatch(c, &messages[index]); reply != nil {
 					replies = append(replies, *reply)
 				}
 			}
@@ -81,11 +53,7 @@ func Handler(api http.Handler, pool *balancer.AccountPool, version string) gin.H
 			c.JSON(http.StatusOK, replies)
 			return
 		}
-		var message request
-		if err := json.Unmarshal(body, &message); err != nil {
-			c.JSON(http.StatusBadRequest, response{JSONRPC: "2.0", Error: &rpcError{Code: -32700, Message: "invalid JSON-RPC message"}})
-			return
-		}
+		message := messages[0]
 		if s.streamResearch(c, &message) {
 			return
 		}
@@ -100,7 +68,7 @@ func Handler(api http.Handler, pool *balancer.AccountPool, version string) gin.H
 
 // dispatch 处理一条消息，通知与客户端发来的响应返回 nil
 func (s *server) dispatch(c *gin.Context, message *request) *response {
-	if len(message.ID) == 0 || message.Method == "" {
+	if message.IsNotification() {
 		return nil
 	}
 	reply := &response{JSONRPC: "2.0", ID: message.ID}

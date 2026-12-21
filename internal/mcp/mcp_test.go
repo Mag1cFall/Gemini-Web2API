@@ -133,3 +133,18 @@ func TestMCPToolsList(t *testing.T) {
 		t.Fatalf("工具 = %v", names)
 	}
 }
+
+func TestMCPRejectsLocalModelWithThinkingSuffix(t *testing.T) {
+	s := &server{pool: balancer.NewAccountPool(time.Minute, time.Minute)}
+	for _, model := range []string{
+		"gemini-helium-local",
+		"gemini-helium-local(high)",
+		"gemini-helium-local@think=high",
+		"gemini-helium-local(2048)",
+	} {
+		raw, _ := json.Marshal(model)
+		if _, err := s.model(arguments{"model": raw}, 0); err == nil {
+			t.Fatalf("expected local model %q to be rejected by built-in MCP tool", model)
+		}
+	}
+}

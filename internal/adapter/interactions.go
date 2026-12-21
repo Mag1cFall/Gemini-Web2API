@@ -168,12 +168,13 @@ func InteractionsHandler(pool *balancer.AccountPool, store *requestdb.Store) gin
 			writeGeminiError(c, upstreamStatus(err), geminiUpstreamStatus(err), err.Error())
 			return
 		}
-		thinkingLevel, includeThoughts, err := geminiRequestThinkingSettings(generate)
+		thinkingLevel, includeThoughts, thinkingExplicit, err := geminiRequestThinkingSettings(generate)
 		if err != nil {
 			writeGeminiError(c, http.StatusBadRequest, "INVALID_ARGUMENT", err.Error())
 			return
 		}
 		thinkingLevel, includeThoughts = suffix.apply(thinkingLevel, includeThoughts)
+		thinkingExplicit = thinkingExplicit || suffix.level != 0
 		bridge, bridgeFields, err := geminiToolBridge(generate)
 		if err != nil {
 			writeGeminiError(c, http.StatusBadRequest, "INVALID_ARGUMENT", err.Error())
@@ -186,7 +187,7 @@ func InteractionsHandler(pool *balancer.AccountPool, store *requestdb.Store) gin
 		run := interactionRun{
 			id: fmt.Sprintf("%s%d", interactionIDPrefix, time.Now().UnixNano()), created: time.Now().UTC().Format(time.RFC3339),
 			request: request, model: model, input: input, generate: generate, bridge: bridge, thinkingLevel: thinkingLevel,
-			includeThoughts: includeThoughts, cache: cache, policy: sessionCreate,
+			thinkingExplicit: thinkingExplicit, includeThoughts: includeThoughts, cache: cache, policy: sessionCreate,
 		}
 		if request.PreviousID != "" {
 			run.sessionKey, run.policy = conversationKey(request.PreviousID, "", ""), sessionRebuild
@@ -229,26 +230,27 @@ func interactionModel(request interactionRequest) string {
 
 // interactionRun 是一次交互生成共用的参数
 type interactionRun struct {
-	id              string
-	created         string
-	request         interactionRequest
-	model           string
-	input           []json.RawMessage
-	generate        GeminiGenerateContentRequest
-	bridge          ToolBridge
-	thinkingLevel   gemini.ThinkingLevel
-	includeThoughts bool
-	cache           *geminiCache
-	sessionKey      string
-	policy          sessionPolicy
-	system          string
-	turns           []historyTurn
+	id               string
+	created          string
+	request          interactionRequest
+	model            string
+	input            []json.RawMessage
+	generate         GeminiGenerateContentRequest
+	bridge           ToolBridge
+	thinkingLevel    gemini.ThinkingLevel
+	thinkingExplicit bool
+	includeThoughts  bool
+	cache            *geminiCache
+	sessionKey       string
+	policy           sessionPolicy
+	system           string
+	turns            []historyTurn
 }
 
 // execute 运行生成并返回带步骤、状态与用量的交互对象与生成结果的 Gemini 响应，onEvent 与 projection 非空时实时投影输出
 func (run interactionRun) execute(c *gin.Context, ctx context.Context, pool *balancer.AccountPool, onEvent func(gemini.Event) error, projection *streamProjection) (gin.H, gin.H, error) {
 	result, accountID, err := runGeneration(
-		ctx, pool, run.sessionKey, run.policy, run.model, run.id, generationMedia{aspectRatio: run.bridge.AspectRatio}, run.thinkingLevel, run.bridge,
+		ctx, pool, run.sessionKey, run.policy, run.model, run.id, generationMedia{aspectRatio: run.bridge.AspectRatio, thinkingExplicit: run.thinkingExplicit}, run.thinkingLevel, run.bridge,
 		func(client *gemini.Client, continuation bool) (string, []gemini.FileData, error) {
 			return buildGeminiPrompt(c, client, run.generate, continuation, run.bridge.declared(continuation && isHistoryKey(run.sessionKey)))
 		}, onEvent, projection,
@@ -268,7 +270,7 @@ func (run interactionRun) execute(c *gin.Context, ctx context.Context, pool *bal
 		rememberHistory(pool, result, run.system, run.bridge, run.turns, projection)
 	}
 	object := run.object(interactionStatus(response), result.Accumulator.Usage)
-	object["steps"] = interactionSteps(geminiResponseParts(response), result.Accumulator.Primary().Citations, run.id)
+	object["steps"] = insertInteractionMCPSteps(interactionSteps(geminiResponseParts(response), result.Accumulator.Primary().Citations, run.id), result.MCPCalls)
 	return object, response, nil
 }
 
@@ -776,6 +778,52 @@ func interactionSteps(parts []gin.H, citations []gemini.Citation, id string) []g
 		thought["signature"] = signature
 	}
 	return steps
+}
+
+// interactionMCPCallSteps 把本机 MCP 调用转换为 Interactions 的 mcp_server_tool_call 与 mcp_server_tool_result 步骤
+func interactionMCPCallSteps(calls []gemini.MCPToolCall) []gin.H {
+	steps := make([]gin.H, 0, len(calls)*2)
+	for _, call := range calls {
+		args := map[string]any{}
+		if strings.TrimSpace(call.Arguments) != "" {
+			_ = json.Unmarshal([]byte(call.Arguments), &args)
+		}
+		steps = append(steps,
+			gin.H{
+				"type":        "mcp_server_tool_call",
+				"id":          call.ID,
+				"server_name": call.ServerLabel,
+				"name":        call.Name,
+				"arguments":   args,
+			},
+			gin.H{
+				"type":        "mcp_server_tool_result",
+				"call_id":     call.ID,
+				"server_name": call.ServerLabel,
+				"name":        call.Name,
+				"result":      call.Output,
+				"is_error":    call.IsError,
+			},
+		)
+	}
+	return steps
+}
+
+// insertInteractionMCPSteps 把 MCP 步骤插在思考步骤之后、model_output 步骤之前
+func insertInteractionMCPSteps(steps []gin.H, calls []gemini.MCPToolCall) []gin.H {
+	if len(calls) == 0 {
+		return steps
+	}
+	mcpSteps := interactionMCPCallSteps(calls)
+	pos := 0
+	for pos < len(steps) && steps[pos]["type"] == "thought" {
+		pos++
+	}
+	out := make([]gin.H, 0, len(steps)+len(mcpSteps))
+	out = append(out, steps[:pos]...)
+	out = append(out, mcpSteps...)
+	out = append(out, steps[pos:]...)
+	return out
 }
 
 // interactionContentBlock 把正文与内联媒体内容段转为内容块，其他内容段返回 nil

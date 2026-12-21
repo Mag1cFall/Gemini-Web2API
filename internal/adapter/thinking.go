@@ -64,22 +64,22 @@ func reasoningRawOptions(raw json.RawMessage) (reasoningOptions, error) {
 	return reasoningOptions{Effort: effort}, nil
 }
 
-// openAIChatThinkingSettings 读取 Chat Completions 思考强度和摘要策略
-func openAIChatThinkingSettings(request ChatRequest) (gemini.ThinkingLevel, bool, error) {
+// openAIChatThinkingSettings 读取 Chat Completions 思考强度、摘要策略与是否显式指定了思考强度
+func openAIChatThinkingSettings(request ChatRequest) (gemini.ThinkingLevel, bool, bool, error) {
 	options, err := reasoningRawOptions(request.Reasoning)
 	if err != nil {
-		return gemini.ThinkingLow, false, err
+		return gemini.ThinkingLow, false, false, err
 	}
 	effort := request.ReasoningEffort
-	if effort == "" {
+	if strings.TrimSpace(effort) == "" {
 		effort = options.Effort
 	}
 	mode, err := reasoningEffortLevel(effort)
 	if err != nil {
-		return gemini.ThinkingLow, false, err
+		return gemini.ThinkingLow, false, false, err
 	}
 	includeThoughts := !strings.EqualFold(strings.TrimSpace(effort), "none")
-	specified, requested := effort != "", false
+	specified, requested := strings.TrimSpace(effort) != "", false
 	if request.IncludeReasoning != nil {
 		includeThoughts, requested = *request.IncludeReasoning, *request.IncludeReasoning
 	}
@@ -89,17 +89,19 @@ func openAIChatThinkingSettings(request ChatRequest) (gemini.ThinkingLevel, bool
 		includeThoughts = false
 	case "auto", "concise", "detailed":
 	default:
-		return gemini.ThinkingLow, false, fmt.Errorf("不支持的 reasoning.summary %q", options.Summary)
+		return gemini.ThinkingLow, false, false, fmt.Errorf("不支持的 reasoning.summary %q", options.Summary)
 	}
 	if thinking := request.ExtraBody.Google.ThinkingConfig; thinking != nil {
 		if thinking.ThinkingLevel != "" && thinking.ThinkingBudget != nil {
-			return gemini.ThinkingLow, false, fmt.Errorf("thinking_level 与 thinking_budget 不能同时使用")
+			return gemini.ThinkingLow, false, false, fmt.Errorf("thinking_level 与 thinking_budget 不能同时使用")
 		}
 		if thinking.ThinkingLevel != "" {
 			if mode, err = reasoningEffortLevel(thinking.ThinkingLevel); err != nil {
-				return gemini.ThinkingLow, false, err
+				return gemini.ThinkingLow, false, false, err
 			}
-			specified = true
+			if strings.TrimSpace(thinking.ThinkingLevel) != "" {
+				specified = true
+			}
 		}
 		if thinking.IncludeThoughts != nil {
 			includeThoughts, requested = *thinking.IncludeThoughts, *thinking.IncludeThoughts
@@ -111,7 +113,7 @@ func openAIChatThinkingSettings(request ChatRequest) (gemini.ThinkingLevel, bool
 	if !specified {
 		mode = unspecifiedThinkingLevel(requested)
 	}
-	return mode, includeThoughts, nil
+	return mode, includeThoughts, specified, nil
 }
 
 // thinkingBudgetLevel 把思考预算映射到网页思考强度：不超过 1024 为 Low，不超过 8192 为 Medium，更高为 High，0 与 -1 为 Low
@@ -126,27 +128,28 @@ func thinkingBudgetLevel(budget int) gemini.ThinkingLevel {
 	}
 }
 
-// responsesThinkingSettings 读取 Responses API 思考强度和摘要策略
-func responsesThinkingSettings(request ResponsesRequest) (gemini.ThinkingLevel, bool, error) {
+// responsesThinkingSettings 读取 Responses API 思考强度、摘要策略与是否显式指定了思考强度
+func responsesThinkingSettings(request ResponsesRequest) (gemini.ThinkingLevel, bool, bool, error) {
 	options, err := reasoningRawOptions(request.Reasoning)
 	if err != nil {
-		return gemini.ThinkingLow, false, err
+		return gemini.ThinkingLow, false, false, err
 	}
 	options.Effort = cmp.Or(configuredEffort(request.Input), options.Effort)
 	mode, err := reasoningEffortLevel(options.Effort)
 	if err != nil {
-		return gemini.ThinkingLow, false, err
+		return gemini.ThinkingLow, false, false, err
 	}
+	explicit := strings.TrimSpace(options.Effort) != ""
 	switch strings.ToLower(strings.TrimSpace(options.Summary)) {
 	case "", "none":
-		return mode, false, nil
+		return mode, false, explicit, nil
 	case "auto", "concise", "detailed":
-		if options.Effort == "" {
+		if !explicit {
 			mode = unspecifiedThinkingLevel(true)
 		}
-		return mode, true, nil
+		return mode, true, explicit, nil
 	default:
-		return gemini.ThinkingLow, false, fmt.Errorf("不支持的 reasoning.summary %q", options.Summary)
+		return gemini.ThinkingLow, false, false, fmt.Errorf("不支持的 reasoning.summary %q", options.Summary)
 	}
 }
 
@@ -168,58 +171,58 @@ func configuredEffort(input json.RawMessage) string {
 	return effort
 }
 
-// claudeThinkingSettings 读取 Claude Messages 思考强度和摘要策略
-func claudeThinkingSettings(request claude.ClaudeRequest) (gemini.ThinkingLevel, bool, error) {
+// claudeThinkingSettings 读取 Claude Messages 思考强度、摘要策略与是否显式指定了思考强度；仅开关思考（thinking.type）不算显式指定强度
+func claudeThinkingSettings(request claude.ClaudeRequest) (gemini.ThinkingLevel, bool, bool, error) {
 	if request.Thinking == nil {
 		if request.OutputConfig == nil {
-			return gemini.ThinkingLow, false, nil
+			return gemini.ThinkingLow, false, false, nil
 		}
 		mode, err := reasoningEffortLevel(request.OutputConfig.Effort)
-		return mode, false, err
+		return mode, false, strings.TrimSpace(request.OutputConfig.Effort) != "" && err == nil, err
 	}
 	switch strings.ToLower(strings.TrimSpace(request.Thinking.Type)) {
 	case "disabled":
-		return gemini.ThinkingLow, false, nil
+		return gemini.ThinkingLow, false, false, nil
 	case "enabled", "adaptive", "between_tools":
 		includeThoughts := request.Thinking.Display != "omitted"
-		if request.OutputConfig == nil || request.OutputConfig.Effort == "" {
+		if request.OutputConfig == nil || strings.TrimSpace(request.OutputConfig.Effort) == "" {
 			if request.Thinking.BudgetTokens != nil {
-				return thinkingBudgetLevel(*request.Thinking.BudgetTokens), includeThoughts, nil
+				return thinkingBudgetLevel(*request.Thinking.BudgetTokens), includeThoughts, true, nil
 			}
-			return gemini.ThinkingHigh, includeThoughts, nil
+			return gemini.ThinkingHigh, includeThoughts, false, nil
 		}
 		mode, err := reasoningEffortLevel(request.OutputConfig.Effort)
-		return mode, includeThoughts && err == nil, err
+		return mode, includeThoughts && err == nil, err == nil, err
 	default:
-		return gemini.ThinkingLow, false, fmt.Errorf("不支持的 thinking.type %q", request.Thinking.Type)
+		return gemini.ThinkingLow, false, false, fmt.Errorf("不支持的 thinking.type %q", request.Thinking.Type)
 	}
 }
 
-// geminiRequestThinkingSettings 读取 Gemini generationConfig 思考强度和摘要策略
-func geminiRequestThinkingSettings(request GeminiGenerateContentRequest) (gemini.ThinkingLevel, bool, error) {
+// geminiRequestThinkingSettings 读取 Gemini generationConfig 思考强度、摘要策略与是否显式指定了思考强度
+func geminiRequestThinkingSettings(request GeminiGenerateContentRequest) (gemini.ThinkingLevel, bool, bool, error) {
 	if len(request.GenerationConfig) == 0 || string(request.GenerationConfig) == "null" {
-		return gemini.ThinkingLow, false, nil
+		return gemini.ThinkingLow, false, false, nil
 	}
 	var config struct {
 		ThinkingConfig *geminiThinkingConfig `json:"thinkingConfig,omitempty"`
 	}
 	if err := json.Unmarshal(request.GenerationConfig, &config); err != nil {
-		return gemini.ThinkingLow, false, err
+		return gemini.ThinkingLow, false, false, err
 	}
 	if config.ThinkingConfig == nil {
-		return gemini.ThinkingLow, false, nil
+		return gemini.ThinkingLow, false, false, nil
 	}
 	if config.ThinkingConfig.ThinkingLevel != "" && config.ThinkingConfig.ThinkingBudget != nil {
-		return gemini.ThinkingLow, false, fmt.Errorf("thinkingLevel 与 thinkingBudget 不能同时使用")
+		return gemini.ThinkingLow, false, false, fmt.Errorf("thinkingLevel 与 thinkingBudget 不能同时使用")
 	}
 	if config.ThinkingConfig.ThinkingLevel != "" {
 		mode, err := reasoningEffortLevel(config.ThinkingConfig.ThinkingLevel)
-		return mode, config.ThinkingConfig.IncludeThoughts && err == nil, err
+		return mode, config.ThinkingConfig.IncludeThoughts && err == nil, strings.TrimSpace(config.ThinkingConfig.ThinkingLevel) != "" && err == nil, err
 	}
 	if budget := config.ThinkingConfig.ThinkingBudget; budget != nil {
-		return thinkingBudgetLevel(int(*budget)), config.ThinkingConfig.IncludeThoughts && *budget != 0, nil
+		return thinkingBudgetLevel(int(*budget)), config.ThinkingConfig.IncludeThoughts && *budget != 0, true, nil
 	}
-	return unspecifiedThinkingLevel(config.ThinkingConfig.IncludeThoughts), config.ThinkingConfig.IncludeThoughts, nil
+	return unspecifiedThinkingLevel(config.ThinkingConfig.IncludeThoughts), config.ThinkingConfig.IncludeThoughts, false, nil
 }
 
 // unspecifiedThinkingLevel 返回请求未指定思考强度时的网页强度，要求输出思考摘要时为 High，否则为官网默认的 Low
@@ -234,6 +237,14 @@ func unspecifiedThinkingLevel(includeThoughts bool) gemini.ThinkingLevel {
 type modelSuffix struct {
 	level      gemini.ThinkingLevel
 	noThoughts bool
+}
+
+// StripModelSuffix 去掉模型名末尾的思考后缀并返回基础模型名
+func StripModelSuffix(model string) (string, error) {
+	if _, err := takeModelSuffix(&model); err != nil {
+		return "", err
+	}
+	return model, nil
 }
 
 // takeModelSuffix 从模型名中去掉末尾的 (值) 或 @think=值 思考后缀并返回其思考设置

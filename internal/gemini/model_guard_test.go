@@ -129,3 +129,101 @@ func TestModelMismatchErrorResetAt(t *testing.T) {
 		t.Fatalf("expected zero reset when notice has no timestamp, got %v", got)
 	}
 }
+
+func TestModelGuardChecksDelayedModelNameAfterMatchingHash(t *testing.T) {
+	expected := Model{ID: "gemini-4-neon", Hash: "h-neon", Mode: 4, ServedNames: []string{"4 Neon"}}
+	var emitted []Event
+	guard := newModelGuard(expected, func(e Event) error {
+		emitted = append(emitted, e)
+		return nil
+	})
+	if err := guard.Emit(Event{Kind: EventMetadata, Metadata: &EventMetadataData{ModelHash: "h-neon"}}); err != nil {
+		t.Fatalf("first matching hash frame should not fail: %v", err)
+	}
+	err := guard.Emit(Event{Kind: EventMetadata, Metadata: &EventMetadataData{ModelHash: "h-neon", ModelName: "4 Hydrogen"}})
+	if !errors.Is(err, ErrModelMismatch) {
+		t.Fatalf("expected ErrModelMismatch on delayed mismatched model name, got %v (emitted=%d)", err, len(emitted))
+	}
+	if guard.Emitted() {
+		t.Fatalf("expected no events emitted before model name validation, emitted=%d", len(emitted))
+	}
+
+	// 验证上游全程只发匹配 hash、不发型号名时正常结束不报 502
+	var hashOnlyEmitted []Event
+	hashOnly := newModelGuard(expected, func(e Event) error {
+		hashOnlyEmitted = append(hashOnlyEmitted, e)
+		return nil
+	})
+	if err := hashOnly.Emit(Event{Kind: EventMetadata, Metadata: &EventMetadataData{ModelHash: "h-neon"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := hashOnly.Emit(Event{Kind: EventText, Operation: SnapshotAppend, Delta: "ok"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := hashOnly.Emit(Event{Kind: EventDone, FinishReason: FinishStop}); err != nil {
+		t.Fatal(err)
+	}
+	if err := hashOnly.Complete(); err != nil {
+		t.Fatalf("hash-only response should complete without 502: %v", err)
+	}
+	if len(hashOnlyEmitted) != 3 {
+		t.Fatalf("expected all 3 events flushed on Done, got %d", len(hashOnlyEmitted))
+	}
+
+	// 验证变体模型第一帧只有 hash 时不误报，第二帧补正确型号名通过
+	variant := Model{ID: "gemini-4-neon-var", Hash: "default-hash", Variant: "var-key", Mode: 4, ServedNames: []string{"4 Neon"}}
+	var varEmitted []Event
+	varGuard := newModelGuard(variant, func(e Event) error {
+		varEmitted = append(varEmitted, e)
+		return nil
+	})
+	if err := varGuard.Emit(Event{Kind: EventMetadata, Metadata: &EventMetadataData{ModelHash: "default-hash"}}); err != nil {
+		t.Fatalf("variant first hash-only frame should wait for name, got %v", err)
+	}
+	if err := varGuard.Emit(Event{Kind: EventMetadata, Metadata: &EventMetadataData{ModelHash: "default-hash", ModelName: "4 Neon High"}}); err != nil {
+		t.Fatalf("variant delayed matching name should pass, got %v", err)
+	}
+	if err := varGuard.Complete(); err != nil {
+		t.Fatalf("variant complete failed: %v", err)
+	}
+	if len(varEmitted) != 2 {
+		t.Fatalf("expected 2 emitted events for variant, got %d", len(varEmitted))
+	}
+
+	// 验证 autoMode 第一帧只有 hash 即立即放行
+	auto := Model{ID: "gemini-auto", Hash: "h-auto", Mode: autoMode}
+	var autoEmitted []Event
+	autoGuard := newModelGuard(auto, func(e Event) error {
+		autoEmitted = append(autoEmitted, e)
+		return nil
+	})
+	if err := autoGuard.Emit(Event{Kind: EventMetadata, Metadata: &EventMetadataData{ModelHash: "h-auto"}}); err != nil {
+		t.Fatal(err)
+	}
+	if len(autoEmitted) != 1 {
+		t.Fatalf("autoMode should flush immediately after matching hash, got %d", len(autoEmitted))
+	}
+
+	// 验证媒体模型切换时 isMediaGeneratorModel 放行
+	var mediaEmitted []Event
+	mediaGuard := newModelGuard(expected, func(e Event) error {
+		mediaEmitted = append(mediaEmitted, e)
+		return nil
+	})
+	if err := mediaGuard.Emit(Event{Kind: EventMetadata, Metadata: &EventMetadataData{ModelHash: "h-neon"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := mediaGuard.Emit(Event{Kind: EventMetadata, Metadata: &EventMetadataData{ModelHash: "h-neon", ModelName: "Nano Banana 2"}}); err != nil {
+		t.Fatalf("media generator switch should pass, got %v", err)
+	}
+	if len(mediaEmitted) != 2 {
+		t.Fatalf("expected media switch events flushed, got %d", len(mediaEmitted))
+	}
+
+	// 验证临时对话模型只核对型号名
+	temp := Model{ID: "gemini-3.5-flash-lite", Mode: autoMode, TemporaryChat: true, ServedNames: []string{"3.5 Flash-Lite"}}
+	tempGuard := newModelGuard(temp, func(e Event) error { return nil })
+	if err := tempGuard.Emit(Event{Kind: EventMetadata, Metadata: &EventMetadataData{ModelHash: "any-hash", ModelName: "Other Model"}}); !errors.Is(err, ErrModelMismatch) {
+		t.Fatalf("temporary chat mismatch should fail, got %v", err)
+	}
+}

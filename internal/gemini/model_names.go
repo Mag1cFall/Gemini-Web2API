@@ -19,11 +19,12 @@ type CatalogEntry struct {
 	Hash     string `json:"hash,omitempty"`
 }
 
-// AccountCatalog 是账号最近一次读取的目录：层级、各位置键上的公开 ID 与上锁的公开 ID
+// AccountCatalog 是账号最近一次读取的目录：层级、各位置键上的公开 ID、上锁的公开 ID 与最近一次临时对话回报的型号名
 type AccountCatalog struct {
-	Tier    string         `json:"tier"`
-	Entries []CatalogEntry `json:"entries"`
-	Locked  []string       `json:"locked,omitempty"`
+	Tier           string         `json:"tier"`
+	Entries        []CatalogEntry `json:"entries"`
+	Locked         []string       `json:"locked,omitempty"`
+	TemporaryModel string         `json:"temporary_model,omitempty"`
 }
 
 // ModelRename 是一条改名记录：同一账号前后两次同层级目录中同一位置模型 hash 相同而公开 ID 变化，Current 是改名后的当前 ID
@@ -185,6 +186,40 @@ func (c *Client) ObserveCatalog() {
 	observeCatalog(c.accountID, c.tierFor(bootstrap), bootstrap.Catalog)
 }
 
+// RememberedTemporaryModel 返回 accountID 最近一次持久化记录的临时对话回报型号名，没有时为空
+func RememberedTemporaryModel(accountID string) string {
+	modelNames.RLock()
+	defer modelNames.RUnlock()
+	return modelNames.catalogs[accountID].TemporaryModel
+}
+
+// SaveTemporaryModel 记录 accountID 最近一次临时对话回报的型号名并持久化到 store
+func SaveTemporaryModel(accountID, name string) {
+	name = strings.TrimSpace(name)
+	if accountID == "" || name == "" {
+		return
+	}
+	modelNames.Lock()
+	defer modelNames.Unlock()
+	if modelNames.renames == nil {
+		modelNames.renames = make(map[string]ModelRename)
+	}
+	if modelNames.catalogs == nil {
+		modelNames.catalogs = make(map[string]AccountCatalog)
+	}
+	current := modelNames.catalogs[accountID]
+	if current.TemporaryModel == name {
+		return
+	}
+	current.TemporaryModel = name
+	modelNames.catalogs[accountID] = current
+	if modelNames.store != nil {
+		if err := modelNames.store.SaveModelNames(accountID, current, modelNames.renames); err != nil {
+			logging.Warn(accountID, "保存模型目录与改名记录失败", "错误", err)
+		}
+	}
+}
+
 // observeCatalog 记录账号读到的目录并重算同一模型的名字分组
 //
 // 只与该账号上次同层级的目录比较：同一位置 hash 相同、ID 由 A 变为 B、A 不在新目录且 B 不在旧目录时记 A 改名为 B，指向 A 的记录改指 B；两端已指向同一当前 ID（含 B 已记为改名到 A 的名称交替）时不改记录
@@ -192,7 +227,7 @@ func observeCatalog(accountID, tier string, catalog ModelCatalog) {
 	current := AccountCatalog{Tier: tier, Locked: slices.Clone(catalog.locked)}
 	ids := make(map[string]bool)
 	for _, model := range catalog.models {
-		if model.Position == "" || model.Gem != "" {
+		if model.Position == "" || model.Gem != "" || model.TemporaryChat {
 			continue
 		}
 		id := strings.ToLower(model.ID)
@@ -207,8 +242,11 @@ func observeCatalog(accountID, tier string, catalog ModelCatalog) {
 	if modelNames.catalogs == nil {
 		modelNames.catalogs = make(map[string]AccountCatalog)
 	}
-	if previous, seen := modelNames.catalogs[accountID]; seen && previous.Tier == tier {
-		recordRenames(accountID, previous, current, ids)
+	if previous, seen := modelNames.catalogs[accountID]; seen {
+		current.TemporaryModel = previous.TemporaryModel
+		if previous.Tier == tier {
+			recordRenames(accountID, previous, current, ids)
+		}
 	}
 	modelNames.catalogs[accountID] = current
 	rebuildGroups()

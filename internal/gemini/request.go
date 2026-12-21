@@ -38,14 +38,10 @@ func (l ThinkingLevel) String() string {
 	}
 }
 
-// SavedChatOnly 报告该思考强度是否在普通会话中发送，中、高思考强度在官网临时对话中不展开思考
-func (l ThinkingLevel) SavedChatOnly() bool {
-	return l == ThinkingMedium || l == ThinkingHigh
-}
-
-// allowsTemporaryChat 报告请求能否以 model 在临时对话中发送：功能、输出格式与客户端工具都不要求普通会话，model 有思考档位时本轮思考强度也不是中、高
+// allowsTemporaryChat 报告请求能否以 model 在临时对话中发送：model 没有思考档位，且功能、输出格式、客户端工具与本机工具都不要求普通会话
+// 官网临时对话的行为见 docs/protocol.md 的“Temporary Chat 与普通会话”
 func (r GenerateRequest) allowsTemporaryChat(model Model) bool {
-	return !r.Feature.SavedChatOnly() && !(len(model.ThinkingLevels) > 0 && r.ThinkingLevel.SavedChatOnly()) && r.FormatOption == 0 && !r.ClientTools
+	return len(model.ThinkingLevels) == 0 && !r.Feature.SavedChatOnly() && r.FormatOption == 0 && !r.ClientTools && r.CustomAppID == ""
 }
 
 // Feature 表示网页输入框工具菜单选中的功能，取值为官网 featureMode 编号
@@ -79,10 +75,16 @@ type GenerateRequest struct {
 	Model         string
 	ModelMode     int
 	ThinkingLevel ThinkingLevel
-	Feature       Feature
-	FormatOption  int
+	// ThinkingExplicit 表示客户端显式指定了思考强度，-task 模型据此允许使用同一模型 Chat 策略支持的档位
+	ThinkingExplicit bool
+	Feature          Feature
+	FormatOption     int
 	// Gem 为在 Gem 中对话时的 Gem ID
 	Gem string
+	// CustomAppID 为本轮启用的官网自定义 MCP 应用 ID，写入生成请求 9 槽
+	CustomAppID string
+	// CustomAppName 为本轮启用的官网自定义 MCP 应用显示名，写入生成请求 9 槽与输入 @ 前缀
+	CustomAppName string
 	// AspectRatio 为生成媒体请求的宽高比，例如 16:9 或 1536x1024，空值使用官网默认
 	AspectRatio string
 	// ImageCount 为 Create image 一次生成的张数，取值 1 至 10，0 表示未指定
@@ -101,6 +103,8 @@ type GenerateRequest struct {
 	Branch bool
 	// ClientTools 表示请求带客户端执行的工具，这类请求不使用 Temporary Chat
 	ClientTools bool
+	// LocalToolCalled 报告本次尝试是否已通过本机 MCP 回调执行工具
+	LocalToolCalled func() bool
 	// OnSession 在本次尝试退出时回调，报告最终可见的会话快照，续接失效时报告上游新分配的会话，不是新建会话通知
 	OnSession func(ConversationSnapshot)
 }

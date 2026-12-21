@@ -491,19 +491,24 @@ export function AccountsPage() {
                           <span className="inline-flex max-w-[240px] items-center gap-2">
                             {statusTip ? (
                               <Tooltip label={statusTip}>
-                                <span className="inline-flex min-w-0 items-center gap-2">
+                                <span className="inline-flex shrink-0 items-center">
                                   <Badge tone={stateTone(account.state)}>{sm[account.state]}</Badge>
-                                  {cooldown && (
-                                    <span className="min-w-0 truncate text-xs text-foreground-muted">
-                                      {[cooldown.reason, cooldown.until]
-                                        .filter(Boolean)
-                                        .join(' · ')}
-                                    </span>
-                                  )}
                                 </span>
                               </Tooltip>
                             ) : (
                               <Badge tone={stateTone(account.state)}>{sm[account.state]}</Badge>
+                            )}
+                            {cooldown && (
+                              <Tooltip
+                                overflow
+                                label={[cooldown.reason, cooldown.until]
+                                  .filter(Boolean)
+                                  .join(' · ')}
+                              >
+                                <span className="min-w-0 truncate text-xs text-foreground-muted">
+                                  {[cooldown.reason, cooldown.until].filter(Boolean).join(' · ')}
+                                </span>
+                              </Tooltip>
                             )}
                             <AbuseBadge abuse={account.abuse} />
                           </span>

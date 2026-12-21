@@ -104,3 +104,28 @@ export function validateSettings(
   }
   return errors
 }
+
+// validateLocalMCP 判断本机工具的工作目录、自定义公网地址与本机监听地址是否有误：开启时须填工作目录，自定义公网地址须为带主机名的 https 地址，监听地址留空或为 主机:端口
+export function validateLocalMCP(
+  value: Pick<
+    ServiceConfig,
+    'local_mcp_enabled' | 'local_mcp_dir' | 'local_mcp_public_url' | 'local_mcp_listen_addr'
+  >,
+) {
+  const listen = value.local_mcp_listen_addr.trim()
+  const publicURL = value.local_mcp_public_url.trim()
+  let badURL = false
+  if (publicURL !== '') {
+    try {
+      const parsed = new URL(publicURL)
+      badURL = parsed.protocol !== 'https:' || parsed.hostname === ''
+    } catch {
+      badURL = true
+    }
+  }
+  return {
+    dir: value.local_mcp_enabled && value.local_mcp_dir.trim() === '',
+    publicURL: badURL,
+    listen: listen !== '' && !validListen(listen),
+  }
+}

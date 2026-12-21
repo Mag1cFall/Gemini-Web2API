@@ -13,7 +13,7 @@ func buildGeneratePayload(request GenerateRequest, language string, preferences 
 		attachments = values
 	}
 	promptText := ""
-	if request.researchConfirm {
+	if request.researchConfirm || request.CustomAppID != "" {
 		promptText = request.Prompt
 	}
 	message := []any{promptText, 0, nil, attachments, nil, nil, 0}
@@ -73,6 +73,9 @@ func buildGeneratePayload(request GenerateRequest, language string, preferences 
 	inner[4] = contextID
 	inner[6] = []any{0}
 	inner[7] = 1
+	if request.CustomAppID != "" {
+		inner[9] = []any{[]any{customMCPExtensionPrefix + request.CustomAppID, request.CustomAppName}}
+	}
 	inner[10] = 1
 	inner[11] = 0
 	inner[18] = 0

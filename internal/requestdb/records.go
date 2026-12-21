@@ -15,7 +15,7 @@ import (
 // recordColumns 是请求记录查询读取的列，最后一列表示是否保存了正文
 const recordColumns = `r.id, r.response_id, r.time, r.protocol, r.path, r.model, r.provider_model, r.account, r.api_key, COALESCE(k.mask, ''), r.status, r.state,
  r.duration_ms, r.first_event_ms, r.queue_ms, r.input_tokens, r.reasoning_tokens, r.reply_tokens, r.total_tokens,
- r.tool_calls, r.error, r.failure_source, r.attempts, r.thinking, EXISTS(SELECT 1 FROM request_bodies b WHERE b.id = r.id)`
+ r.tool_calls, r.error, r.failure_source, r.attempts, r.thinking, r.local_mcp, EXISTS(SELECT 1 FROM request_bodies b WHERE b.id = r.id)`
 
 // searchColumns 是关键字匹配的请求记录列
 var searchColumns = []string{"id", "response_id", "model", "provider_model", "account", "error"}
@@ -49,12 +49,14 @@ func scanRecord(rows *sql.Rows) (UsageRecord, error) {
 	var record UsageRecord
 	var at int64
 	var attempts string
+	var localMCP int
 	err := rows.Scan(&record.ID, &record.ResponseID, &at, &record.Protocol, &record.Path, &record.Model, &record.ProviderModel,
 		&record.Account, &record.APIKey, &record.APIKeyLabel, &record.Status, &record.State, &record.DurationMS, &record.FirstEventMS, &record.QueueMS, &record.InputTokens,
-		&record.ReasoningTokens, &record.ReplyTokens, &record.TotalTokens, &record.ToolCalls, &record.Error, &record.FailureSource, &attempts, &record.Thinking, &record.HasBody)
+		&record.ReasoningTokens, &record.ReplyTokens, &record.TotalTokens, &record.ToolCalls, &record.Error, &record.FailureSource, &attempts, &record.Thinking, &localMCP, &record.HasBody)
 	if err != nil {
 		return record, err
 	}
+	record.LocalMCP = localMCP != 0
 	record.Time = time.UnixMilli(at).UTC()
 	if err := json.Unmarshal([]byte(attempts), &record.Attempts); err != nil {
 		return record, err

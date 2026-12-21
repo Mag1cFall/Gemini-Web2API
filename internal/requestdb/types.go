@@ -173,6 +173,7 @@ type UsageRecord struct {
 	ReplyTokens     int64             `json:"reply_tokens"`
 	TotalTokens     int64             `json:"total_tokens"`
 	ToolCalls       int               `json:"tool_calls"`
+	LocalMCP        bool              `json:"local_mcp,omitempty"`
 	Error           string            `json:"error"`
 	FailureSource   string            `json:"failure_source,omitempty"`
 	Attempts        []logging.Attempt `json:"attempts"`

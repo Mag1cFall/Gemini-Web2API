@@ -275,12 +275,29 @@ func streamInteraction(c *gin.Context, pool *balancer.AccountPool, store *reques
 		return
 	}
 	projection := newStreamProjection(run.bridge, run.includeThoughts)
+	if isLocalMCPModel(run.model) {
+		projection.holdForLocalMCP()
+	}
 	object, response, err := run.execute(c, ctx, pool, func(event gemini.Event) error {
 		if !usageOnly(event) {
 			keepalive.release()
 		}
 		return projection.project(event, stream.live)
 	}, projection)
+	if err == nil {
+		if steps, ok := object["steps"].([]gin.H); ok {
+			for _, step := range steps {
+				if step["type"] == "mcp_server_tool_call" || step["type"] == "mcp_server_tool_result" {
+					if err = stream.open(step); err != nil {
+						break
+					}
+					if err = stream.stop(); err != nil {
+						break
+					}
+				}
+			}
+		}
+	}
 	if err == nil {
 		stream.citations = interactionCitations(object)
 		err = stream.tail(geminiResponseParts(projectGeminiStreamTail(response, projection)))
