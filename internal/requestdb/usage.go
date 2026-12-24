@@ -32,6 +32,10 @@ type entry struct {
 	state           string
 	status          int
 	requests        int64
+	newRequests     int64
+	deltaRequests   int64
+	branchRequests  int64
+	rebuildRequests int64
 	inputTokens     int64
 	reasoningTokens int64
 	replyTokens     int64
@@ -45,6 +49,20 @@ type entry struct {
 	lastTime        int64
 }
 
+func setEntryContinuation(value *entry, mode string) {
+	value.newRequests, value.deltaRequests, value.branchRequests, value.rebuildRequests = 0, 0, 0, 0
+	switch mode {
+	case "new":
+		value.newRequests = 1
+	case "delta":
+		value.deltaRequests = 1
+	case "branch":
+		value.branchRequests = 1
+	case "rebuild":
+		value.rebuildRequests = 1
+	}
+}
+
 // rowEntry 把一条已结束请求转换为汇总条目
 func rowEntry(info *logging.RequestInfo) *entry {
 	at, usage := finishedAt(info).UnixMilli(), usageOf(info)
@@ -54,6 +72,7 @@ func rowEntry(info *logging.RequestInfo) *entry {
 		replyTokens: int64(usage.ReplyTokens), totalTokens: int64(usage.TotalTokens), durationMS: info.DurationMS,
 		queueMS: info.QueueMS, duration: single(info.DurationMS), lastTime: at,
 	}
+	setEntryContinuation(value, info.ContinuationMode)
 	if first := info.FirstEventMS; first > 0 {
 		value.firstEventMS, value.firstEvents, value.firstEvent = first, 1, single(first)
 	}
@@ -70,6 +89,10 @@ func (value *entry) clone() *entry {
 // combine 把同一汇总键的另一条目累加到当前条目
 func (value *entry) combine(other *entry) {
 	value.requests += other.requests
+	value.newRequests += other.newRequests
+	value.deltaRequests += other.deltaRequests
+	value.branchRequests += other.branchRequests
+	value.rebuildRequests += other.rebuildRequests
 	value.inputTokens += other.inputTokens
 	value.reasoningTokens += other.reasoningTokens
 	value.replyTokens += other.replyTokens
@@ -105,6 +128,10 @@ func (value *entry) dimension(name string) string {
 // aggregate 累计一组条目；耗时与首个事件只统计成功请求，工具调用计为成功
 type aggregate struct {
 	requests        int64
+	newRequests     int64
+	deltaRequests   int64
+	branchRequests  int64
+	rebuildRequests int64
 	succeeded       int64
 	failed          int64
 	canceled        int64
@@ -125,6 +152,10 @@ type aggregate struct {
 // add 累计一个条目
 func (total *aggregate) add(value *entry) {
 	total.requests += value.requests
+	total.newRequests += value.newRequests
+	total.deltaRequests += value.deltaRequests
+	total.branchRequests += value.branchRequests
+	total.rebuildRequests += value.rebuildRequests
 	switch value.state {
 	case logging.StateFailed:
 		total.failed += value.requests
@@ -155,6 +186,8 @@ func (total *aggregate) stats() UsageStats {
 		Requests: total.requests, Succeeded: total.succeeded, Failed: total.failed, Canceled: total.canceled,
 		RateLimited: total.rateLimited, InputTokens: total.inputTokens, ReasoningTokens: total.reasoningTokens,
 		ReplyTokens: total.replyTokens, TotalTokens: total.totalTokens,
+		NewRequests: total.newRequests, DeltaRequests: total.deltaRequests,
+		BranchRequests: total.branchRequests, RebuildRequests: total.rebuildRequests,
 	}
 	if total.succeeded > 0 {
 		stats.Duration = latency(total.durationMS, total.succeeded, &total.duration)
@@ -308,6 +341,7 @@ func (store *Store) scan(ctx context.Context, part segment, filters UsageFilters
 	value := &entry{}
 	if part.source != fromRequests {
 		rows, err := store.reads.QueryContext(ctx, `SELECT start, model, account, protocol, api_key, state, status, requests,
+ new_requests, delta_requests, branch_requests, rebuild_requests,
  input_tokens, reasoning_tokens, reply_tokens, total_tokens, duration_ms, first_event_ms, first_events, queue_ms,
  duration_hist, first_event_hist, last_time FROM `+table+` WHERE `+column+` >= ? AND `+column+` < ?`+clause, args...)
 		if err != nil {
@@ -316,7 +350,8 @@ func (store *Store) scan(ctx context.Context, part segment, filters UsageFilters
 		var durations, firstEvents []byte
 		for rows.Next() {
 			if err := rows.Scan(&value.time, &value.model, &value.account, &value.protocol, &value.apiKey, &value.state,
-				&value.status, &value.requests, &value.inputTokens, &value.reasoningTokens, &value.replyTokens, &value.totalTokens,
+				&value.status, &value.requests, &value.newRequests, &value.deltaRequests, &value.branchRequests, &value.rebuildRequests,
+				&value.inputTokens, &value.reasoningTokens, &value.replyTokens, &value.totalTokens,
 				&value.durationMS, &value.firstEventMS, &value.firstEvents, &value.queueMS, &durations, &firstEvents,
 				&value.lastTime); err != nil {
 				return errors.Join(err, rows.Close())
@@ -332,19 +367,21 @@ func (store *Store) scan(ctx context.Context, part segment, filters UsageFilters
 		return errors.Join(rows.Err(), rows.Close())
 	}
 	rows, err := store.reads.QueryContext(ctx, `SELECT time, model, account, protocol, api_key, state, status,
- duration_ms, first_event_ms, queue_ms, input_tokens, reasoning_tokens, reply_tokens, total_tokens
+ duration_ms, first_event_ms, queue_ms, input_tokens, reasoning_tokens, reply_tokens, total_tokens, continuation_mode
  FROM requests WHERE time >= ? AND time < ?`+clause, args...)
 	if err != nil {
 		return err
 	}
 	var duration, firstEvent [1]bucketCount
+	var contMode string
 	value.requests = 1
 	for rows.Next() {
 		if err := rows.Scan(&value.time, &value.model, &value.account, &value.protocol, &value.apiKey, &value.state, &value.status,
 			&value.durationMS, &value.firstEventMS, &value.queueMS, &value.inputTokens, &value.reasoningTokens, &value.replyTokens,
-			&value.totalTokens); err != nil {
+			&value.totalTokens, &contMode); err != nil {
 			return errors.Join(err, rows.Close())
 		}
+		setEntryContinuation(value, contMode)
 		value.lastTime = value.time
 		duration[0] = bucketCount{bucket: histogramBucket(value.durationMS), count: 1}
 		value.duration, value.firstEvent, value.firstEvents = duration[:], nil, 0

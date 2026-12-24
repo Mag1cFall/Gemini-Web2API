@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"iter"
 	"maps"
 	"math/rand/v2"
 	"slices"
@@ -48,6 +49,8 @@ type AccountInfo struct {
 
 type cooldown struct {
 	until  time.Time
+	setAt  time.Time
+	gen    uint64
 	reason string
 	// cause 是触发冷却的上游错误
 	cause string
@@ -69,11 +72,16 @@ type accountEntry struct {
 	ReadyAt             time.Time
 	Cooldown            cooldown
 	ModelCooldowns      map[string]cooldown
-	ConsecutiveFails    int
+	// modelAvoidUntil 仅供新会话选号参考，不影响已有会话或写入持久冷却记录。
+	modelAvoidUntil  map[string]time.Time
+	ConsecutiveFails int
 	// localBusy 记录该账号是否有在途的本机工具独占请求，跨 Client 替换保持有效
 	localBusy bool
 	// registered 是账号的登记序号
 	registered int
+	// usageFetchedAt 与 dispatches 记录自上次用量刷新以来的派发次数，用于 least-used 在刷新间隔内分散请求
+	usageFetchedAt time.Time
+	dispatches     int
 }
 
 // ModelCooldown 是单个模型的冷却
@@ -151,7 +159,15 @@ const (
 	RoundRobin = "round-robin"
 	// FillFirst 优先使用排在前面且有空闲请求槽的账号
 	FillFirst = "fill-first"
+	// LeastUsed 优先使用官网用量比例最低的账号
+	LeastUsed = "least-used"
 )
+
+// leastUsedBand 是 least-used 把用量差距视为同档的阈值
+const leastUsedBand = 0.05
+
+// leastUsedDispatchWeight 是两次官网用量刷新之间每次派发叠加的临时用量权重，避免刷新空窗期内请求集中到同一账号
+const leastUsedDispatchWeight = 0.01
 
 // AccountPool 在健康账号之间调度请求并维护账号状态、冷却与显式会话粘性
 type AccountPool struct {
@@ -160,6 +176,7 @@ type AccountPool struct {
 	sessions      map[string]sessionBinding
 	index         uint64
 	cooldown      time.Duration
+	cooldownGen   uint64
 	sessionTTL    time.Duration
 	lastSessionGC time.Time
 	mu            sync.Mutex
@@ -218,7 +235,7 @@ func (p *AccountPool) RestoreCooldowns(cooldowns []Cooldown) {
 	defer p.mu.Unlock()
 	for _, value := range cooldowns {
 		if entry := p.entry(value.Account); entry != nil && entry.State == StateReady {
-			entry.restore(value)
+			p.restoreLocked(entry, value)
 			continue
 		}
 		p.restored[value.Account] = append(p.restored[value.Account], value)
@@ -271,14 +288,20 @@ func (p *AccountPool) persistCooldowns() {
 	}
 }
 
-// restore 恢复一条保存的冷却
-func (e *accountEntry) restore(value Cooldown) {
+// newCooldownLocked 统一标记本进程内每次真正写入的冷却。
+func (p *AccountPool) newCooldownLocked(now, until time.Time, reason, cause string) cooldown {
+	p.cooldownGen++
+	return cooldown{until: until, setAt: now, gen: p.cooldownGen, reason: reason, cause: cause}
+}
+
+func (p *AccountPool) restoreLocked(entry *accountEntry, value Cooldown) {
+	cd := p.newCooldownLocked(time.Now(), value.Until, value.Reason, "")
 	if value.Model == "" {
-		e.Cooldown = cooldown{until: value.Until, reason: value.Reason}
+		entry.Cooldown = cd
 		return
 	}
-	if existing, ok := e.modelCooldown(value.Model); !ok || value.Until.After(existing.until) {
-		e.setModelCooldown(value.Model, cooldown{until: value.Until, reason: value.Reason})
+	if existing, ok := entry.modelCooldown(value.Model); !ok || value.Until.After(existing.until) {
+		entry.setModelCooldown(value.Model, cd)
 	}
 }
 
@@ -343,7 +366,7 @@ func (p *AccountPool) MarkReady(accountID string) {
 	entry.LastError, entry.LastErrorAt, entry.lastErrorBackground = "", time.Time{}, false
 	entry.Cooldown, entry.ConsecutiveFails = cooldown{}, 0
 	for _, value := range p.restored[accountID] {
-		entry.restore(value)
+		p.restoreLocked(entry, value)
 	}
 	delete(p.restored, accountID)
 	p.notifyLocked()
@@ -505,6 +528,14 @@ func (p *AccountPool) AcquireForModel(ctx context.Context, sessionKey string, mo
 	return client, accountID, release, err
 }
 
+// AcquireForConversation uses the account recorded in the conversation snapshot,
+// even when the routing cache lost its binding. Busy accounts wait in their own
+// queue. When this account cannot be used, return nil without selecting another.
+func (p *AccountPool) AcquireForConversation(ctx context.Context, accountID string, modelID string, excludedAccountIDs map[string]struct{}) (*gemini.Client, string, func(), error) {
+	client, id, release, _, err := p.AcquireForConversationGeneration(ctx, accountID, modelID, excludedAccountIDs)
+	return client, id, release, err
+}
+
 // LocalBusy 报告指定账号当前是否有在途的本机工具独占请求
 func (p *AccountPool) LocalBusy(accountID string) bool {
 	p.mu.Lock()
@@ -515,13 +546,33 @@ func (p *AccountPool) LocalBusy(accountID string) bool {
 
 // AcquireForGeneration 同 AcquireForModel，但对 -local 本机工具模型额外在账号条目上独占本机工具名额并返回 localExclusive=true
 func (p *AccountPool) AcquireForGeneration(ctx context.Context, sessionKey string, modelID string, excludedAccountIDs map[string]struct{}) (*gemini.Client, string, func(), bool, error) {
-	excludedAccountIDs = p.scopeExcluded(ctx, modelID, excludedAccountIDs)
-	key, wake := p.joinQueue(sessionKey, modelID, excludedAccountIDs)
+	return p.acquireForGeneration(ctx, sessionKey, "", modelID, excludedAccountIDs)
+}
+
+// AcquireForConversationGeneration 同 AcquireForConversation，但对 -local 本机工具模型额外在账号条目上独占本机工具名额并返回 localExclusive=true
+func (p *AccountPool) AcquireForConversationGeneration(ctx context.Context, accountID string, modelID string, excludedAccountIDs map[string]struct{}) (*gemini.Client, string, func(), bool, error) {
+	if accountID == "" {
+		return nil, "", nil, false, nil
+	}
+	return p.acquireForGeneration(ctx, "", accountID, modelID, excludedAccountIDs)
+}
+
+func (p *AccountPool) acquireForGeneration(ctx context.Context, sessionKey string, requiredAccount string, modelID string, excludedAccountIDs map[string]struct{}) (*gemini.Client, string, func(), bool, error) {
+	baseExclusions := excludedAccountIDs
+	excludedAccountIDs = p.scopeExcluded(ctx, modelID, baseExclusions)
+	key, wake := p.joinQueue(sessionKey, requiredAccount, modelID, excludedAccountIDs)
 	defer p.leaveQueue(key, wake)
-	accountID := ""
+	accountID := requiredAccount
 	for {
+		if err := ctx.Err(); err != nil {
+			return nil, accountID, nil, false, err
+		}
 		if p.queueHead(key, wake) {
-			client, id, release, localExclusive, busy := p.tryAcquireForGeneration(sessionKey, modelID, excludedAccountIDs)
+			if requiredAccount != "" {
+				// The account can be revoked or its routing permissions changed while queued.
+				excludedAccountIDs = p.scopeExcluded(ctx, modelID, baseExclusions)
+			}
+			client, id, release, localExclusive, busy := p.tryAcquireForGeneration(sessionKey, requiredAccount, modelID, excludedAccountIDs)
 			accountID = id
 			if !busy {
 				return client, accountID, release, localExclusive, nil
@@ -541,7 +592,7 @@ func (p *AccountPool) AcquireForGeneration(ctx context.Context, sessionKey strin
 }
 
 // tryAcquireForGeneration 在池锁内选择账号并原子占用请求槽与本机工具独占名额，防止 Client 替换丢独占与失败回滚自唤醒
-func (p *AccountPool) tryAcquireForGeneration(sessionKey string, modelID string, excludedAccountIDs map[string]struct{}) (*gemini.Client, string, func(), bool, bool) {
+func (p *AccountPool) tryAcquireForGeneration(sessionKey string, requiredAccount string, modelID string, excludedAccountIDs map[string]struct{}) (*gemini.Client, string, func(), bool, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
@@ -549,7 +600,14 @@ func (p *AccountPool) tryAcquireForGeneration(sessionKey string, modelID string,
 	p.cleanupSessions(now)
 
 	var entry *accountEntry
-	if sessionKey != "" {
+	if requiredAccount != "" {
+		bound := p.entry(requiredAccount)
+		_, excluded := excludedAccountIDs[requiredAccount]
+		if bound == nil || excluded || !p.schedulable(bound, now, modelID) {
+			return nil, requiredAccount, nil, false, false
+		}
+		entry = bound
+	} else if sessionKey != "" {
 		if binding, ok := p.sessions[sessionKey]; ok && now.Before(binding.ExpiresAt) {
 			bound := p.entry(binding.AccountID)
 			_, excluded := excludedAccountIDs[binding.AccountID]
@@ -577,6 +635,7 @@ func (p *AccountPool) tryAcquireForGeneration(sessionKey string, modelID string,
 		}
 		entry.localBusy = true
 		entry.LastUsed = now
+		noteDispatch(entry)
 		if sessionKey != "" {
 			p.sessions[sessionKey] = sessionBinding{AccountID: entry.AccountID, ExpiresAt: now.Add(p.sessionTTL)}
 		}
@@ -598,6 +657,7 @@ func (p *AccountPool) tryAcquireForGeneration(sessionKey string, modelID string,
 		return nil, entry.AccountID, nil, false, true
 	}
 	entry.LastUsed = now
+	noteDispatch(entry)
 	if sessionKey != "" {
 		p.sessions[sessionKey] = sessionBinding{AccountID: entry.AccountID, ExpiresAt: now.Add(p.sessionTTL)}
 	}
@@ -622,11 +682,11 @@ func (p *AccountPool) nextRecovery(modelID string, excludedAccountIDs map[string
 }
 
 // joinQueue 把请求排到排队键的队尾，返回排队键与唤醒通道；排队键为模型、会话绑定的账号与排除的账号
-func (p *AccountPool) joinQueue(sessionKey string, modelID string, excludedAccountIDs map[string]struct{}) (string, chan struct{}) {
+func (p *AccountPool) joinQueue(sessionKey string, requiredAccount string, modelID string, excludedAccountIDs map[string]struct{}) (string, chan struct{}) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	bound := ""
-	if binding, ok := p.sessions[sessionKey]; ok && sessionKey != "" && time.Now().Before(binding.ExpiresAt) {
+	bound := requiredAccount
+	if binding, ok := p.sessions[sessionKey]; bound == "" && ok && sessionKey != "" && time.Now().Before(binding.ExpiresAt) {
 		bound = binding.AccountID
 	}
 	key := modelID + "\x00" + bound + "\x00" + strings.Join(slices.Sorted(maps.Keys(excludedAccountIDs)), ",")
@@ -678,8 +738,23 @@ func (p *AccountPool) notify() {
 func (p *AccountPool) notifyLocked() {
 	close(p.changed)
 	p.changed = make(chan struct{})
-	for _, waiters := range p.queues {
-		signal(waiters[0])
+	for wake := range p.queueHeadsLocked() {
+		signal(wake)
+	}
+}
+
+// queueHeadsLocked 先遍历有原账号的队列；各队列仍只唤醒队首。
+func (p *AccountPool) queueHeadsLocked() iter.Seq[chan struct{}] {
+	return func(yield func(chan struct{}) bool) {
+		for _, pinned := range [...]bool{true, false} {
+			for key, waiters := range p.queues {
+				_, tail, _ := strings.Cut(key, "\x00")
+				bound, _, _ := strings.Cut(tail, "\x00")
+				if (bound != "") == pinned && !yield(waiters[0]) {
+					return
+				}
+			}
+		}
 	}
 }
 
@@ -697,6 +772,7 @@ func (p *AccountPool) NextForModelExcluding(sessionKey string, modelID string, e
 			_, excluded := excludedAccountIDs[binding.AccountID]
 			if entry != nil && !excluded && p.schedulable(entry, now, modelID) {
 				entry.LastUsed = now
+				noteDispatch(entry)
 				p.sessions[sessionKey] = sessionBinding{AccountID: entry.AccountID, ExpiresAt: now.Add(p.sessionTTL)}
 				return entry.Client, entry.AccountID
 			}
@@ -710,23 +786,11 @@ func (p *AccountPool) NextForModelExcluding(sessionKey string, modelID string, e
 	}
 
 	entry.LastUsed = now
+	noteDispatch(entry)
 	if sessionKey != "" {
 		p.sessions[sessionKey] = sessionBinding{AccountID: entry.AccountID, ExpiresAt: now.Add(p.sessionTTL)}
 	}
 	return entry.Client, entry.AccountID
-}
-
-// SessionIdle 判断会话绑定的账号可调度该模型且有空闲请求槽
-func (p *AccountPool) SessionIdle(sessionKey string, modelID string) bool {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	now := time.Now()
-	binding, ok := p.sessions[sessionKey]
-	if !ok || !now.Before(binding.ExpiresAt) {
-		return false
-	}
-	entry := p.entry(binding.AccountID)
-	return entry != nil && p.schedulable(entry, now, modelID) && !entry.Client.Busy()
 }
 
 // RetryAfter 返回请求 API key 与目标模型可用账号中该模型最早结束冷却的时间，有未冷却的登录账号或没有冷却中的账号时为零值
@@ -754,8 +818,20 @@ func (p *AccountPool) RetryAfter(ctx context.Context, modelID string) time.Time 
 	return earliest
 }
 
+// CooldownDuration 返回账号池当前配置的默认冷却时长
+func (p *AccountPool) CooldownDuration() time.Duration {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.cooldown
+}
+
 // ReportSuccess 清除账号与该模型的失败状态
 func (p *AccountPool) ReportSuccess(accountID string, modelID string) {
+	p.ReportSuccessAt(accountID, modelID, time.Now())
+}
+
+// ReportSuccessAt 仅清除该次尝试启动时已存在的冷却。
+func (p *AccountPool) ReportSuccessAt(accountID string, modelID string, startedAt time.Time) {
 	cleared := false
 	defer func() {
 		if cleared {
@@ -766,11 +842,26 @@ func (p *AccountPool) ReportSuccess(accountID string, modelID string) {
 	defer p.mu.Unlock()
 
 	if entry := p.entry(accountID); entry != nil && entry.State != StateDisabled {
-		modelCooling := entry.deleteModelCooldown(modelID)
-		cleared = !entry.Cooldown.until.IsZero() || modelCooling
-		entry.ConsecutiveFails = 0
-		entry.Cooldown = cooldown{}
-		p.notifyLocked()
+		newer := startedAt.Before(entry.Cooldown.setAt)
+		if !newer && !entry.Cooldown.until.IsZero() {
+			entry.Cooldown = cooldown{}
+			cleared = true
+		}
+		key := entry.cooldownModelKey(modelID)
+		for model, cd := range entry.ModelCooldowns {
+			if startedAt.Before(cd.setAt) {
+				newer = true
+			} else if modelID != "" && (model == key || entry.cooldownModelKey(model) == key) {
+				delete(entry.ModelCooldowns, model)
+				cleared = true
+			}
+		}
+		if !newer {
+			entry.ConsecutiveFails = 0
+		}
+		if cleared {
+			p.notifyLocked()
+		}
 	}
 }
 
@@ -804,6 +895,19 @@ func (p *AccountPool) ReportFailureContext(ctx context.Context, accountID string
 	}
 	now := time.Now()
 	entry.LastError, entry.LastErrorAt, entry.lastErrorBackground = errorText(err), now, false
+	if gemini.IsHighDemandModelMismatch(err) {
+		if entry.modelAvoidUntil == nil {
+			entry.modelAvoidUntil = make(map[string]time.Time)
+		}
+		for model, until := range entry.modelAvoidUntil {
+			if !now.Before(until) {
+				delete(entry.modelAvoidUntil, model)
+			}
+		}
+		entry.modelAvoidUntil[modelID] = now.Add(5 * time.Second)
+		warn("上游高峰分流，仅短暂降低新会话选号优先级", "模型", modelID)
+		return
+	}
 	if errors.Is(err, gemini.ErrTransport) {
 		warn("网络错误，账号不冷却", "原因", err)
 		p.reportTransport(err)
@@ -851,7 +955,7 @@ func (p *AccountPool) ReportFailureContext(ctx context.Context, accountID string
 	if cooling && !until.After(existing.until) {
 		return
 	}
-	value := cooldown{until: until, reason: reason, cause: entry.LastError}
+	value := p.newCooldownLocked(now, until, reason, entry.LastError)
 	cooled = true
 	if modelScope && modelID != "" {
 		key := entry.setModelCooldown(modelID, value)
@@ -931,8 +1035,8 @@ func (p *AccountPool) ReleaseExit(proxy string, accountID string) {
 // coolExitLocked 让经 proxy 出口的账号与访客会话冷却到 until，已处于同一人机验证冷却窗口时不重复写入；accountID 之外的账号记为出口连带冷却并保留被覆盖的自身冷却，调用方持有 p.mu
 func (p *AccountPool) coolExitLocked(proxy string, until time.Time, accountID string) bool {
 	cooled := false
-	until = until.Round(0)
 	now := time.Now()
+	until = until.Round(0)
 	for _, entry := range p.entries {
 		if entry.Info.Proxy != proxy || !until.After(entry.Cooldown.until) {
 			continue
@@ -940,7 +1044,8 @@ func (p *AccountPool) coolExitLocked(proxy string, until time.Time, accountID st
 		if entry.Cooldown.reason == "captcha" && until.Sub(entry.Cooldown.until) < time.Minute {
 			continue
 		}
-		next := cooldown{until: until, reason: "captcha", exit: entry.AccountID != accountID}
+		next := p.newCooldownLocked(now, until, "captcha", "")
+		next.exit = entry.AccountID != accountID
 		if next.exit && now.Before(entry.Cooldown.until) {
 			prior := entry.Cooldown
 			if prior.exit {
@@ -1025,6 +1130,9 @@ func failureScope(err error) (bool, string) {
 
 // usageReset 返回用量上限与模型降级对应的冷却截止时刻：视频与生图额度错误、带重置时刻的模型降级提示优先使用回答给出的重置时刻，其余用量上限与模型降级取官网已用满窗口的重置时刻
 func usageReset(client *gemini.Client, err error) time.Time {
+	if gemini.IsHighDemandModelMismatch(err) {
+		return time.Time{}
+	}
 	if reset := gemini.VideoQuotaReset(err); reset.After(time.Now()) {
 		return reset
 	}
@@ -1062,6 +1170,15 @@ func (p *AccountPool) ClearSession(sessionKey string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	delete(p.sessions, sessionKey)
+}
+
+// ClearSessionIfBound does not remove a newer binding made by another request.
+func (p *AccountPool) ClearSessionIfBound(sessionKey, accountID string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if binding, ok := p.sessions[sessionKey]; ok && binding.AccountID == accountID {
+		delete(p.sessions, sessionKey)
+	}
 }
 
 // Size 返回当前可接收请求的账号与访客会话数量
@@ -1576,7 +1693,7 @@ func (p *AccountPool) nextFrom(now time.Time, modelID string, excludedAccountIDs
 		start = 0
 	}
 	for _, pass := range []int{0, 1, 2} {
-		candidate := func(entry *accountEntry) bool {
+		available := func(entry *accountEntry) bool {
 			if !eligible(entry) {
 				return false
 			}
@@ -1591,10 +1708,30 @@ func (p *AccountPool) nextFrom(now time.Time, modelID string, excludedAccountIDs
 			}
 		}
 		maxContextWindow := -1
+		preferredWindow := -1
 		for _, entry := range p.entries {
-			if candidate(entry) {
-				maxContextWindow = max(maxContextWindow, entry.Client.ContextWindow())
+			if available(entry) {
+				window := entry.Client.ContextWindow()
+				maxContextWindow = max(maxContextWindow, window)
+				if !now.Before(entry.modelAvoidUntil[modelID]) {
+					preferredWindow = max(preferredWindow, window)
+				}
 			}
+		}
+		if maxContextWindow < 0 {
+			continue
+		}
+		// 只在同等上下文容量的候选中避开高峰账号，不降级上下文或改变硬冷却。
+		candidate := func(entry *accountEntry) bool {
+			return available(entry) && (preferredWindow != maxContextWindow ||
+				!now.Before(entry.modelAvoidUntil[modelID]))
+		}
+		if p.strategy == LeastUsed {
+			if entry, idx := p.pickLeastUsed(now, start, candidate, maxContextWindow); entry != nil {
+				p.index = idx + 1
+				return entry
+			}
+			continue
 		}
 		for offset := uint64(0); offset < uint64(len(p.entries)); offset++ {
 			idx := (start + offset) % uint64(len(p.entries))
@@ -1606,6 +1743,127 @@ func (p *AccountPool) nextFrom(now time.Time, modelID string, excludedAccountIDs
 		}
 	}
 	return nil
+}
+
+// pickLeastUsed 从满足条件的候选中按有效五小时用量从低到高选号：同在 leastUsedBand 内再按周用量比较，仍相近时按轮询顺序分散；无用量数据的账号按同批均值参与比较
+func (p *AccountPool) pickLeastUsed(now time.Time, start uint64, candidate func(*accountEntry) bool, maxContextWindow int) (*accountEntry, uint64) {
+	type scored struct {
+		idx      int
+		entry    *accountEntry
+		cur      float64
+		hasCur   bool
+		week     float64
+		hasWeek  bool
+		effCur   float64
+		baseWeek float64
+	}
+	var items []scored
+	var curSum, weekSum float64
+	var curCount, weekCount int
+	for idx, entry := range p.entries {
+		if !candidate(entry) || entry.Client.ContextWindow() != maxContextWindow {
+			continue
+		}
+		syncUsageDispatches(entry)
+		item := scored{idx: idx, entry: entry}
+		if usage := entry.Client.CachedUsage(); usage != nil {
+			item.cur, item.hasCur = windowRatio(usage.Current, now)
+			item.week, item.hasWeek = windowRatio(usage.Weekly, now)
+			if item.hasCur {
+				curSum += item.cur
+				curCount++
+			}
+			if item.hasWeek {
+				weekSum += item.week
+				weekCount++
+			}
+		}
+		items = append(items, item)
+	}
+	if len(items) == 0 {
+		return nil, 0
+	}
+	if len(items) == 1 {
+		return items[0].entry, uint64(items[0].idx)
+	}
+	avgCur, avgWeek := 0.0, 0.0
+	if curCount > 0 {
+		avgCur = curSum / float64(curCount)
+	}
+	if weekCount > 0 {
+		avgWeek = weekSum / float64(weekCount)
+	}
+	minEffCur := 0.0
+	for i := range items {
+		baseCur := avgCur
+		if items[i].hasCur {
+			baseCur = items[i].cur
+		}
+		items[i].effCur = baseCur + float64(items[i].entry.dispatches)*leastUsedDispatchWeight
+		items[i].baseWeek = avgWeek
+		if items[i].hasWeek {
+			items[i].baseWeek = items[i].week
+		}
+		if i == 0 || items[i].effCur < minEffCur {
+			minEffCur = items[i].effCur
+		}
+	}
+	inCurBand := make([]bool, len(items))
+	minWeek := 0.0
+	firstWeek := true
+	for i := range items {
+		if items[i].effCur <= minEffCur+leastUsedBand {
+			inCurBand[i] = true
+			if firstWeek || items[i].baseWeek < minWeek {
+				minWeek = items[i].baseWeek
+				firstWeek = false
+			}
+		}
+	}
+	finalists := make(map[int]*accountEntry, len(items))
+	for i := range items {
+		if inCurBand[i] && items[i].baseWeek <= minWeek+leastUsedBand {
+			finalists[items[i].idx] = items[i].entry
+		}
+	}
+	n := uint64(len(p.entries))
+	for offset := uint64(0); offset < n; offset++ {
+		idx := (start + offset) % n
+		if entry, ok := finalists[int(idx)]; ok {
+			return entry, idx
+		}
+	}
+	return nil, 0
+}
+
+// syncUsageDispatches 在官网用量已刷新后清零本周期的临时派发计数
+func syncUsageDispatches(e *accountEntry) {
+	if e.Client == nil {
+		return
+	}
+	if usage := e.Client.CachedUsage(); usage != nil && !usage.FetchedAt.Equal(e.usageFetchedAt) {
+		e.usageFetchedAt = usage.FetchedAt
+		e.dispatches = 0
+	}
+}
+
+// noteDispatch 在账号空闲可接收本次请求时记录一次派发，避免刷新空窗期内请求集中到同一账号
+func noteDispatch(e *accountEntry) {
+	syncUsageDispatches(e)
+	if e.Client != nil && !e.Client.Busy() {
+		e.dispatches++
+	}
+}
+
+// windowRatio 返回窗口当前有效已用比例，已过重置时刻视为 0
+func windowRatio(window *gemini.UsageWindow, now time.Time) (float64, bool) {
+	if window == nil {
+		return 0, false
+	}
+	if !window.ResetAt.IsZero() && !window.ResetAt.After(now) {
+		return 0, true
+	}
+	return max(window.UsedRatio, 0), true
 }
 
 // guest 报告条目是否为访客会话

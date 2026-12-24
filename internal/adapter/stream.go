@@ -34,6 +34,7 @@ type generationMedia struct {
 }
 
 type generationResult struct {
+	claim          *tipClaim
 	Accumulator    *EventAccumulator
 	Client         *gemini.Client
 	ConversationID string
@@ -44,10 +45,49 @@ type generationResult struct {
 	StopSequence string
 	// Truncated 表示输出达到请求的输出上限后被截断
 	Truncated bool
-	// FirstEventTokens 是首个上游内容分块已包含的输出 token 数，用于扣除首块后计算平均速度
+	// FirstEventTokens 仅用于保留旧版管理日志的 after_first_tokens，不用于测速。
 	FirstEventTokens int
+	textSample upstreamTextSample
 	// MCPCalls 是本轮请求经官网自定义应用回调本机 MCP 服务执行的工具调用
 	MCPCalls []gemini.MCPToolCall
+}
+
+// upstreamTextSample 仅观察本次尝试主候选的上游正文，不代表客户端实际收到的分块。
+type upstreamTextSample struct {
+	first, last     string
+	firstAt, lastAt time.Time
+	rewritten       bool
+}
+
+func (s *upstreamTextSample) observe(event gemini.Event, acc *EventAccumulator, at time.Time) {
+	if event.Kind != gemini.EventText || event.Candidate != 0 || s.rewritten {
+		return
+	}
+	text := acc.Primary().Text
+	if text == s.last || s.firstAt.IsZero() && strings.TrimSpace(text) == "" {
+		return
+	}
+	// 追加事件已由 Apply 拼接。快照改写时先前的分块不再可比，不能按差值测速。
+	if (event.Snapshot != "" || event.Operation != gemini.SnapshotAppend) && !strings.HasPrefix(text, s.last) {
+		s.rewritten = true
+		return
+	}
+	if s.firstAt.IsZero() {
+		s.first, s.firstAt = text, at
+	}
+	s.last, s.lastAt = text, at
+}
+
+func (s *upstreamTextSample) record(trace *logging.Request) {
+	if trace == nil || s.rewritten || s.firstAt.IsZero() {
+		return
+	}
+	// 仅在成功后分词，首末使用相同的本地词表，不混入上游用量或失败尝试。
+	tokens := 0
+	if len(s.last) > len(s.first) {
+		tokens = max(0, tokencount.Text(s.last)-tokencount.Text(s.first))
+	}
+	trace.SetUpstreamText(s.firstAt, s.lastAt, tokens, len(s.last)-len(s.first))
 }
 
 type adapterEmitError struct{ err error }
@@ -68,11 +108,15 @@ func (e *accountContextError) Unwrap() error { return e.err }
 type outputMismatchError struct {
 	err        *gemini.ProtocolError
 	validation bool
-	correction bool
+	correction toolCorrectionKind
 }
 
 // correctableKey 是请求上下文中报告本次回答能否作废并带纠正说明重新生成的函数
 type correctableKey struct{}
+
+func canCorrectBeforeOutput(visible bool, regenerated int, key string, newSession, rebuildable bool) bool {
+	return !visible && regenerated < regenerations && (key == "" || newSession || rebuildable)
+}
 
 // toolOpeningHoldBytes 是带工具的回答开头扣住正文的字节数，期间没有出现声称或拒答的谓语才开始实时输出
 const toolOpeningHoldBytes = 600
@@ -356,10 +400,17 @@ func runGeneration(
 	trace.SetUsage(result.Accumulator.Usage.PromptTokens, result.Accumulator.Usage.ThoughtTokens, result.Accumulator.Usage.CompletionTokens)
 	trace.SetAfterFirstTokens(max(0, result.Accumulator.Usage.ThoughtTokens+result.Accumulator.Usage.CompletionTokens-result.FirstEventTokens))
 	trace.SetResult(result.ProviderModel, result.Accumulator.Session.CID, string(result.Accumulator.FinishReason))
+	plainText := !result.Truncated && result.StopSequence == "" && result.Accumulator.FinishReason == gemini.FinishStop
 	if len(bridge.Definitions) > 0 {
 		if _, calls, err := bridge.truncated(result.Truncated).Parse(result.Accumulator.Primary().Text); err == nil {
 			trace.SetToolCalls(len(calls))
+			plainText = plainText && len(calls) == 0
+		} else {
+			plainText = false
 		}
+	}
+	if plainText {
+		result.textSample.record(trace)
 	}
 	return result, accountID, nil
 }
@@ -401,11 +452,13 @@ func runGenerationAttempts(
 	if err := modelKnown(ctx, pool, modelName); err != nil {
 		return generationResult{}, "", err
 	}
+	trace.SetContinuation("new", "")
 	rebuildable := policy == sessionRebuild || isHistoryKey(sessionKey)
-	if isHistoryKey(sessionKey) && !pool.SessionIdle(sessionKey, requestedModel) {
-		sessionKey = ""
-	}
 	if _, _, _, exists := conversations.get(sessionKey); policy == sessionRebuild && !exists {
+		if sessionKey != "" {
+			trace.Progress("INFO", "", "未找到已确认的会话，使用完整历史重建")
+			trace.SetContinuation("rebuild", "session_missing")
+		}
 		sessionKey = ""
 	}
 	releaseSession := func() {}
@@ -417,6 +470,10 @@ func runGenerationAttempts(
 		}
 	}
 	defer releaseSession()
+	var alias string
+	if policy == sessionCreate {
+		sessionKey, alias = conversations.resolveAlias(sessionKey)
+	}
 	newSession := policy == sessionCreate || sessionKey == ""
 	if policy == sessionCreate && sessionKey != "" {
 		_, _, _, exists := conversations.get(sessionKey)
@@ -430,7 +487,7 @@ func runGenerationAttempts(
 	regenerated, regenerating := 0, false
 	// 声称工具不可用的回答只在首个可见输出前、还能在新会话重新生成时作废
 	ctx = context.WithValue(ctx, correctableKey{}, func() bool {
-		return !visibleOutput() && regenerated < regenerations && (sessionKey == "" || newSession || rebuildable)
+		return canCorrectBeforeOutput(visibleOutput(), regenerated, sessionKey, newSession, rebuildable)
 	})
 	availableAccounts := pool.Size()
 	if availableAccounts == 0 {
@@ -461,6 +518,7 @@ func runGenerationAttempts(
 		excludedAccountIDs[accountID] = struct{}{}
 	}
 	lastAccountID := ""
+	rebuildOnAccount := ""
 	lastFailedAt := time.Time{}
 	lastFailedAccount := ""
 	var lastErr error
@@ -479,14 +537,31 @@ func runGenerationAttempts(
 		if len(excludedAccountIDs) < availableAccounts || regenerating {
 			return true
 		}
-		return upstreamStatus(lastErr) == http.StatusTooManyRequests && !quotaSwitchExhausted() && recoverAccounts()
+		return rateLimitError(lastErr) && !quotaSwitchExhausted() && recoverAccounts()
 	}
 	// retryPending 表示上一次尝试失败后要换号重试，取得下一个账号时才写入重试日志
 	retryPending := false
+	rebuild := func(reason string) {
+		trace.SetContinuation("rebuild", reason)
+		sessionKey, newSession, requestAttempts = "", true, accountAttempts(availableAccounts)
+	}
 	for attemptsLeft() {
 		selectionKey := sessionKey
+		requiredAccount := rebuildOnAccount
+		sameAccountRebuild := rebuildOnAccount != ""
 		if newSession {
 			selectionKey = ""
+		} else if sessionKey != "" {
+			_, owner, _, ok := conversations.get(sessionKey)
+			if !ok || owner == "" {
+				if !rebuildable || visibleOutput() {
+					return generationResult{}, "", &gemini.ProtocolError{HTTPStatus: 400, Message: "未知会话标识，请发送完整历史重建会话"}
+				}
+				trace.Progress("INFO", "", "未找到已确认的会话，使用完整历史重建")
+				rebuild("session_missing")
+				continue
+			}
+			requiredAccount = owner
 		}
 		trace.SetStage("等待账号")
 		excluded := excludedAccountIDs
@@ -498,9 +573,21 @@ func runGenerationAttempts(
 				return generationResult{}, lastAccountID, err
 			}
 		}
-		client, accountID, releaseRequest, localExclusive, err := pool.AcquireForGeneration(ctx, selectionKey, requestedModel, excluded)
+		acquire := pool.AcquireForGeneration
+		if requiredAccount != "" {
+			acquire, selectionKey = pool.AcquireForConversationGeneration, requiredAccount
+		}
+		client, accountID, releaseRequest, localExclusive, err := acquire(ctx, selectionKey, requestedModel, excluded)
 		if err != nil {
 			return generationResult{}, accountID, err
+		}
+		rebuildOnAccount = ""
+		if client == nil && sameAccountRebuild && !visibleOutput() {
+			trace.Progress("INFO", accountID, "原会话账号不可用，重新选择账号并发送完整历史")
+			continue
+		}
+		if client == nil && bridge.correction == correctReadPromise {
+			return generationResult{}, lastAccountID, lastErr
 		}
 		if client == nil && regenerating {
 			regenerating = false
@@ -511,13 +598,15 @@ func runGenerationAttempts(
 		regenerating = false
 		if client == nil {
 			if sessionKey != "" && !newSession && accountID != "" {
-				if rebuildable {
-					sessionKey, newSession, requestAttempts = "", true, accountAttempts(availableAccounts)
+				reason := pool.PublicAccountReason(ctx, accountID, requestedModel)
+				if rebuildable && !visibleOutput() {
+					trace.Progress("INFO", accountID, "原会话账号不可用，重新选择账号并发送完整历史", "原因", reason)
+					rebuild("account_unavailable")
 					continue
 				}
-				return generationResult{}, accountID, &gemini.ProtocolError{HTTPStatus: 503, Message: fmt.Sprintf("The Gemini Web account that holds this conversation is unavailable (%s) and the conversation has no saved history to continue on another account", pool.PublicAccountReason(ctx, accountID, requestedModel))}
+				return generationResult{}, accountID, &gemini.ProtocolError{HTTPStatus: 503, Message: fmt.Sprintf("The Gemini Web account that holds this conversation is unavailable (%s) and the conversation has no saved history to continue on another account", reason)}
 			}
-			if (lastErr == nil || upstreamStatus(lastErr) == http.StatusTooManyRequests && !quotaSwitchExhausted()) && recoverAccounts() {
+			if (lastErr == nil || rateLimitError(lastErr) && !quotaSwitchExhausted()) && recoverAccounts() {
 				continue
 			}
 			if lastErr != nil {
@@ -546,12 +635,10 @@ func runGenerationAttempts(
 			return runGenerationWithClient(ctx, pool, client, accountID, attemptSessionKey, attemptNewSession, requestedModel, responseID, media, thinkingLevel, bridge, prepare, &attemptLocalCalled, emit)
 		}
 		var target *hedgeTarget
+		// A slow continuation must not race an unrelated account or a fresh web chat.
 		if !localExclusive {
-			if delay, ok := hedgeDelay(requestedModel); ok && (newSession || rebuildable) {
-				hedgeSessionKey := ""
-				if newSession {
-					hedgeSessionKey = sessionKey
-				}
+			if delay, ok := hedgeDelay(requestedModel); ok && bridge.correction != correctReadPromise && newSession && !sameAccountRebuild {
+				hedgeSessionKey := sessionKey
 				target = &hedgeTarget{delay: delay, excluded: excludedAccountIDs, run: func(ctx context.Context, client *gemini.Client, accountID string, emit func(gemini.Event) error) (generationResult, error) {
 					return runGenerationWithClient(ctx, pool, client, accountID, hedgeSessionKey, true, requestedModel, responseID, media, thinkingLevel, bridge, prepare, &attemptLocalCalled, emit)
 				}}
@@ -560,6 +647,7 @@ func runGenerationAttempts(
 		result, winnerID, err := raceFirstEvent(ctx, pool, requestedModel, client, accountID, releaseRequest, !localExclusive, run, onEvent, target)
 		accountID = winnerID
 		if err == nil {
+			conversations.rememberWinner(pool, result, accountID, alias)
 			result.Model = cmp.Or(result.Model, requestedModel)
 			if projection != nil {
 				projection.keepSentText(result.Accumulator.candidate(0))
@@ -592,13 +680,27 @@ func runGenerationAttempts(
 			}
 		}
 		var mismatch *outputMismatchError
-		if errors.As(err, &mismatch) && mismatch.correction {
-			bridge.Corrected = true
+		if bridge.correction == correctReadPromise { // never loop a failed repair
+			return generationResult{}, accountID, err
+		}
+		if errors.As(err, &mismatch) && mismatch.correction != noToolCorrection {
+			bridge.correction = mismatch.correction
+			if mismatch.correction == correctReadPromise {
+				// No visible output or tool execution. Rebuild from the caller's full input on the same account.
+				trace.AttemptFailed(accountID, upstreamStatus(err), err)
+				pinned = accountID
+				rebuild("tool_output_mismatch")
+				regenerated++
+				regenerating, retryPending = true, true
+				continue
+			}
 		}
 		if errors.Is(err, gemini.ErrConversationLost) && rebuildable && !newSession && !visibleOutput() {
 			trace.AttemptFailed(accountID, upstreamStatus(err), err)
+			trace.Progress("INFO", accountID, "原网页会话无法安全续接，优先在同一账号发送完整历史")
 			retryPending = true
-			sessionKey, newSession, requestAttempts = "", true, accountAttempts(availableAccounts)
+			rebuildOnAccount = accountID
+			rebuild("conversation_lost")
 			continue
 		}
 		if errors.Is(err, gemini.ErrGuestAttachments) && !pool.RetryAfter(ctx, requestedModel).IsZero() && (sessionKey == "" || newSession || rebuildable) {
@@ -608,11 +710,15 @@ func runGenerationAttempts(
 			if !retrying {
 				return generationResult{}, accountID, noAccountError(ctx, pool, requestedModel)
 			}
-			sessionKey, newSession, requestAttempts = "", true, accountAttempts(availableAccounts)
+			if sessionKey != "" && !newSession {
+				rebuild("guest_attachments")
+			} else {
+				sessionKey, newSession, requestAttempts = "", true, accountAttempts(availableAccounts)
+			}
 			continue
 		}
-		if rebuildable && sessionKey != "" && !newSession && (isAccountContextError(err) || errors.Is(err, gemini.ErrGuestAttachments) || retryableAccountError(err) && !visibleOutput()) {
-			transient := gemini.TransientError(err) || isOutputMismatchError(err)
+		if rebuildable && sessionKey != "" && !newSession && !visibleOutput() && (isAccountContextError(err) || errors.Is(err, gemini.ErrGuestAttachments) || retryableAccountError(err)) {
+			transient := transientGenerationError(err)
 			isQuota := quotaSwitchError(err)
 			if isQuota && quotaSwitchExhausted() || !isAccountContextError(err) && !errors.Is(err, gemini.ErrGuestAttachments) && !isQuota && !transient && nonQuotaSwitchExhausted() {
 				trace.AttemptFailed(accountID, upstreamStatus(err), err)
@@ -633,7 +739,20 @@ func runGenerationAttempts(
 				regenerated++
 				regenerating = true
 			}
-			sessionKey, newSession, requestAttempts = "", true, accountAttempts(availableAccounts)
+			switch {
+			case isAccountContextError(err):
+				rebuild("context_limit")
+			case errors.Is(err, gemini.ErrGuestAttachments):
+				rebuild("guest_attachments")
+			case gemini.IsHighDemandModelMismatch(err):
+				rebuild("high_demand")
+			case isOutputMismatchError(err):
+				rebuild("output_mismatch")
+			case isQuota:
+				rebuild("quota")
+			default:
+				rebuild("retryable_failure")
+			}
 			continue
 		}
 		if isAccountContextError(err) {
@@ -646,7 +765,7 @@ func runGenerationAttempts(
 			regenerating = attemptRegenerating
 			continue
 		}
-		if (gemini.TransientError(err) || isOutputMismatchError(err)) && (sessionKey == "" || newSession) && regenerated < regenerations && !visibleOutput() {
+		if transientGenerationError(err) && (sessionKey == "" || newSession) && regenerated < regenerations && !visibleOutput() {
 			regenerated++
 			trace.AttemptFailed(accountID, upstreamStatus(err), err)
 			retryPending = true
@@ -663,7 +782,7 @@ func runGenerationAttempts(
 			limitHit = usedRequestAttempts >= requestAttempts || nonQuotaSwitchExhausted()
 		}
 		if (sessionKey != "" && !newSession) || limitHit || !retryableAccountError(err) || visibleOutput() {
-			retrying := upstreamStatus(err) == http.StatusTooManyRequests && !limitHit && retryableAccountError(err) && recoverAccounts()
+			retrying := rateLimitError(err) && !limitHit && retryableAccountError(err) && recoverAccounts()
 			trace.AttemptFailed(accountID, upstreamStatus(err), err)
 			retryPending = retrying
 			if retrying {
@@ -744,7 +863,7 @@ func accountAttempts(available int) int {
 func awaitAccountRecovery(ctx context.Context, pool *balancer.AccountPool, modelID string) bool {
 	recoverAt := pool.RetryAfter(ctx, modelID)
 	wait := time.Until(recoverAt)
-	if recoverAt.IsZero() || wait > modelRecoveryWindow {
+	if recoverAt.IsZero() || wait > recoveryWindow(pool) {
 		return false
 	}
 	select {
@@ -793,7 +912,6 @@ func runGenerationWithClient(
 	}
 	var conversation *gemini.ConversationState
 	continuation := false
-	branch := false
 	contextTokens := 0
 	existingCID := ""
 	existingSaved := false
@@ -812,13 +930,17 @@ func runGenerationWithClient(
 			continuation = true
 			snapshot := conversation.Snapshot()
 			existingCID, existingSaved = snapshot.CID, snapshot.Saved
-			branch = !conversations.isLatest(snapshot)
 		}
 		if boundAccountID != accountID {
 			return generationResult{}, &gemini.ProtocolError{HTTPStatus: 409, Message: "会话绑定账号已变化，请开始新会话"}
 		}
 	}
 	defer conversations.hold(existingCID)()
+	mode := "完整历史"
+	if continuation {
+		mode = "续接"
+	}
+	trace.Progress("DEBUG", accountID, "选择网页会话路径", "模式", mode)
 	prompt, files, err := prepare(client, continuation)
 	trace.SetMedia(len(files))
 	if err != nil {
@@ -828,7 +950,7 @@ func runGenerationWithClient(
 		}
 		return generationResult{}, &gemini.ProtocolError{HTTPStatus: 400, Message: err.Error()}
 	}
-	if bridge.Corrected {
+	if bridge.correction != noToolCorrection {
 		prompt = correctedPrompt(prompt, bridge.toolCorrection())
 	}
 	promptTokens := contextTokens + tokencount.Content(prompt) + mediaTokens(files)
@@ -861,10 +983,12 @@ func runGenerationWithClient(
 	}
 	firstEventSeen := false
 	firstEventTokens := 0
+	var textSample upstreamTextSample
 	handle := func(event gemini.Event) error {
 		if cutter != nil && cutter.matched != "" || limit != nil && limit.hit {
 			return nil
 		}
+		observedAt := time.Now()
 		isContent := false
 		switch event.Kind {
 		case gemini.EventText, gemini.EventThought, gemini.EventCode, gemini.EventMedia, gemini.EventImageProgress:
@@ -882,6 +1006,7 @@ func runGenerationWithClient(
 		if err := accumulator.Apply(event); err != nil {
 			return err
 		}
+		textSample.observe(event, accumulator, observedAt)
 		if isContent && !firstEventSeen {
 			firstEventSeen = true
 			firstUsage := estimatedUsage(accumulator, 0)
@@ -914,6 +1039,7 @@ func runGenerationWithClient(
 		}
 		return nil
 	}
+	var claim *tipClaim
 	var createdSessions []gemini.ConversationSnapshot
 	var localReqID string
 	var localToolCalledFn func() bool
@@ -942,9 +1068,24 @@ func runGenerationWithClient(
 		ImageCount:       media.imageCount,
 		Files:            files,
 		Conversation:     conversation,
-		Branch:           branch,
-		ClientTools:      len(bridge.Definitions) > 0,
-		LocalToolCalled:  localToolCalledFn,
+		BeginContinuation: func(parent gemini.ConversationSnapshot) (branch bool, err error) {
+			branch, claim, err = conversations.beginContinuation(parent)
+			if parent.CID != "" {
+				if err != nil {
+					trace.Progress("DEBUG", accountID, "网页会话父轮未确认，拒绝增量续接")
+				} else {
+					mode := "delta"
+					if branch {
+						mode = "branch"
+					}
+					trace.SetContinuation(mode, "")
+					trace.Progress("DEBUG", accountID, "已验证网页会话父轮", "从原父轮分支", branch)
+				}
+			}
+			return branch, err
+		},
+		ClientTools:     len(bridge.Definitions) > 0,
+		LocalToolCalled: localToolCalledFn,
 		OnSession: func(snapshot gemini.ConversationSnapshot) {
 			if snapshot.CID != "" {
 				createdSessions = append(createdSessions, snapshot)
@@ -1023,8 +1164,15 @@ func runGenerationWithClient(
 			return generationResult{}, &outputMismatchError{err: &gemini.ProtocolError{HTTPStatus: 502, Message: err.Error(), Retryable: true}, validation: len(bridge.Definitions) == 0}
 		}
 		correctable, _ := ctx.Value(correctableKey{}).(func() bool)
-		if len(bridge.Definitions) > 0 && len(calls) == 0 && !strings.EqualFold(strings.TrimSpace(bridge.Choice), "none") && correctable != nil && correctable() && misreportsTools(primary.Text) {
-			return generationResult{}, &outputMismatchError{err: &gemini.ProtocolError{HTTPStatus: 502, Message: "回答声称工具调用次数用尽或无法使用工具", Retryable: true}, correction: true}
+		if correctable != nil && correctable() && ctx.Err() == nil {
+			switch kind := bridge.missingToolCorrection(primary.Text, calls); kind {
+			case correctToolRefusal:
+				return generationResult{}, &outputMismatchError{err: &gemini.ProtocolError{HTTPStatus: 502, Message: "回答声称工具调用次数用尽或无法使用工具", Retryable: true}, correction: kind}
+			case correctReadPromise:
+				if (cutter == nil || cutter.matched == "") && len(primary.Codes)+len(primary.Media)+len(primary.Citations) == 0 {
+					return generationResult{}, &outputMismatchError{err: &gemini.ProtocolError{HTTPStatus: 502, Message: "模型只承诺读取文件，未发出工具调用", Retryable: true}, correction: kind}
+				}
+			}
 		}
 		if err != nil {
 			return generationResult{}, &outputMismatchError{err: &gemini.ProtocolError{HTTPStatus: 502, Message: err.Error(), Retryable: true}}
@@ -1033,7 +1181,6 @@ func runGenerationWithClient(
 	if accumulator.Usage == nil {
 		accumulator.Usage = estimatedUsage(accumulator, promptTokens)
 	}
-	nextContextTokens := accumulator.Usage.PromptTokens + accumulator.Usage.CompletionTokens + 1
 
 	if conversation == nil && accumulator.Session.CID != "" {
 		session := accumulator.Session
@@ -1041,25 +1188,10 @@ func runGenerationWithClient(
 		conversation = gemini.NewConversationStateFrom(session)
 	}
 	if conversation != nil {
-		snapshot := conversation.Snapshot()
 		if accumulator.Session.CID != "" {
 			conversation.Update(accumulator.Session)
-			snapshot = conversation.Snapshot()
 		}
-		if continueSession.Load() && !client.Guest() {
-			keys := []string{responseID, snapshot.CID}
-			remember := allowNewSession && sessionKey != "" && !isHistoryKey(sessionKey)
-			if remember {
-				keys = append(keys, sessionKey)
-			}
-			conversations.put(conversation, accountID, nextContextTokens, keys...)
-			pool.BindSession(responseID, accountID)
-			pool.BindSession(snapshot.CID, accountID)
-			if remember {
-				pool.BindSession(sessionKey, accountID)
-			}
-		}
-		accumulator.Session = snapshot
+		accumulator.Session = conversation.Snapshot()
 	}
 
 	providerModel := actualProviderModel(client, model, accumulator.Metadata)
@@ -1077,6 +1209,7 @@ func runGenerationWithClient(
 		}
 	}
 	result := generationResult{
+		claim:         claim,
 		Model:         model.ID,
 		Accumulator:   accumulator,
 		Client:        client,
@@ -1091,6 +1224,7 @@ func runGenerationWithClient(
 	}
 	result.Truncated = truncated
 	result.FirstEventTokens = firstEventTokens
+	result.textSample = textSample
 	if localReqID != "" && !takenLocal {
 		var called bool
 		mcpCalls, called = finishLocalMCPRequest(localReqID)
@@ -1172,6 +1306,10 @@ func retryableAccountError(err error) bool {
 	return true
 }
 
+func transientGenerationError(err error) bool {
+	return gemini.TransientError(err) || isOutputMismatchError(err) || gemini.IsHighDemandModelMismatch(err)
+}
+
 func isOutputMismatchError(err error) bool {
 	var mismatch *outputMismatchError
 	return errors.As(err, &mismatch) || errors.Is(err, gemini.ErrUpstreamFailureText)
@@ -1246,13 +1384,19 @@ func actualProviderModel(client *gemini.Client, requested gemini.Model, metadata
 	return requestedModel
 }
 
+// 高峰分流也返回 429，但不消耗额度，不应等待账号冷却或原地重试续接。
+func rateLimitError(err error) bool {
+	return upstreamStatus(err) == http.StatusTooManyRequests && !gemini.IsHighDemandModelMismatch(err)
+}
+
 // quotaSwitchError 判断错误是否属于额度用尽或频率限制，换号次数受 MAX_QUOTA_SWITCHES 控制
 func quotaSwitchError(err error) bool {
-	return upstreamStatus(err) == http.StatusTooManyRequests || usageLimitError(err)
+	return rateLimitError(err) || usageLimitError(err)
 }
 
 // usageLimitError 判断错误是否为官网用量上限 1037 或用量用满后的模型降级，此时先读取账号用量再按其重置时刻冷却
 func usageLimitError(err error) bool {
 	var protocolErr *gemini.ProtocolError
-	return errors.As(err, &protocolErr) && protocolErr.Code == 1037 || errors.Is(err, gemini.ErrModelMismatch)
+	return errors.As(err, &protocolErr) && protocolErr.Code == 1037 ||
+		errors.Is(err, gemini.ErrModelMismatch) && !gemini.IsHighDemandModelMismatch(err)
 }
