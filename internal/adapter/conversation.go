@@ -2,6 +2,7 @@ package adapter
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -197,13 +198,17 @@ func (r *conversationRegistry) markTemporary(snapshot gemini.ConversationSnapsho
 	r.markTemporaryChat(snapshot, accountID, "", 0)
 }
 
-// markTemporaryChat 登记一个结束生成后需要从网页历史删除的会话，同一 CID 再次登记时保留已有的非零模型信息
+// MarkTemporaryChat 登记一个需要从网页历史删除的普通会话并写入账本库的待删除表，同一 CID 再次登记时保留已有的非零模型信息
+func MarkTemporaryChat(snapshot gemini.ConversationSnapshot, accountID string, variant string, level gemini.ThinkingLevel) {
+	conversations.markTemporaryChat(snapshot, accountID, variant, level)
+}
+
+// markTemporaryChat 登记一个结束生成后需要从网页历史删除的会话并写入账本库的待删除表，同一 CID 再次登记时保留已有的非零模型信息
 func (r *conversationRegistry) markTemporaryChat(snapshot gemini.ConversationSnapshot, accountID string, variant string, level gemini.ThinkingLevel) {
 	if snapshot.CID == "" {
 		return
 	}
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	existing := r.temporary[snapshot.CID]
 	mode := snapshot.ModelMode
 	if mode == 0 {
@@ -221,6 +226,14 @@ func (r *conversationRegistry) markTemporaryChat(snapshot gemini.ConversationSna
 		variant:   variant,
 		level:     level,
 		touched:   time.Now(),
+	}
+	store := r.store
+	r.mu.Unlock()
+	if store == nil {
+		return
+	}
+	if err := store.SavePendingChat(context.Background(), requestdb.PendingChat{CID: snapshot.CID, Account: accountID, Mode: mode, Variant: variant, Level: int(level)}); err != nil {
+		logging.Warn(accountID, "记录待删除网页会话失败", "会话", snapshot.CID, "错误", err)
 	}
 }
 
@@ -277,27 +290,56 @@ func (r *conversationRegistry) takeTemporary(now time.Time, all bool) map[string
 	return taken
 }
 
-// deleteChats 按官网侧栏删除流程从各会话所属账号的网页历史中删除会话（GzXR5e、qWymEb 及关联异步任务的 Q4Gw3c），非退出清理遇临时错误时最多重试三次
+// deleteChats 按官网侧栏删除流程从各会话所属账号的网页历史中删除会话（GzXR5e、qWymEb 及关联异步任务的 Q4Gw3c），删除成功后去掉账本库中的待删除记录；非退出清理遇错误或账号尚未就绪时最多重试三次，仍未删除的会话留待下次启动
 func deleteChats(ctx context.Context, pool *balancer.AccountPool, chats map[string]temporaryChat, retryOnFailure bool) {
+	conversations.mu.Lock()
+	store := conversations.store
+	conversations.mu.Unlock()
 	for cid, chat := range chats {
-		client := pool.Client(chat.accountID)
-		if client == nil {
-			continue
+		err := errAccountNotReady
+		if client := pool.Client(chat.accountID); client != nil {
+			err = client.DeleteConversation(ctx, cid, chat.mode, chat.variant, chat.level)
 		}
-		if err := client.DeleteConversation(ctx, cid, chat.mode, chat.variant, chat.level); err != nil {
+		if err != nil {
 			logging.Warn(chat.accountID, "删除网页会话失败", "会话", cid, "错误", err)
 			if retryOnFailure && ctx.Err() == nil && chat.retries < 3 {
 				conversations.mu.Lock()
 				if _, exists := conversations.temporary[cid]; !exists {
 					chat.retries++
-					chat.touched = time.Now()
 					conversations.temporary[cid] = chat
 				}
 				conversations.mu.Unlock()
 			}
 			continue
 		}
+		if store != nil {
+			if err := store.RemovePendingChat(ctx, cid); err != nil {
+				logging.Warn(chat.accountID, "去掉待删除网页会话记录失败", "会话", cid, "错误", err)
+			}
+		}
 		logging.Info(chat.accountID, "已删除网页会话", "会话", cid)
+	}
+}
+
+// errAccountNotReady 表示待删除会话所属的账号还没有可用的客户端
+var errAccountNotReady = errors.New("账号尚未就绪")
+
+// restorePendingChats 把上次运行没有删除的网页会话重新登记为待删除，由定时清理在账号就绪后删除
+func restorePendingChats(store *requestdb.Store) {
+	chats, err := store.PendingChats(context.Background())
+	if err != nil {
+		logging.Warn(logging.SourceService, "读取待删除网页会话失败", "错误", err)
+		return
+	}
+	conversations.mu.Lock()
+	defer conversations.mu.Unlock()
+	for _, chat := range chats {
+		if _, exists := conversations.temporary[chat.CID]; !exists {
+			conversations.temporary[chat.CID] = temporaryChat{accountID: chat.Account, mode: chat.Mode, variant: chat.Variant, level: gemini.ThinkingLevel(chat.Level)}
+		}
+	}
+	if len(chats) > 0 {
+		logging.Info(logging.SourceService, "恢复待删除网页会话", "数量", len(chats))
 	}
 }
 

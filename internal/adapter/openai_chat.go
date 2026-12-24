@@ -172,12 +172,13 @@ func ChatCompletionHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 			writeOpenAIError(c, upstreamStatus(err), openAIUpstreamCode(err), err.Error())
 			return
 		}
-		thinkingLevel, includeThoughts, err := openAIChatThinkingSettings(request)
+		thinkingLevel, includeThoughts, thinkingExplicit, err := openAIChatThinkingSettings(request)
 		if err != nil {
 			writeOpenAIError(c, http.StatusBadRequest, "invalid_request", err.Error())
 			return
 		}
 		thinkingLevel, includeThoughts = suffix.apply(thinkingLevel, includeThoughts)
+		thinkingExplicit = thinkingExplicit || suffix.level != 0
 
 		unsupported := unsupportedChatParameters(request)
 		setUnsupportedParameters(c, unsupported)
@@ -203,7 +204,7 @@ func ChatCompletionHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 				key, keyPolicy = "", sessionCreate
 			}
 			result, accountID, err := runGeneration(
-				c.Request.Context(), pool, key, keyPolicy, request.Model, choiceSessionResponseID(responseID, choice), generationMedia{}, thinkingLevel, bridge,
+				c.Request.Context(), pool, key, keyPolicy, request.Model, choiceSessionResponseID(responseID, choice), generationMedia{thinkingExplicit: thinkingExplicit}, thinkingLevel, bridge,
 				func(client *gemini.Client, continuation bool) (string, []gemini.FileData, error) {
 					return buildOpenAIChatPrompt(c, client, request, continuation, bridge.declared(historyToolsDeclared(continuation, key, toolsChanged)))
 				},
@@ -578,6 +579,9 @@ func buildOpenAIResponse(responseID string, created int64, result generationResu
 	if result.ConversationID != "" {
 		response["conversation_id"] = result.ConversationID
 	}
+	if len(result.MCPCalls) > 0 {
+		response["mcp_calls"] = result.MCPCalls
+	}
 	response["usage"] = openAIUsage(result.Accumulator.Usage)
 	return response, nil
 }
@@ -693,6 +697,9 @@ func writeOpenAIFinish(w io.Writer, id string, created int64, model string, choi
 	}
 	if result.ConversationID != "" {
 		chunk["conversation_id"] = result.ConversationID
+	}
+	if len(result.MCPCalls) > 0 {
+		chunk["mcp_calls"] = result.MCPCalls
 	}
 	return writeSSEJSON(w, fieldorder.Official("chat", chunk))
 }

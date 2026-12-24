@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/Mag1cFall/Gemini-Web2API/internal/adapter"
 	"github.com/Mag1cFall/Gemini-Web2API/internal/balancer"
 	"github.com/Mag1cFall/Gemini-Web2API/internal/gemini"
 	"github.com/Mag1cFall/Gemini-Web2API/internal/logging"
@@ -91,7 +92,7 @@ func (h *handler) ping(ctx context.Context, request *logging.Request, client *ge
 	if err != nil {
 		return err
 	}
-	var createdCIDs []string
+	var createdSessions []gemini.ConversationSnapshot
 	finish := ""
 	started := time.Now()
 	err = client.Stream(ctx, gemini.GenerateRequest{
@@ -99,7 +100,7 @@ func (h *handler) ping(ctx context.Context, request *logging.Request, client *ge
 		Model:  model,
 		OnSession: func(snapshot gemini.ConversationSnapshot) {
 			if snapshot.CID != "" {
-				createdCIDs = append(createdCIDs, snapshot.CID)
+				createdSessions = append(createdSessions, snapshot)
 			}
 		},
 	}, func(event gemini.Event) error {
@@ -111,24 +112,7 @@ func (h *handler) ping(ctx context.Context, request *logging.Request, client *ge
 		}
 		return nil
 	})
-	if client.TemporaryChats() && (resolved.Feature.SavedChatOnly() || resolved.FormatOption != 0) && len(createdCIDs) > 0 {
-		cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		level := gemini.ThinkingLevel(0)
-		if len(resolved.ThinkingLevels) > 0 {
-			level = resolved.ThinkingLevels[0]
-		}
-		seen := make(map[string]struct{}, len(createdCIDs))
-		for _, cid := range createdCIDs {
-			if _, ok := seen[cid]; ok {
-				continue
-			}
-			seen[cid] = struct{}{}
-			if delErr := client.DeleteConversation(cleanupCtx, cid, resolved.Mode, resolved.Variant, level); delErr != nil {
-				logging.Warn(account, "删除预热网页会话失败", "会话", cid, "错误", delErr)
-			}
-		}
-	}
+	cleanupWarmupSessions(client.TemporaryChats(), account, resolved, createdSessions, client.DeleteConversation)
 	var protocolErr *gemini.ProtocolError
 	switch {
 	case err == nil:
@@ -140,4 +124,46 @@ func (h *handler) ping(ctx context.Context, request *logging.Request, client *ge
 		h.Pool.ReportFailure(account, model, err)
 	}
 	return err
+}
+
+// cleanupWarmupSessions 在账号不保存历史时删除预热实际创建的普通网页会话，删除失败时登记到共用的待删除表
+func cleanupWarmupSessions(temporaryChats bool, account string, resolved gemini.Model, sessions []gemini.ConversationSnapshot, deleteFn func(context.Context, string, int, string, gemini.ThinkingLevel) error) {
+	if !temporaryChats || len(sessions) == 0 {
+		return
+	}
+	var toDelete []gemini.ConversationSnapshot
+	indexByCID := make(map[string]int, len(sessions))
+	for _, snapshot := range sessions {
+		if snapshot.CID == "" || !snapshot.Saved {
+			continue
+		}
+		if idx, exists := indexByCID[snapshot.CID]; exists {
+			if snapshot.ModelMode != 0 {
+				toDelete[idx].ModelMode = snapshot.ModelMode
+			}
+			if snapshot.ThinkingLevel != 0 {
+				toDelete[idx].ThinkingLevel = snapshot.ThinkingLevel
+			}
+			continue
+		}
+		indexByCID[snapshot.CID] = len(toDelete)
+		toDelete = append(toDelete, snapshot)
+	}
+	if len(toDelete) == 0 {
+		return
+	}
+	cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	for _, snapshot := range toDelete {
+		if snapshot.ModelMode == 0 {
+			snapshot.ModelMode = resolved.Mode
+		}
+		if snapshot.ThinkingLevel == 0 && len(resolved.ThinkingLevels) > 0 {
+			snapshot.ThinkingLevel = resolved.ThinkingLevels[0]
+		}
+		if delErr := deleteFn(cleanupCtx, snapshot.CID, snapshot.ModelMode, resolved.Variant, snapshot.ThinkingLevel); delErr != nil {
+			logging.Warn(account, "删除预热网页会话失败", "会话", snapshot.CID, "错误", delErr)
+			adapter.MarkTemporaryChat(snapshot, account, resolved.Variant, snapshot.ThinkingLevel)
+		}
+	}
 }

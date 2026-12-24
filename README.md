@@ -21,6 +21,7 @@
 - **请求账本**：SQLite 保存每个请求的用量，按模型、账号与协议统计并按 Gemini API 单价估算费用
 - **Gems**：账号自建的 Gem 与 Google 预置 Gem 以 `gem-<Gem ID>` 模型 ID 提供
 - **代理池**：多个 HTTP、HTTPS、SOCKS4、SOCKS5 代理组成代理池，每个账号固定绑定其中一个，定时检测并在代理不可用时自动改绑；支持每账号固定代理、直连与系统代理
+- **本机工具**：在管理端“本机工具”页开启后，客户端选用 `-task-local` 模型（如 `gemini-helium-task-local`），Gemini 网页上的模型就能列出、读取、搜索、写入与编辑你选定的本机文件夹，见[本机工具](#本机工具)
 - **模型映射**：支持将外部模型名映射到当前 Gemini 模型
 - **纯协议运行**：完成账号配置后无需浏览器和前端脚本
 
@@ -32,6 +33,7 @@
 | `gemini-4-carbon` | 4 Carbon | Most complex work | 32,768–1,048,576 |  |
 | `gemini-4-neon` | 4 Neon | Deeper analysis | 32,768–1,048,576 |  |
 | `gemini-auto` | Auto | Adapts to your needs | 32,768–1,048,576 |  |
+| `gemini-3.5-flash-lite` | 3.5 Flash-Lite | 官网临时对话模型（不进官网历史，当前与 `gemini-auto` 同路径，核对上游回报名） | 32,768–1,048,576 |  |
 | `gemini-4-hydrogen-task`、`gemini-4-carbon-task`、`gemini-4-neon-task` | Task | 代为执行任务 |  |  |
 | `gemini-default` | Default | 各账号的官方默认模型 |  |  |
 | `gemini-3.1-flash-image` | Nano Banana 2 | 图片生成与编辑 |  |  |
@@ -43,15 +45,15 @@
 | `gemini-deep-research`、`gemini-<模型>-deep-research` | Deep Research | 研究报告（可按账号目录选用底层模型） |  |  |
 | `gemini-guided-learning` | Guided Learning | 引导式学习（默认关闭，可在模型页开启） |  |  |
 
-- **模型目录**：服务启动时读取各账号的 Gemini Web 模型目录与官网工具，运行后以 `/v1/models` 为准；模型 ID 由官网菜单的型号名生成，官网的用途说明作为 `description`，账号收到新模型后自动公开；模型 ID 可带 `models/` 或 `google/` 前缀
+- **模型目录**：服务启动时读取各账号的 Gemini Web 模型目录与官网工具，运行后以 `/v1/models` 为准；模型 ID 由官网菜单的型号名生成，官网的用途说明作为 `description`，账号收到新模型后自动公开；模型 ID 可带 `models/` 或 `google/` 前缀。临时对话模型条目按各账号最近一次临时对话实际回报的型号名派生（初始为 `3.5 Flash-Lite`），持久化到 `data/requests.db`；回报名变化时该次请求报错并更新条目名，与账号菜单模型同名时不再列出
 - **开放模型**：管理端“模型”页可逐个选择模型是否在 API 中开放，保存为 `HIDDEN_MODELS` 写回 `.env` 并立即生效；默认隐藏 `gemini-canvas`、`gemini-guided-learning` 与 Google 预置 Gem（`predefined-gems`），账号自建 Gem、普通模型与上游新增模型默认开放；隐藏的模型不出现在 `/v1/models`，请求时返回 403 说明已在设置中关闭
-- **模型改名**：官网给同一位置的同一模型改名后，旧 ID 继续可用并解析到改名后的模型，`/v1/models` 以 `alias_of` 写明旧 ID 的去向；同一位置换成另一个模型时，原模型的 ID 随原模型下架。改名记录保存在 `data/requests.db`，重启后仍然有效，`MODEL_MAPPING`、`MODEL_ACCOUNTS` 与 `FIRST_EVENT_HEDGE_MODELS` 中的旧 ID 同样生效
+- **模型改名**：官网改名后旧 ID 继续可用，跟随改名后的 ID 解析到官网当前的模型（不同订阅层级、改名前后才导入的账号同样适用）；新 ID 在还没读到新目录的账号上也可用；`/v1/models` 以 `alias_of` 写明另一个名字对应的 ID；同一位置名字与模型都换掉的才算下架，原 ID 不指向别的模型。改名记录保存在 `data/requests.db`，重启后仍然有效，`MODEL_MAPPING`、`MODEL_ACCOUNTS` 与 `FIRST_EVENT_HEDGE_MODELS` 中的旧 ID 同样生效
 - **订阅层级**：只有更高订阅层级才有的模型返回 403，写明所需层级与当前账号的层级
 - **目录字段**：`available_account_count` 是可用账号数，`default` 标出默认模型，`thinking_levels` 列出可选思考强度
 - **工具模型**：工具 ID 只在账号具备对应官网工具时出现，由该账号的官网默认模型执行
 - **图片**：图片 ID 用于对话生图和 `/v1/images/*`（`n` 支持 1 至 10 张），`size` 与 `imageConfig.aspectRatio` 支持 1:1、9:16、3:4、4:3、16:9、2:3、21:9、1:8、8:1（`gemini-gif` 与 `gemini-video-gif` 动图对齐到官网 16:9 或 9:16）
 - **视频**：视频 ID 的 `imageConfig.aspectRatio` 支持横向 16:9 与竖向 9:16
-- **会话历史**：Task、Deep Research、GIF 动图、音乐与视频请求使用普通会话；`GEMINI_SAVE_HISTORY=false`（默认）时，这些请求新建的会话在生成结束超过一分钟且没有续接后或服务停止时自动从账号历史中删除（Task 会话同时删除关联任务记录）
+- **会话历史**：Helium、Neon、Carbon 这类可选思考强度的对话模型，以及 Task、Deep Research、GIF 动图、音乐与视频请求使用普通会话（官网的临时对话会把可选思考强度的模型换成 3.5 Flash-Lite 回答），`gemini-auto` 与生图请求使用临时对话（官网目前以 3.5 Flash-Lite 回答 `gemini-auto`）；`GEMINI_SAVE_HISTORY=false`（默认）时，普通会话先出现在官网历史里，在生成结束超过一分钟、没有进行中的请求且续接已过期（`GEMINI_CONTINUE_SESSION=true` 时按 `SESSION_TTL`）后自动删除，服务停止时全部删除，没删成的在下次启动后删除，重启后不能续接（Task 会话同时删除关联任务记录）
 - **Deep Research**：研究计划与进度作为思考内容返回，报告作为正文返回，报告中的引用以各协议的引用字段给出网页来源；一次通常需要十几分钟，客户端请求超时要设得更长；`/v1beta/interactions` 中的 `deep-research*` 代理映射到 `gemini-deep-research`（网页端没有独立的 Deep Research Max 档位）
 - **配额**：上下文窗口、模型权限和配额由账号的套餐与地区决定，账号用量在管理端账号页查看
 - **token usage**：文本输入、可见输出和思考摘要按 Gemini tokenizer 计算；计数接口中的图片、音频、视频与 PDF 按 Gemini API 计数规则估算
@@ -177,7 +179,7 @@ Cookie 来自登录了多个 Google 账号的浏览器时，用 `--authuser` 指
 程序启动时自动读取当前目录的 `.env`，setup 与日常服务使用同一个 `PROXY`。默认配置可以直接使用；需要调整时参照仓库中的 [`.env.example`](.env.example) 编写 `.env`。
 
 ```dotenv
-# 默认使用 Gemini Temporary Chat，不写入官网历史记录
+# 默认使用 Gemini Temporary Chat，必须使用普通会话的请求结束后从官网历史删除
 GEMINI_SAVE_HISTORY=false
 
 # 本地 2API 访问密钥，多个 key 用逗号分隔
@@ -224,6 +226,15 @@ docker compose up -d
 ```
 
 `setup --proxy` 与管理端导入时填写的代理写入账号认证文件 `auth/<账号>/storage-state.json` 的 `geminiWeb2api.proxy`；不填时导入请求经 `PROXY` 中的一个代理发出，账号运行时从代理池分配。代理出口需要位于 Gemini 支持的地区。
+
+## 本机工具
+
+- **开启**：在管理端侧栏“本机工具”页打开开关、选择工作目录并保存。服务在本机启动 MCP 服务，经公网入口为每个可用的账号在官网登记一个自定义应用，`/v1/models` 随即出现 Task 模型的 `-task-local` 条目（如 `gemini-helium-task-local`），本机工具只在 Task 模型上可用
+- **工具**：`list_dir`、`read_file`、`search_files`、`write_file` 与 `edit_file` 只访问工作目录内的文件，`.env*`、`.ssh`、`*.pem`、`*.key` 与本服务的 `auth` 目录不可访问；打开“允许执行命令”后另有 `run_command`，命令从工作目录启动，能访问工作目录以外的文件
+- **权限**：只读（列目录、读取与搜索）、写入需确认（写操作在本机工具页排队，逐条展开全文后允许或拒绝）、自动允许写入
+- **公网入口**：默认使用内置的免费 SSH 反向隧道，到期前自动切换，工具请求与返回内容经隧道转发到 Google；工作目录内容敏感时，在“自定义公网地址”填自有的 HTTPS 入口，并把它反向代理到“本机监听地址”（默认 `127.0.0.1:8018`）
+- **输出**：工具由官网调用，调用与结果按协议输出：Chat Completions 的 `mcp_calls`、Responses 的 `mcp_call`、Anthropic Messages 的 `mcp_tool_use` 与 `mcp_tool_result`、Gemini 的 `mcpCalls`；`-task-local` 请求可以同时带客户端的函数工具
+- **账号**：官网开放了自定义应用的账号才能使用，本机工具页列出每个账号的登记状态与不可用原因、最近的调用与失败原因；`-task-local` 请求只由登记了应用的账号处理，同一账号同时只处理一个，不发首个输出备用请求；关闭本机工具或删除账号时从官网删除该账号的应用
 
 ## API 端点
 
@@ -399,6 +410,7 @@ OpenAI SDK 的 base URL 使用 `http://127.0.0.1:8007/v1`；Claude 和 Google Ge
 | --- | --- | --- |
 | `GEMINI_SAVE_HISTORY` | 是否写入 Gemini 官网历史记录 | `false` |
 | `GEMINI_CONTINUE_SESSION` | 多轮对话续接上一轮所在的 Gemini 官网会话，只发送新消息（实验性） | `false` |
+| `TASK_THINKING` | 为 `-task` 模型列出同一模型的 Chat 思考强度，并允许在请求上显式指定这些档位（实验性，偏离官网 Task 策略） | `false` |
 | `NONSTREAM_KEEPALIVE` | 非流式请求等待结果期间每 10 秒写出一个换行 | `true` |
 | `FAKE_STREAM` | 流式请求收齐完整结果后再按流式输出 | `false` |
 | `GEMINI_AUTH_STATES` | 认证文件或目录，多个路径用逗号分隔 | `auth` |
@@ -430,6 +442,12 @@ OpenAI SDK 的 base URL 使用 `http://127.0.0.1:8007/v1`；Claude 和 Google Ge
 | `MAX_ACCOUNT_SWITCHES` | 上游返回 5xx、断流等非额度错误时一个请求最多换几次账号，`0` 为不换号 | 空（每个可用账号各试一次） |
 | `MAX_QUOTA_SWITCHES` | 同一请求内因额度用尽或频率限制（429）切换账号的次数上限：`off` 不限、`0` 不换号或正整数 | `off` |
 | `ACCOUNT_SWITCH_INTERVAL` | 同一请求内前一个账号失败后，换到下一个账号前从上次失败起等待的最短秒数：`off` 或正整数秒 | `off` |
+| `LOCAL_MCP_ENABLED` | 开启本机工具 | `false` |
+| `LOCAL_MCP_DIR` | 本机工具可以访问的工作目录 | 空 |
+| `LOCAL_MCP_MODE` | 本机工具权限：`readonly` 只读、`confirm` 写入需确认、`auto` 自动允许写入 | `confirm` |
+| `LOCAL_MCP_ALLOW_COMMAND` | 在 `confirm` 与 `auto` 下提供 `run_command` | `false` |
+| `LOCAL_MCP_PUBLIC_URL` | 自有的 HTTPS 公网入口，填写后不使用内置隧道 | 空 |
+| `LOCAL_MCP_LISTEN_ADDR` | 本机工具服务的本地监听地址（`主机:端口`），保存后立即切换监听；新地址无法监听时记录错误并保留原监听 | 空（自定义公网入口用 `127.0.0.1:8018`，内置隧道用随机回环端口） |
 
 - `MODEL_MAPPING` 的格式为 `别名:模型 ID`，多项用逗号分隔
 - 启动初始化失败的账号按 `ACCOUNT_COOLDOWN` 间隔重试

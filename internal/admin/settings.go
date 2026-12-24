@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -49,6 +50,7 @@ type ServiceConfig struct {
 	Proxy            string   `json:"proxy"`
 	SaveHistory      bool     `json:"save_history"`
 	ContinueSession  bool     `json:"continue_session"`
+	TaskThinking     bool     `json:"task_thinking"`
 	Keepalive        bool     `json:"nonstream_keepalive"`
 	FakeStream       bool     `json:"fake_stream"`
 	ModelMapping     string   `json:"model_mapping"`
@@ -81,6 +83,12 @@ type ServiceConfig struct {
 	MaxAccountSwitches    string `json:"max_account_switches"`
 	MaxQuotaSwitches      string `json:"max_quota_switches"`
 	AccountSwitchInterval string `json:"account_switch_interval"`
+	LocalMCPEnabled       bool   `json:"local_mcp_enabled"`
+	LocalMCPDir           string `json:"local_mcp_dir"`
+	LocalMCPMode          string `json:"local_mcp_mode"`
+	LocalMCPAllowCommand  bool   `json:"local_mcp_allow_command"`
+	LocalMCPPublicURL     string `json:"local_mcp_public_url"`
+	LocalMCPListenAddr    string `json:"local_mcp_listen_addr"`
 	// Invalid 是启动时取值无效、按默认值运行的 .env 项
 	Invalid []config.InvalidValue `json:"invalid"`
 	// Locked 是由进程环境变量或启动参数决定的配置项，键为 .env 名，值为 env 或 flag
@@ -93,6 +101,7 @@ type ConfigUpdate struct {
 	Proxy                 *string `json:"proxy"`
 	SaveHistory           *bool   `json:"save_history"`
 	ContinueSession       *bool   `json:"continue_session"`
+	TaskThinking          *bool   `json:"task_thinking"`
 	Keepalive             *bool   `json:"nonstream_keepalive"`
 	FakeStream            *bool   `json:"fake_stream"`
 	ModelMapping          *string `json:"model_mapping"`
@@ -121,6 +130,12 @@ type ConfigUpdate struct {
 	AccountSwitches       *string `json:"max_account_switches"`
 	QuotaSwitches         *string `json:"max_quota_switches"`
 	AccountSwitchInterval *string `json:"account_switch_interval"`
+	LocalMCPEnabled       *bool   `json:"local_mcp_enabled"`
+	LocalMCPDir           *string `json:"local_mcp_dir"`
+	LocalMCPMode          *string `json:"local_mcp_mode"`
+	LocalMCPAllowCommand  *bool   `json:"local_mcp_allow_command"`
+	LocalMCPPublicURL     *string `json:"local_mcp_public_url"`
+	LocalMCPListenAddr    *string `json:"local_mcp_listen_addr"`
 }
 
 // View 返回设置页的配置视图
@@ -129,7 +144,7 @@ func (s *Settings) View() ServiceConfig {
 	defer s.mu.RUnlock()
 	cfg := s.current
 	view := ServiceConfig{
-		ProxyAPIKey: cfg.ProxyAPIKey, Proxy: cfg.ProxyURL, SaveHistory: cfg.SaveHistory, ContinueSession: cfg.ContinueSession,
+		ProxyAPIKey: cfg.ProxyAPIKey, Proxy: cfg.ProxyURL, SaveHistory: cfg.SaveHistory, ContinueSession: cfg.ContinueSession, TaskThinking: cfg.TaskThinking,
 		Keepalive: cfg.NonstreamKeepalive, FakeStream: cfg.FakeStream,
 		ModelMapping: config.FormatModelMapping(cfg.ModelMapping), HiddenModels: config.FormatHiddenModels(cfg.HiddenModels), AccountCooldown: shortDuration(cfg.AccountCooldown),
 		SessionTTL: shortDuration(cfg.SessionTTL), InitTimeout: shortDuration(cfg.InitTimeout), LogLevel: cfg.LogLevel,
@@ -146,6 +161,12 @@ func (s *Settings) View() ServiceConfig {
 		MaxAccountSwitches:    config.FormatAccountSwitches(cfg.MaxAccountSwitches),
 		MaxQuotaSwitches:      cfg.MaxQuotaSwitches,
 		AccountSwitchInterval: cfg.AccountSwitchInterval,
+		LocalMCPEnabled:       cfg.LocalMCPEnabled,
+		LocalMCPDir:           cfg.LocalMCPDir,
+		LocalMCPMode:          cfg.LocalMCPMode,
+		LocalMCPAllowCommand:  cfg.LocalMCPAllowCommand,
+		LocalMCPPublicURL:     cfg.LocalMCPPublicURL,
+		LocalMCPListenAddr:    cfg.LocalMCPListenAddr,
 	}
 	if cfg.ListenAddress != s.active.ListenAddress {
 		view.RestartFields = append(view.RestartFields, "listen_addr")
@@ -242,6 +263,7 @@ func (s *Settings) Update(update ConfigUpdate) error {
 	}
 	setBool(update.SaveHistory, "GEMINI_SAVE_HISTORY", &next.SaveHistory)
 	setBool(update.ContinueSession, "GEMINI_CONTINUE_SESSION", &next.ContinueSession)
+	setBool(update.TaskThinking, "TASK_THINKING", &next.TaskThinking)
 	setBool(update.Keepalive, "NONSTREAM_KEEPALIVE", &next.NonstreamKeepalive)
 	setBool(update.FakeStream, "FAKE_STREAM", &next.FakeStream)
 	if update.ModelMapping != nil {
@@ -325,6 +347,20 @@ func (s *Settings) Update(update ConfigUpdate) error {
 	}
 	setChecked(update.QuotaSwitches, "MAX_QUOTA_SWITCHES", &next.MaxQuotaSwitches)
 	setChecked(update.AccountSwitchInterval, "ACCOUNT_SWITCH_INTERVAL", &next.AccountSwitchInterval)
+	setBool(update.LocalMCPEnabled, "LOCAL_MCP_ENABLED", &next.LocalMCPEnabled)
+	setString(update.LocalMCPDir, "LOCAL_MCP_DIR", &next.LocalMCPDir)
+	setChecked(update.LocalMCPMode, "LOCAL_MCP_MODE", &next.LocalMCPMode)
+	setBool(update.LocalMCPAllowCommand, "LOCAL_MCP_ALLOW_COMMAND", &next.LocalMCPAllowCommand)
+	setChecked(update.LocalMCPPublicURL, "LOCAL_MCP_PUBLIC_URL", &next.LocalMCPPublicURL)
+	setChecked(update.LocalMCPListenAddr, "LOCAL_MCP_LISTEN_ADDR", &next.LocalMCPListenAddr)
+	if next.LocalMCPEnabled && (!s.current.LocalMCPEnabled || (update.LocalMCPDir != nil && strings.TrimSpace(*update.LocalMCPDir) != s.current.LocalMCPDir)) {
+		dir := strings.TrimSpace(next.LocalMCPDir)
+		if dir == "" {
+			problems = append(problems, errors.New("开启本机工具前先设置工作目录"))
+		} else if info, err := os.Stat(dir); err != nil || !info.IsDir() {
+			problems = append(problems, errors.New("LOCAL_MCP_DIR 不存在或不是目录"))
+		}
+	}
 	for key := range env {
 		if source := s.current.Locked[key]; source != "" {
 			problems = append(problems, fmt.Errorf("%s 由%s决定，设置页不能修改", key, map[string]string{"env": "环境变量", "flag": "启动参数"}[source]))

@@ -340,6 +340,12 @@ func (instance *Instance) Serve(ctx context.Context) error {
 	adapter.SetAccountSwitchInterval(config.ParseOptionalSeconds(cfg.AccountSwitchInterval))
 	adapter.SetResponseModes(cfg.NonstreamKeepalive, cfg.FakeStream)
 	adapter.SetContinueSession(cfg.ContinueSession)
+	adapter.SetTaskThinking(cfg.TaskThinking)
+	localMCP := newLocalMCPController(ctx, pool)
+	pool.OnReady(localMCP.OnAccountReady)
+	pool.OnDetach(localMCP.OnAccountDetach)
+	adapter.SetLocalMCPReason(localMCP.Reason)
+	adapter.SetLocalMCPCalls(localMCP.BeginRequest, localMCP.HasToolCalled, localMCP.FinishRequest)
 	settings := admin.NewSettings(envPath, cfg, func(next config.Config) {
 		config.SetModelMapping(next.ModelMapping)
 		config.SetHiddenModels(next.HiddenModels)
@@ -361,10 +367,12 @@ func (instance *Instance) Serve(ctx context.Context) error {
 		adapter.SetAccountSwitchInterval(config.ParseOptionalSeconds(next.AccountSwitchInterval))
 		adapter.SetResponseModes(next.NonstreamKeepalive, next.FakeStream)
 		adapter.SetContinueSession(next.ContinueSession)
+		adapter.SetTaskThinking(next.TaskThinking)
 		manager.SetSettings(accounts.Settings{
 			InitTimeout: next.InitTimeout, RetryInterval: next.AccountCooldown, Proxy: next.ProxyURL,
 			SaveHistory: next.SaveHistory, AuthDir: authDirectory, Concurrency: next.PerAccountConcurrency,
 		})
+		localMCP.Apply(next)
 	})
 	workDir, _ := os.Getwd()
 	shuttingDown := make(chan struct{})
@@ -385,7 +393,7 @@ func (instance *Instance) Serve(ctx context.Context) error {
 		Pool: pool, Store: store, APIKey: settings.APIKey,
 		Admin: &admin.Deps{
 			Pool: pool, Accounts: manager, Store: store, Settings: settings, Version: Version(), StartedAt: started,
-			ListenAddr: listener.Addr().String(), ReservedListen: instance.reserved, DataDir: workDir, Desktop: instance.desktop, PickPath: instance.pickPath, Updates: updater, Stopping: shuttingDown,
+			ListenAddr: listener.Addr().String(), ReservedListen: instance.reserved, DataDir: workDir, Desktop: instance.desktop, PickPath: instance.pickPath, Updates: updater, LocalMCP: localMCP, Stopping: shuttingDown,
 		},
 	}))}
 	server.RegisterOnShutdown(func() { close(shuttingDown) })
@@ -416,6 +424,9 @@ func (instance *Instance) Serve(ctx context.Context) error {
 
 	initStarted := time.Now()
 	manager.Start(loaded)
+	if initial := settings.Snapshot(); initial.LocalMCPEnabled {
+		localMCP.Apply(initial)
+	}
 	status := pool.Status()
 	guest := balancer.StateUnavailable
 	if status.Guest != nil {
@@ -451,6 +462,7 @@ func (instance *Instance) Serve(ctx context.Context) error {
 		logging.Warn(logging.SourceService, "活动请求未在等待时间内结束，强制关闭", "等待", shutdownGrace, "活动请求", logging.ActiveCount())
 		_ = server.Close()
 	}
+	localMCP.Shutdown(shutdownContext)
 	adapter.DeleteTemporaryChats(shutdownContext, pool)
 	logging.Info(logging.SourceService, "服务已停止", "耗时", time.Since(stopping))
 	return nil
@@ -502,7 +514,7 @@ func firstEventHedge(cfg config.Config) adapter.FirstEventHedge {
 }
 
 // flagKeys 是启动参数覆盖的配置项
-var flagKeys = map[string]string{"auth": "GEMINI_AUTH_STATES", "listen": "LISTEN_ADDR"}
+var flagKeys = map[string]string{"auth": "GEMINI_AUTH_STATES", "listen": "LISTEN_ADDR", "task-thinking": "TASK_THINKING"}
 
 // ParseFlags 用命令行参数覆盖最常用的启动配置，返回是否打开管理页（显式 --open-ui 优先于 OPEN_UI，未设置时无参启动打开）
 func ParseFlags(args []string, cfg *config.Config) (bool, error) {
@@ -519,6 +531,7 @@ func ParseFlags(args []string, cfg *config.Config) (bool, error) {
 		openDefault = *cfg.OpenUI
 	}
 	openUI := flags.Bool("open-ui", openDefault, "启动后打开管理页")
+	taskThinking := flags.Bool("task-thinking", cfg.TaskThinking, "在 -task 模型上允许显式指定的 Chat 思考强度")
 	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
 		fmt.Fprintln(os.Stderr, usage(flags))
 		return false, err
@@ -536,6 +549,7 @@ func ParseFlags(args []string, cfg *config.Config) (bool, error) {
 
 	cfg.AuthStatePaths = config.SplitList(*authPaths)
 	cfg.ListenAddress = strings.TrimSpace(*listenAddress)
+	cfg.TaskThinking = *taskThinking
 	if cfg.ListenAddress == "" {
 		return false, fmt.Errorf("监听地址不能为空")
 	}

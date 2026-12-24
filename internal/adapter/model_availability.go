@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/Mag1cFall/Gemini-Web2API/internal/balancer"
@@ -26,6 +27,53 @@ func recoveryWindow(pool *balancer.AccountPool) time.Duration {
 
 // errCatalogNotReady 是没有任何账号已就绪或已读取模型目录时的错误
 var errCatalogNotReady = &gemini.ProtocolError{HTTPStatus: http.StatusServiceUnavailable, Message: "No model catalog is ready yet: accounts and the guest session are still loading"}
+
+// localMCPReasonFn 返回请求 -local 派生模型不可用时的状态码与原因说明
+var localMCPReasonFn atomic.Pointer[func() (int, string)]
+
+// SetLocalMCPReason 登记检查 -local 派生模型不可用原因的函数
+func SetLocalMCPReason(fn func() (int, string)) {
+	if fn == nil {
+		localMCPReasonFn.Store(nil)
+		return
+	}
+	localMCPReasonFn.Store(&fn)
+}
+
+// localModelError 当请求的 -task-local 派生模型在请求范围及基础模型绑定内存在支持派生的 Task 基础模型、但当前不可用时返回写明原因的错误；其余 -local 名称返回 nil 以沿用 404 并说明只支持 Task 模型
+func localModelError(ctx context.Context, pool *balancer.AccountPool, modelName string) error {
+	id := gemini.NormalizeModelID(config.MapModel(modelName))
+	if !strings.HasSuffix(id, gemini.LocalModelSuffix) {
+		return nil
+	}
+	base := strings.TrimSuffix(id, gemini.LocalModelSuffix)
+	if base == "" {
+		return nil
+	}
+	if !pool.ModelAvailability(ctx, base).Known {
+		return nil
+	}
+	derivable := false
+	for _, account := range pool.CatalogAccountsFor(ctx) {
+		model, err := account.Client.ResolveModel(base)
+		if err != nil {
+			continue
+		}
+		if model.Gem == "" && !model.TemporaryChat && model.Feature == gemini.FeatureTask {
+			derivable = true
+			break
+		}
+	}
+	if !derivable {
+		return nil
+	}
+	if fn := localMCPReasonFn.Load(); fn != nil {
+		if status, reason := (*fn)(); reason != "" {
+			return &gemini.ProtocolError{HTTPStatus: status, Message: fmt.Sprintf("模型 %q 不可用：%s", modelName, reason)}
+		}
+	}
+	return &gemini.ProtocolError{HTTPStatus: http.StatusBadRequest, Message: fmt.Sprintf("模型 %q 不可用：本机工具未开启", modelName)}
+}
 
 // hiddenModelError 在模型被设置在公开 API 中关闭时返回 403 错误，未关闭时返回 nil
 func hiddenModelError(pool *balancer.AccountPool, modelName string) error {
@@ -78,12 +126,15 @@ func modelKnown(ctx context.Context, pool *balancer.AccountPool, modelName strin
 	if err := tierError(ctx, pool, modelName); err != nil {
 		return err
 	}
+	if err := localModelError(ctx, pool, modelName); err != nil {
+		return err
+	}
 	return &gemini.ProtocolError{HTTPStatus: http.StatusNotFound, Message: modelNotFoundMessage(ctx, pool, modelName)}
 }
 
 // tierError 返回模型只在更高订阅层级可用时的 403 错误：请求范围内账号目录中该模型为上锁的升级项，或它只出现在请求范围外其他层级账号最近一次读取的目录中；都不是时返回 nil
 func tierError(ctx context.Context, pool *balancer.AccountPool, modelName string) error {
-	id := gemini.CanonicalModelID(config.MapModel(modelName))
+	id := gemini.ModelGroup(config.MapModel(modelName))
 	catalogs := gemini.AccountCatalogs()
 	counts := make(map[string]int)
 	scoped := make(map[string]bool)
@@ -103,12 +154,12 @@ func tierError(ctx context.Context, pool *balancer.AccountPool, modelName string
 		catalog := catalogs[account]
 		tier := cmp.Or(catalog.Tier, "guest")
 		if scoped[account] {
-			locked = locked || slices.Contains(catalog.Locked, id)
+			locked = locked || slices.ContainsFunc(catalog.Locked, func(lockedID string) bool { return gemini.ModelGroup(lockedID) == id })
 		}
 		if _, sameTier := counts[tier]; sameTier {
 			continue
 		}
-		if slices.ContainsFunc(catalog.Entries, func(entry gemini.CatalogEntry) bool { return entry.ID == id }) && !slices.Contains(required, tier) {
+		if slices.ContainsFunc(catalog.Entries, func(entry gemini.CatalogEntry) bool { return gemini.ModelGroup(entry.ID) == id }) && !slices.Contains(required, tier) {
 			required = append(required, tier)
 		}
 	}

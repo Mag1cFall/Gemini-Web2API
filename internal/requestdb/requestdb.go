@@ -77,7 +77,7 @@ CREATE TABLE IF NOT EXISTS requests (
  input_tokens INTEGER NOT NULL, reasoning_tokens INTEGER NOT NULL, reply_tokens INTEGER NOT NULL,
  total_tokens INTEGER NOT NULL, tool_calls INTEGER NOT NULL, error TEXT NOT NULL, attempts TEXT NOT NULL,
  thinking TEXT NOT NULL DEFAULT '', api_key TEXT NOT NULL DEFAULT '', failure_source TEXT NOT NULL DEFAULT '',
- continuation_mode TEXT NOT NULL DEFAULT '', rebuild_reason TEXT NOT NULL DEFAULT '', sent_prompt_bytes INTEGER NOT NULL DEFAULT 0);
+ continuation_mode TEXT NOT NULL DEFAULT '', rebuild_reason TEXT NOT NULL DEFAULT '', sent_prompt_bytes INTEGER NOT NULL DEFAULT 0, local_mcp INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS requests_time ON requests(time);
 CREATE INDEX IF NOT EXISTS requests_model_time ON requests(model, time);
 CREATE INDEX IF NOT EXISTS requests_account_time ON requests(account, time);
@@ -106,10 +106,11 @@ CREATE TABLE IF NOT EXISTS sessions (
  key TEXT PRIMARY KEY, cid TEXT NOT NULL, rid TEXT NOT NULL, rcid TEXT NOT NULL, token TEXT NOT NULL,
  model_mode INTEGER NOT NULL, turns INTEGER NOT NULL, account TEXT NOT NULL, context_tokens INTEGER NOT NULL, expires_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS sessions_expires ON sessions(expires_at);
+CREATE TABLE IF NOT EXISTS pending_chats (cid TEXT PRIMARY KEY, account TEXT NOT NULL, mode INTEGER NOT NULL, variant TEXT NOT NULL, level INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS cooldowns (
  account TEXT NOT NULL, model TEXT NOT NULL, until INTEGER NOT NULL, reason TEXT NOT NULL, PRIMARY KEY (account, model));
 CREATE TABLE IF NOT EXISTS model_catalogs (account TEXT PRIMARY KEY, catalog BLOB NOT NULL);
-CREATE TABLE IF NOT EXISTS model_renames (old TEXT PRIMARY KEY, current TEXT NOT NULL, hash TEXT NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS model_renames (old TEXT PRIMARY KEY, current TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS logs (
  seq INTEGER PRIMARY KEY AUTOINCREMENT, time INTEGER NOT NULL, level TEXT NOT NULL, request_id TEXT NOT NULL,
  text TEXT NOT NULL, data TEXT NOT NULL);
@@ -431,10 +432,14 @@ func (store *Store) write(batch []write) (err error) {
 				return err
 			}
 			usage := usageOf(info)
-			result, err := tx.Exec(`INSERT OR IGNORE INTO requests (id,time,protocol,path,model,provider_model,response_id,account,status,state,duration_ms,first_event_ms,queue_ms,input_tokens,reasoning_tokens,reply_tokens,total_tokens,tool_calls,error,attempts,thinking,api_key,failure_source,continuation_mode,rebuild_reason,sent_prompt_bytes) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			localMCP := 0
+			if info.LocalMCP {
+				localMCP = 1
+			}
+			result, err := tx.Exec(`INSERT OR IGNORE INTO requests (id,time,protocol,path,model,provider_model,response_id,account,status,state,duration_ms,first_event_ms,queue_ms,input_tokens,reasoning_tokens,reply_tokens,total_tokens,tool_calls,error,attempts,thinking,api_key,failure_source,continuation_mode,rebuild_reason,sent_prompt_bytes,local_mcp) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 				info.ID, finishedAt(info).UnixMilli(), info.Protocol, info.Path, info.Model, info.ProviderModel, info.ResponseID,
 				info.Account, info.Status, info.State, info.DurationMS, info.FirstEventMS, info.QueueMS,
-				usage.InputTokens, usage.ReasoningTokens, usage.ReplyTokens, usage.TotalTokens, info.ToolCalls, info.Error, string(encoded), info.Thinking, info.APIKey, info.FailureSource, info.ContinuationMode, info.RebuildReason, info.SentPromptBytes)
+				usage.InputTokens, usage.ReasoningTokens, usage.ReplyTokens, usage.TotalTokens, info.ToolCalls, info.Error, string(encoded), info.Thinking, info.APIKey, info.FailureSource, info.ContinuationMode, info.RebuildReason, info.SentPromptBytes, localMCP)
 			if err != nil {
 				return err
 			}

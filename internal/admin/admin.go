@@ -39,6 +39,7 @@ type Deps struct {
 	// PickPath 在桌面版弹出系统目录选择对话框，非桌面版为 nil
 	PickPath func(start string) (string, error)
 	Updates  UpdateService
+	LocalMCP LocalMCPService
 	// Stopping 在服务开始停机时关闭，已打开的事件流随之结束
 	Stopping <-chan struct{}
 }
@@ -133,6 +134,8 @@ func Mount(router *gin.Engine, deps Deps) {
 	api.POST("/proxies/check", h.checkProxies)
 	api.GET("/update", h.updateStatus)
 	api.POST("/update", h.applyUpdate)
+	api.GET("/local-mcp", h.localMCPStatus)
+	api.POST("/local-mcp/approvals/:id", h.resolveLocalMCPApproval)
 }
 
 // NotFound 以管理端错误体返回未知的 /api 路径
@@ -235,7 +238,8 @@ func (h *handler) modelsFrom(pool balancer.PoolStatus) []modelInfo {
 	for _, account := range pool.Accounts {
 		for _, cooldown := range account.ModelCooldowns {
 			if now.Before(cooldown.Until) {
-				cooling[cooldown.Model] = append(cooling[cooldown.Model], account.AccountID)
+				key := gemini.CanonicalModelID(cooldown.Model)
+				cooling[key] = append(cooling[key], account.AccountID)
 			}
 		}
 	}
@@ -254,7 +258,7 @@ func (h *handler) modelsFrom(pool balancer.PoolStatus) []modelInfo {
 			ID: model.ID, DisplayName: model.DisplayName, Description: model.Description, Default: model.Default,
 			AliasOf: model.AliasOf, Tool: modelTools[model.Feature], Capabilities: nonNil(model.Capabilities), ThinkingLevels: levels,
 			MinContextWindow: model.MinInputTokenLimit, MaxContextWindow: model.MaxInputTokenLimit,
-			Accounts: nonNil(model.Accounts), CoolingAccounts: nonNil(cooling[target]),
+			Accounts: nonNil(model.Accounts), CoolingAccounts: nonNil(cooling[gemini.CanonicalModelID(target)]),
 			Hidden: model.Hidden, PredefinedGem: model.PredefinedGem,
 		}
 		if price, ok := pricing.Lookup(target, now); ok {

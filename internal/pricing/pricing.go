@@ -28,22 +28,34 @@ var pacific = time.FixedZone("PST", -8*3600)
 // gemini4Raise 是 Gemini API 定价页 Gemini 4 Carbon 与 Argon 推广价结束、标准价生效的时刻（2026-12-01 太平洋时间）
 var gemini4Raise = time.Date(2026, 12, 1, 0, 0, 0, 0, pacific)
 
-// flash38Raise 是 Gemini API 定价页 Gemini 3.8 Flash 涨价生效的时刻（2027-01-01 太平洋时间）
-var flash38Raise = time.Date(2027, 1, 1, 0, 0, 0, 0, pacific)
+// flash3Raise 是 Gemini API 定价页 Gemini 3.8 Flash 与 3.6 Flash 涨价生效的时刻（2027-01-01 太平洋时间）
+var flash3Raise = time.Date(2027, 1, 1, 0, 0, 0, 0, pacific)
 
-// gemini4 是 Gemini 4 Carbon 与 Argon 的单价：推广价到 2026-11-30 为止，之后为标准价
+// flash3 是 Gemini 3.8 Flash 与 3.6 Flash 的单价：推广价到 2026-12-31 为止，之后为标准价
+var flash3 = []Price{{Input: 0.75, Output: 3.75}, {from: flash3Raise, Input: 1.50, Output: 7.50}}
+
+// gemini4 是 Gemini 4 Carbon 与已下架的 Argon 的单价：推广价到 2026-11-30 为止，之后为标准价
 var gemini4 = []Price{{Input: 2, Output: 10}, {from: gemini4Raise, Input: 4, Output: 20}}
+
+// geminiHydrogen 是 Gemini 4 Hydrogen 与 Gemini Helium 的单价
+var geminiHydrogen = []Price{{Input: 1.50, Output: 7.50}}
+
+// geminiNeon 是 Gemini 4 Neon 与 Gemini Neon 的单价
+var geminiNeon = []Price{{Input: 3, Output: 15}}
 
 // prices 是按 Gemini Web 模型 ID 索引、按生效时刻从早到晚排列的对应 Gemini API 模型单价，输出单价包含思考 token；视频对应 Gemini Omni 1.2 Flash，音乐对应 Lyria 3.5
 var prices = map[string][]Price{
-	"gemini-3.8-flash":       {{Input: 0.75, Output: 3.75}, {from: flash38Raise, Input: 1.50, Output: 7.50}},
-	"gemini-3.6-flash":       {{Input: 0.75, Output: 3.75}},
+	"gemini-3.8-flash":       flash3,
+	"gemini-3.6-flash":       flash3,
 	"gemini-3.5-flash-lite":  {{Input: 0.30, Output: 2.50}},
 	"gemini-3.1-pro":         {{Input: 2, Output: 12, LongInput: 4, LongOutput: 18}},
 	"gemini-4-argon":         gemini4,
 	"gemini-4-carbon":        gemini4,
-	"gemini-4-hydrogen":      {{Input: 1.50, Output: 7.50}},
-	"gemini-4-neon":          {{Input: 3, Output: 15}},
+	"gemini-carbon":          gemini4,
+	"gemini-4-hydrogen":      geminiHydrogen,
+	"gemini-helium":          geminiHydrogen,
+	"gemini-4-neon":          geminiNeon,
+	"gemini-neon":            geminiNeon,
 	"gemini-3.1-flash-image": {{Input: 0.50, Output: 3, Media: 60}},
 	"gemini-video":           {{Input: 1.50, Output: 9, Media: 12}},
 	"gemini-music":           {{Song: 0.08}},

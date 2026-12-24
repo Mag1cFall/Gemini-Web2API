@@ -25,7 +25,7 @@ func TestAttemptSuccessPreservesCooldownSetAfterStart(t *testing.T) {
 		t.Fatal("expected an available slot")
 	}
 	ready, finish := make(chan struct{}), make(chan struct{})
-	attempt := startAttempt(ctx, pool, &outputGate{}, client, "a", release, false,
+	attempt := startAttempt(ctx, pool, &outputGate{}, client, "a", release, false, false,
 		func(context.Context, *gemini.Client, string, func(gemini.Event) error) (generationResult, error) {
 			close(ready)
 			<-finish

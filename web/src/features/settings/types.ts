@@ -6,6 +6,7 @@ export interface ServiceConfig {
   continue_session: boolean
   nonstream_keepalive: boolean
   fake_stream: boolean
+  task_thinking: boolean
   model_mapping: string
   hidden_models: string
   account_cooldown: string
@@ -40,6 +41,12 @@ export interface ServiceConfig {
   max_quota_switches?: string
   // account_switch_interval 是换号前从上次失败起等待的最短秒数：off 或正整数秒
   account_switch_interval?: string
+  local_mcp_enabled: boolean
+  local_mcp_dir: string
+  local_mcp_mode: 'readonly' | 'confirm' | 'auto'
+  local_mcp_allow_command: boolean
+  local_mcp_public_url: string
+  local_mcp_listen_addr: string
   active_listen_addr: string
   restart_required: boolean
   restart_fields: string[]
@@ -64,6 +71,7 @@ export const editableKeys = [
   'continue_session',
   'nonstream_keepalive',
   'fake_stream',
+  'task_thinking',
   'model_mapping',
   'hidden_models',
   'account_cooldown',
@@ -89,6 +97,12 @@ export const editableKeys = [
   'max_account_switches',
   'max_quota_switches',
   'account_switch_interval',
+  'local_mcp_enabled',
+  'local_mcp_dir',
+  'local_mcp_mode',
+  'local_mcp_allow_command',
+  'local_mcp_public_url',
+  'local_mcp_listen_addr',
 ] as const
 
 // ConfigPatch 是提交给 PUT /api/config 的可写字段
@@ -106,4 +120,57 @@ export interface ProxyStatus {
   exit_ip?: string
   error?: string
   accounts: string[]
+}
+
+// LocalMCPArguments 是待批准写操作的完整参数
+export interface LocalMCPArguments {
+  path?: string
+  content?: string
+  old_text?: string
+  new_text?: string
+  command?: string
+  timeout_seconds?: number
+}
+
+// LocalMCPStatus 对应 GET /api/local-mcp 的响应
+export interface LocalMCPStatus {
+  enabled: boolean
+  dir: string
+  mode: 'readonly' | 'confirm' | 'auto'
+  allow_command: boolean
+  public_url?: string
+  tunnel_mode?: 'ssh' | 'custom' | ''
+  tunnel_url?: string
+  tunnel_error?: string
+  tunnel_expires_at?: string
+  // local_target 是自定义公网地址应反向代理到的本机地址
+  local_target?: string
+  app_name: string
+  models: string[]
+  tools: { name: string; title?: string; description: string; read_only: boolean }[]
+  accounts: {
+    account_id: string
+    eligible: boolean
+    registered: boolean
+    // permissions_ok 为 false 且 registered 为 true 表示已登记但工具权限没有写入
+    permissions_ok: boolean
+    reason?: string
+    updated_at?: string
+  }[]
+  pending: {
+    id: string
+    tool: string
+    summary: string
+    arguments?: LocalMCPArguments
+    created_at: string
+  }[]
+  calls: {
+    id: string
+    tool: string
+    summary: string
+    status: string
+    error?: string
+    started_at: string
+    duration_ms: number
+  }[]
 }

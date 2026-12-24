@@ -11,6 +11,7 @@ import (
 	"log"
 	"os"
 	"os/exec"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -27,6 +28,29 @@ import (
 
 // procAllowSetForegroundWindow 授予独立窗口子进程前台聚焦权限，确保托盘唤回与第二实例能把窗口带到前台
 var procAllowSetForegroundWindow = windows.NewLazySystemDLL("user32.dll").NewProc("AllowSetForegroundWindow")
+
+// procIsWindowVisible 判断窗口当前是否可见，用于隐藏期间屏蔽 Alt 与 F10 的系统菜单模式
+var procIsWindowVisible = windows.NewLazySystemDLL("user32.dll").NewProc("IsWindowVisible")
+
+var (
+	ole32DLL            = windows.NewLazySystemDLL("ole32.dll")
+	procOleInitialize   = ole32DLL.NewProc("OleInitialize")
+	procOleUninitialize = ole32DLL.NewProc("OleUninitialize")
+)
+
+const (
+	wmSysCommand = 0x0112
+	scKeyMenu    = 0xF100
+)
+
+// shouldSuppressKeyMenu 报告是否应在窗口不可见时吞掉 WM_SYSCOMMAND/SC_KEYMENU，防止隐藏期间按 Alt 或 F10 进入系统菜单模式并占住鼠标捕获
+func shouldSuppressKeyMenu(hwnd uintptr, msg uint32, wParam uintptr) bool {
+	if msg != wmSysCommand || wParam&0xfff0 != scKeyMenu {
+		return false
+	}
+	visible, _, _ := procIsWindowVisible.Call(hwnd)
+	return visible == 0
+}
 
 // windowInit 是主进程写入窗口子进程标准输入首行的启动配置
 type windowInit struct {
@@ -462,6 +486,57 @@ func allowSetForegroundWindow(pid int) {
 	_, _, _ = procAllowSetForegroundWindow.Call(uintptr(uint32(pid)))
 }
 
+// runWindowWindowsOptions 在窗口子进程的 Windows 配置上拦截隐藏窗口的 SC_KEYMENU
+func runWindowWindowsOptions(dataDir string) application.WindowsOptions {
+	options := windowWindowsOptions(dataDir)
+	options.WndProcInterceptor = func(hwnd uintptr, msg uint32, wParam, lParam uintptr) (uintptr, bool) {
+		if shouldSuppressKeyMenu(hwnd, msg, wParam) {
+			return 0, true
+		}
+		return 0, false
+	}
+	return options
+}
+
+// windowThreadWaitMS 是等待界面线程退出的最长时间（毫秒）
+const windowThreadWaitMS = 5000
+
+// windowQuitTimeout 是通知 Wails 退出后等待 app.Run 返回的最长时间，超时且 app.Run 仍未返回时才强制结束进程
+const windowQuitTimeout = 6 * time.Second
+
+// runWindowUIThread 在独立的已锁定系统线程上运行 fn 并等待该线程结束，确保 WebView2 的线程局部对象（TSFBridgeImpl）在 ExitProcess/LdrShutdownProcess 销毁 CoreMessaging 之前经 DLL_THREAD_DETACH 正常释放
+func runWindowUIThread(fn func() error) error {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	type outcome struct {
+		err     error
+		threadH windows.Handle
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		// 不调用 UnlockOSThread，使 goroutine 退出时 Go 终止该系统线程并触发 DLL_THREAD_DETACH
+		runtime.LockOSThread()
+		threadH, _ := windows.OpenThread(windows.SYNCHRONIZE, false, windows.GetCurrentThreadId())
+		hr, _, _ := procOleInitialize.Call(0)
+		oleInit := int32(hr) >= 0
+		err := fn()
+		if oleInit {
+			_, _, _ = procOleUninitialize.Call()
+		}
+		done <- outcome{err: err, threadH: threadH}
+	}()
+	res := <-done
+	if res.threadH != 0 {
+		wait, waitErr := windows.WaitForSingleObject(res.threadH, windowThreadWaitMS)
+		_ = windows.CloseHandle(res.threadH)
+		if waitErr != nil || wait != windows.WAIT_OBJECT_0 {
+			log.Print(fmt.Sprintf("等待窗口界面线程退出未完成: wait=%d err=%v", wait, waitErr))
+		}
+	}
+	return res.err
+}
+
 // RunWindow 作为 Windows 独立窗口子进程运行：从标准输入首行读取配置并创建 WebviewWindow，关闭窗口或父进程退出时上报退出原因并结束本进程
 func RunWindow() error {
 	log.SetOutput(os.Stderr)
@@ -492,6 +567,14 @@ func RunWindow() error {
 		return nil
 	}
 
+	return runWindowUIThread(func() error {
+		return runWindowLoop(initCfg, scanner, send, sendExit)
+	})
+}
+
+// runWindowLoop 在当前锁定的系统线程上初始化 Wails、WebviewWindow 与消息循环
+func runWindowLoop(initCfg windowInit, scanner *bufio.Scanner, send func(windowEvent), sendExit func(string)) error {
+
 	var (
 		mu           sync.Mutex
 		window       *application.WebviewWindow
@@ -508,7 +591,7 @@ func RunWindow() error {
 		Name:                        initCfg.Title,
 		Icon:                        icon,
 		DisableDefaultSignalHandler: true,
-		Windows:                     windowWindowsOptions(initCfg.DataDir),
+		Windows:                     runWindowWindowsOptions(initCfg.DataDir),
 		RawMessageHandler: func(_ application.Window, message string, _ *application.OriginInfo) {
 			if action, ok := strings.CutPrefix(message, windowPrefix); ok && windowActions[action] != nil {
 				mu.Lock()
@@ -562,13 +645,33 @@ func RunWindow() error {
 	w.OnWindowEvent(events.Windows.WindowShow, markWebviewReady)
 	w.OnWindowEvent(events.Windows.WebViewNavigationCompleted, markWebviewReady)
 
+	var (
+		loopDone   atomic.Bool
+		forceTimer atomic.Pointer[time.Timer]
+	)
+	defer func() {
+		loopDone.Store(true)
+		if timer := forceTimer.Swap(nil); timer != nil {
+			timer.Stop()
+		}
+	}()
+	// scheduleForceExit 在通知 Wails 退出后兜底结束仍未返回的进程；app.Run 返回后立即取消，避免打断 runWindowUIThread 等待线程销毁
+	scheduleForceExit := func() {
+		var timer *time.Timer
+		timer = time.AfterFunc(windowQuitTimeout, func() {
+			if !loopDone.Load() {
+				os.Exit(0)
+			}
+		})
+		if prev := forceTimer.Swap(timer); prev != nil {
+			prev.Stop()
+		}
+	}
+
 	scheduleAppQuit := func() {
 		go func() {
 			time.Sleep(100 * time.Millisecond)
-			go func() {
-				time.Sleep(2500 * time.Millisecond)
-				os.Exit(0)
-			}()
+			scheduleForceExit()
 			app.Quit()
 		}()
 	}
@@ -611,24 +714,20 @@ func RunWindow() error {
 		mu.Unlock()
 		if !ready {
 			sendExit(reason + "_before_ready")
-			os.Exit(0)
+			scheduleForceExit()
+			app.Quit()
+			return
 		}
 		if target != nil {
 			maxed, minimised, bounds := target.IsMaximised(), target.IsMinimised(), target.Bounds()
 			send(windowEvent{Event: "state", Bounds: bounds, Maxed: maxed, Minimised: minimised})
 			sendExit(reason)
-			go func() {
-				time.Sleep(2500 * time.Millisecond)
-				os.Exit(0)
-			}()
+			scheduleForceExit()
 			target.Close()
 			return
 		}
 		sendExit(reason)
-		go func() {
-			time.Sleep(2500 * time.Millisecond)
-			os.Exit(0)
-		}()
+		scheduleForceExit()
 		app.Quit()
 	}
 

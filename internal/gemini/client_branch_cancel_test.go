@@ -52,6 +52,7 @@ func (s *branchCancelWire) Do(req *http.Request) (*http.Response, error) {
 		root[4] = []any{[]any{"rc_1", []any{"OK"}, nil, nil, nil, nil, nil, nil, []any{2}}}
 		root[20] = []any{"test-stop-token"}
 		root[39] = "cf41b0e0dd7d53e5"
+		root[42] = "4 Hydrogen"
 		if s.mismatch {
 			root[39] = "different-model"
 		}

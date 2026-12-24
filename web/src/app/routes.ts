@@ -30,6 +30,9 @@ export const routeLoaders = {
   '/playground': async () => ({
     Component: (await import('@/features/playground/PlaygroundPage')).PlaygroundPage,
   }),
+  '/local-tools': async () => ({
+    Component: (await import('@/features/localmcp/LocalMCPPage')).LocalMCPPage,
+  }),
   '/settings': async () => ({
     Component: (await import('@/features/settings/SettingsPage')).SettingsPage,
   }),

@@ -114,7 +114,7 @@ func TestRestoredAndExitCooldownsReceiveNewGenerations(t *testing.T) {
 	})
 	p.MarkReady("b")
 	first, second := p.entry("a").ModelCooldowns["m"], p.entry("b").Cooldown
-	p.CoolExit("fixture", time.Now().Add(time.Hour))
+	p.CoolExit("fixture", time.Now().Add(time.Hour), "")
 	exit := p.entry("a").Cooldown
 	if first.gen == 0 || first.setAt.IsZero() || second.gen <= first.gen || second.setAt.IsZero() ||
 		exit.gen <= second.gen || exit.setAt.IsZero() {

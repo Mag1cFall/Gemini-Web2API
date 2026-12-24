@@ -61,12 +61,13 @@ func ClaudeMessagesHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 			return
 		}
 		request.Messages = compactedClaudeMessages(request.Messages)
-		thinkingLevel, includeThoughts, err := claudeThinkingSettings(request)
+		thinkingLevel, includeThoughts, thinkingExplicit, err := claudeThinkingSettings(request)
 		if err != nil {
 			writeClaudeError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 			return
 		}
 		thinkingLevel, includeThoughts = suffix.apply(thinkingLevel, includeThoughts)
+		thinkingExplicit = thinkingExplicit || suffix.level != 0
 
 		bridge, err := claudeToolBridge(request)
 		if err != nil {
@@ -142,6 +143,9 @@ func ClaudeMessagesHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 			defer stop()
 			processor := claude.NewStreamProcessor(publicModelID(pool, request.Model), c.Writer, responseID)
 			projection := newStreamProjection(bridge, includeThoughts)
+			if isLocalMCPModel(request.Model) {
+				projection.holdForLocalMCP()
+			}
 			thinkingOpen := false
 			thinkingBlock := 0
 			fetchesSent := false
@@ -166,7 +170,7 @@ func ClaudeMessagesHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 				return nil
 			}
 			result, accountID, err := runGeneration(
-				c.Request.Context(), pool, sessionKey, policy, request.Model, responseID, generationMedia{}, thinkingLevel, bridge,
+				c.Request.Context(), pool, sessionKey, policy, request.Model, responseID, generationMedia{thinkingExplicit: thinkingExplicit}, thinkingLevel, bridge,
 				prepare, func(event gemini.Event) error {
 					if !usageOnly(event) {
 						stream.release()
@@ -244,6 +248,11 @@ func ClaudeMessagesHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 			if err := emitFetches(); err != nil {
 				return
 			}
+			for _, call := range result.MCPCalls {
+				if err := processor.EmitMCPToolCall(call.ID, call.Name, call.ServerLabel, call.Arguments, call.Output, call.IsError); err != nil {
+					return
+				}
+			}
 			if bridge.WebSearch && len(primary.Citations) > 0 && projection.bufferText && projection.textRunes == 0 {
 				content = renderCandidateMarkdown(content, primary, 0)
 				blocks := anthropicSearchBlocks(responseID, primary.Citations)
@@ -293,7 +302,7 @@ func ClaudeMessagesHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 
 		defer startNonstreamKeepalive(c)()
 		result, accountID, err := runGeneration(
-			c.Request.Context(), pool, sessionKey, policy, request.Model, responseID, generationMedia{}, thinkingLevel, bridge,
+			c.Request.Context(), pool, sessionKey, policy, request.Model, responseID, generationMedia{thinkingExplicit: thinkingExplicit}, thinkingLevel, bridge,
 			prepare, nil, nil,
 		)
 		c.Set("account_id", accountID)
@@ -338,6 +347,14 @@ func ClaudeMessagesHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 			}
 			content, _ := json.Marshal(block["content"])
 			blocks = append(blocks, claude.ContentBlock{Type: "web_fetch_tool_result", ToolUseID: block["tool_use_id"].(string), Content: content})
+		}
+		for _, call := range result.MCPCalls {
+			input := claudeMCPCallInput(call.Arguments)
+			isErr := call.IsError
+			blocks = append(blocks,
+				claude.ContentBlock{Type: "mcp_tool_use", ID: call.ID, Name: call.Name, ServerName: call.ServerLabel, Input: &input},
+				claude.ContentBlock{Type: "mcp_tool_result", ToolUseID: call.ID, IsError: &isErr, Content: claudeMCPResultContent(call.Output)},
+			)
 		}
 		if searched {
 			search := anthropicSearchBlocks(responseID, primary.Citations)

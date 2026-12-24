@@ -19,9 +19,12 @@ func (p *AccountPool) ClearCooldown(accountID string, model string) error {
 	if model == "" {
 		entry.Cooldown = cooldown{}
 	} else {
-		delete(entry.ModelCooldowns, model)
+		entry.deleteModelCooldown(model)
 	}
-	if remaining := slices.DeleteFunc(p.restored[accountID], func(value Cooldown) bool { return value.Model == model }); len(remaining) > 0 {
+	target := entry.cooldownModelKey(model)
+	if remaining := slices.DeleteFunc(p.restored[accountID], func(value Cooldown) bool {
+		return entry.cooldownModelKey(value.Model) == target
+	}); len(remaining) > 0 {
 		p.restored[accountID] = remaining
 	} else {
 		delete(p.restored, accountID)

@@ -35,6 +35,7 @@ export const router = createBrowserRouter(
             { path: 'accounts/:id', lazy: routeLoaders['/accounts/:id'] },
             { path: 'models', lazy: routeLoaders['/models'] },
             { path: 'playground', lazy: routeLoaders['/playground'] },
+            { path: 'local-tools', lazy: routeLoaders['/local-tools'] },
             { path: 'settings/:section?', lazy: routeLoaders['/settings'] },
             { path: 'about', lazy: routeLoaders['/about'] },
             { path: '*', Component: CatchAll },

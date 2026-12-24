@@ -1,9 +1,9 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { FolderOpen, KeyRound } from 'lucide-react'
 import { createContext, type ReactNode, use, useEffect, useState } from 'react'
-import { useBlocker, useNavigate, useParams } from 'react-router'
+import { useNavigate, useParams } from 'react-router'
 
-import { Tag } from '@/components/ui/badge'
+import { Badge, Tag } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Callout } from '@/components/ui/callout'
 import { Dialog, DialogContent } from '@/components/ui/dialog'
@@ -26,7 +26,7 @@ import {
   parseAccountBindings,
   splitApiKeys,
 } from '@/features/settings/apiKeys'
-import { DirectoryDialog } from '@/features/settings/DirectoryDialog'
+import { useDirectoryPicker } from '@/features/settings/DirectoryDialog'
 import { setSettingsDirty } from '@/features/settings/dirty'
 import { ListInput } from '@/features/settings/ListInput'
 import { settingsMessages } from '@/features/settings/messages'
@@ -34,11 +34,12 @@ import { OrderList } from '@/features/settings/OrderList'
 import { PairInput } from '@/features/settings/PairInput'
 import { ProxyPoolCard } from '@/features/settings/ProxyPoolCard'
 import { configKey, proxiesKey, useConfig } from '@/features/settings/queries'
+import { LeaveGuard, SaveBar } from '@/features/settings/SaveBar'
 import { type ConfigPatch, editableKeys, type ServiceConfig } from '@/features/settings/types'
 import { type SettingErrors, validateSettings } from '@/features/settings/validate'
 import { FilterMenu } from '@/features/usage/FilterMenu'
-import { api, ApiError } from '@/lib/api'
-import { isDesktop, useKeepPage } from '@/lib/desktop'
+import { api } from '@/lib/api'
+import { useKeepPage } from '@/lib/desktop'
 import { formatDuration } from '@/lib/format'
 import { fill, useI18n, useMessages } from '@/lib/i18n'
 
@@ -57,6 +58,7 @@ const envNames: Record<string, string> = {
   continue_session: 'GEMINI_CONTINUE_SESSION',
   nonstream_keepalive: 'NONSTREAM_KEEPALIVE',
   fake_stream: 'FAKE_STREAM',
+  task_thinking: 'TASK_THINKING',
   model_mapping: 'MODEL_MAPPING',
   hidden_models: 'HIDDEN_MODELS',
   account_cooldown: 'ACCOUNT_COOLDOWN',
@@ -83,6 +85,12 @@ const envNames: Record<string, string> = {
   max_account_switches: 'MAX_ACCOUNT_SWITCHES',
   max_quota_switches: 'MAX_QUOTA_SWITCHES',
   account_switch_interval: 'ACCOUNT_SWITCH_INTERVAL',
+  local_mcp_enabled: 'LOCAL_MCP_ENABLED',
+  local_mcp_dir: 'LOCAL_MCP_DIR',
+  local_mcp_mode: 'LOCAL_MCP_MODE',
+  local_mcp_allow_command: 'LOCAL_MCP_ALLOW_COMMAND',
+  local_mcp_public_url: 'LOCAL_MCP_PUBLIC_URL',
+  local_mcp_listen_addr: 'LOCAL_MCP_LISTEN_ADDR',
 }
 
 // LockedContext 提供由环境变量或启动参数决定的配置项，键为 .env 名
@@ -97,6 +105,7 @@ function SettingRow({
   align = 'center',
   wide = false,
   error,
+  tags,
   children,
 }: {
   id: string
@@ -106,6 +115,7 @@ function SettingRow({
   align?: 'center' | 'start'
   wide?: boolean
   error?: string | undefined
+  tags?: ReactNode
   children: ReactNode
 }) {
   const m = useMessages(settingsMessages)
@@ -123,6 +133,7 @@ function SettingRow({
           {label}
         </label>
         <HelpTip label={fill(m.helpFor, { name: label })}>{hint}</HelpTip>
+        {tags}
         {locked ? (
           <Tooltip label={locked === 'env' ? fill(m.lockedEnvHint, { key }) : m.lockedFlagHint}>
             <button type="button" className="inline-flex cursor-default align-middle">
@@ -283,66 +294,6 @@ function HedgeStats() {
   )
 }
 
-// inSettings 判断路径是否位于设置页内，切换设置标签不触发离开确认
-function inSettings(pathname: string) {
-  return pathname === '/settings' || pathname.startsWith('/settings/')
-}
-
-// LeaveGuard 在有未保存改动时拦截离开设置页的站内跳转并询问是否离开，关闭或刷新标签页时由浏览器询问
-function LeaveGuard({ dirty }: { dirty: boolean }) {
-  const m = useMessages(settingsMessages)
-  const blocker = useBlocker(
-    ({ currentLocation, nextLocation }) =>
-      dirty &&
-      currentLocation.pathname !== nextLocation.pathname &&
-      !(inSettings(currentLocation.pathname) && inSettings(nextLocation.pathname)),
-  )
-  useEffect(() => {
-    if (!dirty) return
-    const warn = (event: BeforeUnloadEvent) => {
-      event.preventDefault()
-    }
-    window.addEventListener('beforeunload', warn)
-    return () => {
-      window.removeEventListener('beforeunload', warn)
-    }
-  }, [dirty])
-  return (
-    <Dialog
-      open={blocker.state === 'blocked'}
-      onOpenChange={(open) => {
-        if (!open) blocker.reset?.()
-      }}
-    >
-      <DialogContent
-        title={m.leaveTitle}
-        description={m.leaveHint}
-        closeLabel={m.stay}
-        footer={
-          <>
-            <Button
-              variant="secondary"
-              onClick={() => {
-                blocker.reset?.()
-              }}
-            >
-              {m.stay}
-            </Button>
-            <Button
-              variant="destructive"
-              onClick={() => {
-                blocker.proceed?.()
-              }}
-            >
-              {m.leave}
-            </Button>
-          </>
-        }
-      />
-    </Dialog>
-  )
-}
-
 // SettingsPage 按标签页编辑 .env 中的服务配置，格式错误在该行即时显示，有改动时底部浮出保存栏，离开前确认
 export function SettingsPage() {
   const m = useMessages(settingsMessages)
@@ -357,8 +308,8 @@ export function SettingsPage() {
   const catalog = (useModels().data?.models ?? []).map((model) => model.id)
   const [edited, setEdited] = useState<ServiceConfig | null>(null)
   const [password, setPassword] = useState('')
-  const [browsing, setBrowsing] = useState<{ start: string; replace: (path: string) => void }>()
-  const [picking, setPicking] = useState(false)
+  const directory = useDirectoryPicker()
+  const [confirmTask, setConfirmTask] = useState(false)
   const hasChanges =
     password !== '' ||
     (edited !== null &&
@@ -366,12 +317,12 @@ export function SettingsPage() {
       editableKeys.some((key) => edited[key] !== config.data[key]))
   useKeepPage(hasChanges)
   useEffect(() => {
-    setSettingsDirty(hasChanges, () => {
+    setSettingsDirty('/settings', hasChanges, () => {
       setEdited(null)
       setPassword('')
     })
     return () => {
-      setSettingsDirty(false)
+      setSettingsDirty('/settings', false)
     }
   }, [hasChanges])
   const save = useMutation({
@@ -437,6 +388,7 @@ export function SettingsPage() {
     continue_session: m.continueSession,
     nonstream_keepalive: m.nonstreamKeepalive,
     fake_stream: m.fakeStream,
+    task_thinking: m.taskThinking,
     model_mapping: m.modelMapping,
     hidden_models: m.hiddenModels,
     per_account_concurrency: m.perAccountConcurrency,
@@ -461,6 +413,12 @@ export function SettingsPage() {
     max_account_switches: m.maxAccountSwitches,
     max_quota_switches: m.maxQuotaSwitches,
     account_switch_interval: m.accountSwitchInterval,
+    local_mcp_enabled: m.localMCPEnabled,
+    local_mcp_dir: m.localMCPDir,
+    local_mcp_mode: m.localMCPMode,
+    local_mcp_allow_command: m.localMCPAllowCommand,
+    local_mcp_public_url: m.localMCPPublicURL,
+    local_mcp_listen_addr: m.localMCPListenAddr,
   }
   const ordered = value.account_order.split(',').filter(Boolean)
   const accountOrder = [
@@ -621,38 +579,9 @@ export function SettingsPage() {
                     variant="ghost"
                     size="icon"
                     aria-label={m.browse}
-                    disabled={picking}
+                    disabled={directory.picking}
                     onClick={() => {
-                      const start = value.auth_states.split(',')[index]?.trim() ?? ''
-                      if (!isDesktop) {
-                        setBrowsing({ start, replace })
-                        return
-                      }
-                      setPicking(true)
-                      void api<{ path: string }>(
-                        '/api/paths/pick?path=' + encodeURIComponent(start),
-                        { method: 'POST' },
-                      )
-                        .then(
-                          (result) => {
-                            if (result.path) replace(result.path)
-                          },
-                          (error: unknown) => {
-                            if (error instanceof ApiError && error.status === 404) {
-                              setBrowsing({ start, replace })
-                              return
-                            }
-                            toast({
-                              tone: 'error',
-                              title: fill(m.browseFailed, {
-                                message: error instanceof Error ? error.message : String(error),
-                              }),
-                            })
-                          },
-                        )
-                        .finally(() => {
-                          setPicking(false)
-                        })
+                      directory.browse(value.auth_states.split(',')[index]?.trim() ?? '', replace)
                     }}
                   >
                     <FolderOpen size={16} aria-hidden />
@@ -707,6 +636,32 @@ export function SettingsPage() {
               checked={value.fake_stream}
               onCheckedChange={(next) => {
                 set('fake_stream', next)
+              }}
+            />
+          </SettingRow>
+          <SettingRow
+            id="task_thinking"
+            label={m.taskThinking}
+            hint={m.taskThinkingHint}
+            tags={
+              <>
+                <Tag>-task</Tag>
+                {value.task_thinking && (
+                  <Tooltip label={m.taskThinkingRiskHint}>
+                    <button type="button" className="inline-flex cursor-default align-middle">
+                      <Badge tone="warning">{m.accountRisk}</Badge>
+                    </button>
+                  </Tooltip>
+                )}
+              </>
+            }
+          >
+            <SwitchControl
+              id="task_thinking"
+              checked={value.task_thinking}
+              onCheckedChange={(next) => {
+                if (next) setConfirmTask(true)
+                else set('task_thinking', false)
               }}
             />
           </SettingRow>
@@ -1196,56 +1151,49 @@ export function SettingsPage() {
       )}
 
       {dirty && (
-        <div
-          role="region"
-          aria-label={m.unsaved}
-          className="sticky bottom-4 z-sticky flex w-full flex-wrap items-center justify-between gap-3 rounded-md border border-border bg-surface px-4 py-3 shadow-popover"
-        >
-          <span className="text-sm">
-            {m.unsaved}
-            {Object.keys(patch).some((key) => restartKeys.has(key)) && (
-              <span className="ml-2 text-foreground-muted">· {m.restart}</span>
-            )}
-          </span>
-          <div className="flex items-center gap-2">
-            <Button
-              onClick={() => {
-                setEdited(null)
-                setPassword('')
-              }}
-            >
-              {m.discard}
-            </Button>
-            <Tooltip label={invalid ? m.invalidSave : m.save}>
-              <span>
-                <Button
-                  variant="primary"
-                  loading={save.isPending}
-                  disabled={invalid}
-                  onClick={() => {
-                    save.mutate(patch)
-                  }}
-                >
-                  {m.save}
-                </Button>
-              </span>
-            </Tooltip>
-          </div>
-        </div>
-      )}
-      <LeaveGuard dirty={dirty} />
-      {browsing && (
-        <DirectoryDialog
-          start={browsing.start}
-          onChoose={(path) => {
-            browsing.replace(path)
-            setBrowsing(undefined)
+        <SaveBar
+          restart={Object.keys(patch).some((key) => restartKeys.has(key))}
+          invalid={invalid}
+          saving={save.isPending}
+          onDiscard={() => {
+            setEdited(null)
+            setPassword('')
           }}
-          onClose={() => {
-            setBrowsing(undefined)
+          onSave={() => {
+            save.mutate(patch)
           }}
         />
       )}
+      <LeaveGuard dirty={dirty} />
+      <Dialog open={confirmTask} onOpenChange={setConfirmTask}>
+        <DialogContent
+          title={m.taskThinkingConfirmTitle}
+          description={m.taskThinkingConfirmBody}
+          closeLabel={m.cancel}
+          footer={
+            <>
+              <Button
+                variant="secondary"
+                onClick={() => {
+                  setConfirmTask(false)
+                }}
+              >
+                {m.cancel}
+              </Button>
+              <Button
+                variant="destructive"
+                onClick={() => {
+                  set('task_thinking', true)
+                  setConfirmTask(false)
+                }}
+              >
+                {m.taskThinkingEnable}
+              </Button>
+            </>
+          }
+        />
+      </Dialog>
+      {directory.dialog}
     </LockedContext>
   )
 }

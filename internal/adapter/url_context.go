@@ -99,7 +99,7 @@ func fetchPage(ctx context.Context, client *gemini.Client, address string) fetch
 		page.Text = string(data)
 	default:
 		mediaType, _, _ = strings.Cut(mediaType, ";")
-		page.File = &gemini.FileData{Data: data, FileName: fmt.Sprintf("page_%d%s", time.Now().UnixNano(), mimeTypeToExt(mediaType)), MimeType: mediaType}
+		page.File = &gemini.FileData{Data: data, FileName: generatedFileName("page", mediaType, data), MimeType: mediaType}
 	}
 	return page
 }
