@@ -1,16 +1,17 @@
-import { useMutation, useQueryClient } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   ArrowLeft,
   Boxes,
   ChevronRight,
   Globe,
+  LogIn,
   MoreHorizontal,
   Power,
   RefreshCw,
   ShieldCheck,
 } from 'lucide-react'
-import { useMemo, useState } from 'react'
-import { Link, useNavigate, useParams } from 'react-router'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { Link, useLocation, useNavigate, useParams } from 'react-router'
 
 import { appMessages } from '@/app/messages'
 import { Badge, Tag } from '@/components/ui/badge'
@@ -30,6 +31,8 @@ import { EmptyState, PagePlaceholder } from '@/components/ui/states'
 import { toast } from '@/components/ui/toast'
 import { Tooltip } from '@/components/ui/tooltip'
 import { abuseText } from '@/features/accounts/AbuseBadge'
+import { BrowserLogin } from '@/features/accounts/BrowserLogin'
+import { browserLogin, browserLoginKey, sessionOwner } from '@/features/accounts/browserLoginApi'
 import { tierLabel } from '@/features/accounts/list'
 import {
   accountsMessages,
@@ -71,8 +74,12 @@ export function AccountPage() {
   const [proxyOpen, setProxyOpen] = useState(false)
   const [modelSearch, setModelSearch] = useState('')
   const [selectedModelId, setSelectedModelId] = useState<string | null>(null)
+  const [reloginOpenId, setReloginOpenId] = useState<string | null>(null)
+  const [reloginScroll, setReloginScroll] = useState(0)
+  const reloginRef = useRef<HTMLDivElement>(null)
   const clearCooldown = useClearCooldown()
   const remove = useDeleteAccounts()
+  const location = useLocation()
   const navigate = useNavigate()
   const verify = useMutation({
     mutationFn: () => runAccountAction(id, { kind: 'verify' }),
@@ -134,8 +141,30 @@ export function AccountPage() {
     () => new Map((modelsQuery.data?.models ?? []).map((item) => [item.id, item])),
     [modelsQuery.data?.models],
   )
-  if (accounts.isPending) return <PagePlaceholder title={id} label={m.title} />
   const account = accounts.data?.accounts.find((item) => item.account_id === id)
+  const isBrowser = account?.source === 'browser'
+  const needsRelogin =
+    isBrowser && (account.state === 'auth_required' || account.state === 'unavailable')
+  const loginAvailability = useQuery({
+    queryKey: browserLoginKey,
+    queryFn: browserLogin.availability,
+    enabled: isBrowser,
+    gcTime: 0,
+    refetchOnMount: 'always',
+    retry: false,
+  })
+  const hasActiveRelogin =
+    isBrowser && sessionOwner(loginAvailability.data?.active, account.account_id) === 'match'
+  const reloginHash = location.hash === '#relogin'
+  const reloginVisible =
+    isBrowser &&
+    (needsRelogin || reloginHash || reloginOpenId === account.account_id || hasActiveRelogin)
+  useEffect(() => {
+    if (!reloginVisible) return
+    if (!reloginHash && reloginScroll === 0) return
+    reloginRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  }, [reloginVisible, reloginHash, reloginScroll, id])
+  if (accounts.isPending) return <PagePlaceholder title={id} label={m.title} />
   if (!account) {
     return (
       <EmptyState
@@ -222,7 +251,11 @@ export function AccountPage() {
           </span>
         }
         description={[
-          account.source === 'chrome' ? m.sourceChrome : m.sourceCookie,
+          account.source === 'browser'
+            ? m.sourceBrowser
+            : account.source === 'chrome'
+              ? m.sourceChrome
+              : m.sourceCookie,
           account.profile,
           account.tier && tierLabel(account.tier, m.tierFree),
         ]
@@ -230,6 +263,21 @@ export function AccountPage() {
           .join(' · ')}
         actions={
           <>
+            {isBrowser && (
+              <Tooltip label={m.reloginHint}>
+                <Button
+                  variant={needsRelogin ? 'primary' : 'secondary'}
+                  size="sm"
+                  onClick={() => {
+                    setReloginOpenId(account.account_id)
+                    setReloginScroll((count) => count + 1)
+                  }}
+                >
+                  <LogIn size={16} aria-hidden />
+                  {m.relogin}
+                </Button>
+              </Tooltip>
+            )}
             <Tooltip label={m.verifyHint}>
               <Button
                 variant="secondary"
@@ -329,6 +377,35 @@ export function AccountPage() {
           >
             {m.clearCooldown}
           </Button>
+        </div>
+      )}
+
+      {reloginVisible && (
+        <div id="relogin" ref={reloginRef} className="scroll-mt-4">
+          <BrowserLogin
+            key={account.account_id}
+            account={account}
+            onSuccess={() => {
+              setReloginOpenId(null)
+              if (reloginHash) {
+                void navigate('/accounts/' + encodeURIComponent(account.account_id), {
+                  replace: true,
+                })
+              }
+            }}
+            {...(!needsRelogin && !hasActiveRelogin
+              ? {
+                  onClose: () => {
+                    setReloginOpenId(null)
+                    if (reloginHash) {
+                      void navigate('/accounts/' + encodeURIComponent(account.account_id), {
+                        replace: true,
+                      })
+                    }
+                  },
+                }
+              : {})}
+          />
         </div>
       )}
 

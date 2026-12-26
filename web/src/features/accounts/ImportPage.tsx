@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { LoaderCircle } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
+import { useLocation } from 'react-router'
 
 import { appMessages } from '@/app/messages'
 import { Badge } from '@/components/ui/badge'
@@ -14,6 +15,7 @@ import { ErrorState, Loading } from '@/components/ui/states'
 import { toast } from '@/components/ui/toast'
 import { DisabledHint, Tooltip } from '@/components/ui/tooltip'
 import { AccountTasks } from '@/features/accounts/AccountTasks'
+import { BrowserLogin } from '@/features/accounts/BrowserLogin'
 import { CookieStatusChips } from '@/features/accounts/CookieStatusChips'
 import { importMessages } from '@/features/accounts/messages'
 import { ProxySelect } from '@/features/accounts/ProxySelect'
@@ -686,14 +688,23 @@ function RemotePairing() {
   )
 }
 
-// ImportPage 是导入账号页：Chrome Profile、指纹浏览器、Cookie 与远程配对四种来源
+// ImportPage 是导入账号页：浏览器登录、Chrome Profile、指纹浏览器、Cookie 与远程配对
 export function ImportPage() {
   const m = useMessages(importMessages)
+  const { hash } = useLocation()
+  const browserLoginRef = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    if (hash !== '#browser-login') return
+    browserLoginRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  }, [hash])
   return (
     <>
       <PageHeader title={m.title} description={m.description} />
       <AccountTasks />
       <div className="flex w-full flex-col gap-3">
+        <div id="browser-login" ref={browserLoginRef} className="scroll-mt-4">
+          <BrowserLogin />
+        </div>
         <ChromeImport />
         <BrowserImport />
         <CookieImport />

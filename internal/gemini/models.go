@@ -43,6 +43,8 @@ type Model struct {
 	CustomAppName string
 	// TemporaryChat 表示该条目是以官网临时对话路径发送并核对实际回报型号名的派生条目
 	TemporaryChat bool
+	// TextOnly 表示该上游只接受文本输入，不可自动上传文件。
+	TextOnly bool
 	// AliasOf 为派生条目在公开目录中指向的同路径模型 ID
 	AliasOf string
 }

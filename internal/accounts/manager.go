@@ -19,6 +19,7 @@ import (
 
 	"github.com/Mag1cFall/Gemini-Web2API/internal/auth"
 	"github.com/Mag1cFall/Gemini-Web2API/internal/balancer"
+	"github.com/Mag1cFall/Gemini-Web2API/internal/browserchat"
 	"github.com/Mag1cFall/Gemini-Web2API/internal/chromeauth"
 	"github.com/Mag1cFall/Gemini-Web2API/internal/config"
 	"github.com/Mag1cFall/Gemini-Web2API/internal/gemini"
@@ -280,6 +281,8 @@ func (m *Manager) register(account auth.LoadedAccount, previous *managed) (auth.
 	info := balancer.AccountInfo{Source: "cookie", Profile: account.Profile, Proxy: proxy, ProxySource: source, Path: account.File.Path()}
 	if account.OAuth != nil {
 		info.Source = "chrome"
+	} else if account.Source.BrowserProfile != "" {
+		info.Source = "browser"
 	}
 	if previous == nil {
 		m.pool.Register(account.ID, info, account.Disabled)
@@ -380,6 +383,10 @@ func (m *Manager) run(ctx context.Context, account auth.LoadedAccount, client *g
 		}
 	}
 	first()
+	if account.Source.BrowserProfile != "" {
+		// 登录由专属浏览器维护。用户需要重新验证时由账号页发起。
+		return
+	}
 	m.runRotation(ctx, account, client)
 }
 
@@ -636,6 +643,11 @@ func (m *Manager) Remove(accountID string) error {
 	m.mu.Unlock()
 	entry.account.File.Detach()
 	path := entry.account.File.Path()
+	if profile := entry.account.Source.BrowserProfile; profile != "" {
+		if err := browserchat.Discard(profile); err != nil {
+			return err
+		}
+	}
 	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("删除认证状态 %s: %w", path, err)
 	}
@@ -822,6 +834,9 @@ func (m *Manager) ChromeAccounts() ([]ChromeAccount, error) {
 		return nil, err
 	}
 	discovered, err := chromeauth.Discover(root)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -931,14 +946,15 @@ func (m *Manager) preparedChromeClient(item chromeauth.PreparedImport) (*gemini.
 	settings := m.Settings()
 	sink := &preparedChromeSink{chrome: chromeVersionFor(state.Metadata.ID), cookies: append([]auth.StateCookie(nil), state.Cookies...)}
 	source := gemini.AccountSource{
-		ID:          state.Metadata.ID,
-		Cookies:     auth.GeminiCookies(sink.cookies),
-		Language:    state.Metadata.Language,
-		AuthUser:    state.Metadata.AuthUser,
-		Chrome:      sink.chrome,
-		Concurrency: settings.Concurrency,
-		Save:        sink.save,
-		RotateBound: sink.rotateBound,
+		ID:            state.Metadata.ID,
+		ExpectedEmail: state.Metadata.Email,
+		Cookies:       auth.GeminiCookies(sink.cookies),
+		Language:      state.Metadata.Language,
+		AuthUser:      state.Metadata.AuthUser,
+		Chrome:        sink.chrome,
+		Concurrency:   settings.Concurrency,
+		Save:          sink.save,
+		RotateBound:   sink.rotateBound,
 	}
 	client, err := gemini.NewClient(source, item.RequestProxy, settings.SaveHistory)
 	if err != nil {
@@ -1073,6 +1089,9 @@ func (m *Manager) DiscoverBrowser(ctx context.Context, address string, proxy str
 
 // ImportCookie 从 Cookie Header、浏览器导出的 JSON 或 Netscape cookies.txt 导入账号并启动
 func (m *Manager) ImportCookie(ctx context.Context, cookies string, id string, proxy string, authUser int) (string, error) {
+	if isProfileID(chromeauth.AccountID(id)) {
+		return "", errors.New("此 ID 由独立浏览器保留")
+	}
 	resolvedProxy, err := m.ResolveProxy(proxy)
 	if err != nil {
 		return "", err
@@ -1090,6 +1109,10 @@ func (m *Manager) UpdateAccountCookie(ctx context.Context, id string, expectedEm
 	var previousFile *auth.File
 	m.mu.Lock()
 	if entry := m.accounts[id]; entry != nil && entry.account.File != nil {
+		if entry.account.Source.BrowserProfile != "" {
+			m.mu.Unlock()
+			return "", errors.New("独立浏览器账号请重新登录")
+		}
 		previousFile = entry.account.File
 		targetPath = previousFile.Path()
 	}
@@ -1112,7 +1135,13 @@ func (m *Manager) ImportState(data []byte) (string, error) {
 	if err := json.Unmarshal(data, &state); err != nil {
 		return "", fmt.Errorf("认证状态无效: %w", err)
 	}
+	if state.Metadata.BrowserTarget != "" {
+		return "", errors.New("独立浏览器账号不能通过远程配对导入")
+	}
 	state.Metadata.ID = chromeauth.AccountID(state.Metadata.ID)
+	if isProfileID(state.Metadata.ID) {
+		return "", errors.New("此 ID 由独立浏览器保留")
+	}
 	path := filepath.Join(m.Settings().AuthDir, state.Metadata.ID, "storage-state.json")
 	state.Metadata = auth.Inherit(path, state.Metadata)
 	file, err := auth.New(path, state)

@@ -37,9 +37,11 @@ const (
 type Client struct {
 	httpClient tls_client.HttpClient
 	// mediaClient 是下载请求中远程媒体的客户端，与账号同一请求身份与代理，不带账号 Cookie
-	mediaClient tls_client.HttpClient
-	accountID   string
-	language    string
+	mediaClient   tls_client.HttpClient
+	accountID     string
+	expectedEmail string
+	browser       browserSession
+	language      string
 	// chrome 是账号绑定的 Chrome 构建
 	chrome      *chromeBuild
 	clientID    string
@@ -194,6 +196,16 @@ func NewClient(source AccountSource, proxyURL string, saveHistory bool) (*Client
 		language = defaultLanguage
 	}
 	concurrency := max(source.Concurrency, 1)
+	var browser browserSession
+	if source.BrowserProfile != "" {
+		var err error
+		browser, err = openBrowserSession(source, proxyURL)
+		if err != nil {
+			return nil, err
+		}
+		concurrency = 1
+		source.DisableTelemetry = true
+	}
 	chrome, err := chromeBuildFor(source.Chrome)
 	if err != nil {
 		return nil, err
@@ -211,22 +223,24 @@ func NewClient(source AccountSource, proxyURL string, saveHistory bool) (*Client
 		return nil, err
 	}
 	client := &Client{
-		httpClient:  httpClient,
-		mediaClient: mediaClient,
-		accountID:   source.ID,
-		language:    language,
-		chrome:      chrome,
-		clientID:    clientID,
-		saveHistory: saveHistory,
-		requestSlot: semaphore.NewWeighted(int64(concurrency)),
-		yieldSlot:   semaphore.NewWeighted(1),
-		concurrency: concurrency,
-		refreshSlot: semaphore.NewWeighted(1),
-		cookies:     make(map[string]Cookie, len(source.Cookies)),
-		save:        source.Save,
-		refresh:     source.Refresh,
-		rotateBound: source.RotateBound,
-		timer:       pageTimer{origin: time.Now()},
+		httpClient:    httpClient,
+		mediaClient:   mediaClient,
+		accountID:     source.ID,
+		expectedEmail: strings.TrimSpace(source.ExpectedEmail),
+		browser:       browser,
+		language:      language,
+		chrome:        chrome,
+		clientID:      clientID,
+		saveHistory:   saveHistory,
+		requestSlot:   semaphore.NewWeighted(int64(concurrency)),
+		yieldSlot:     semaphore.NewWeighted(1),
+		concurrency:   concurrency,
+		refreshSlot:   semaphore.NewWeighted(1),
+		cookies:       make(map[string]Cookie, len(source.Cookies)),
+		save:          source.Save,
+		refresh:       source.Refresh,
+		rotateBound:   source.RotateBound,
+		timer:         pageTimer{origin: time.Now()},
 	}
 	if !source.DisableTelemetry {
 		client.telemetry = newTelemetryState(time.Now())
@@ -310,7 +324,16 @@ func (c *Client) navigate(ctx context.Context, target string) (*http.Response, e
 			return nil, transportProtocolError("打开 Gemini 页面", err)
 		}
 		location, err := resp.Location()
-		if err != nil || hop == maxNavigationHops || !followsRedirect(req.URL, location) {
+		if err != nil || hop == maxNavigationHops || resp.StatusCode < 300 || resp.StatusCode >= 400 {
+			return resp, nil
+		}
+		if isEnterpriseURL(location) {
+			location, err = c.enterpriseRedirect(req.URL, location)
+			if err != nil {
+				resp.Body.Close()
+				return nil, err
+			}
+		} else if !followsRedirect(req.URL, location) {
 			return resp, nil
 		}
 		resp.Body.Close()
@@ -339,13 +362,20 @@ func followsRedirect(from *url.URL, to *url.URL) bool {
 
 // Init 刷新首页动态参数并获取当前账号模型目录与偏好
 func (c *Client) Init(ctx context.Context) error {
+	if c.browser != nil {
+		return c.initBrowser(ctx)
+	}
 	return c.init(ctx, true)
 }
 
 func (c *Client) init(ctx context.Context, allowRefresh bool) error {
 	navStarted := time.Now()
 	version := c.cookieVersion.Load()
-	resp, err := c.navigate(ctx, c.pageURL(pathInit))
+	target := c.pageURL(pathInit)
+	if !c.guest && enterpriseAccount(c.accountID) {
+		target = enterpriseOrigin + c.pathPrefix + "/"
+	}
+	resp, err := c.navigate(ctx, target)
 	if err != nil {
 		return err
 	}
@@ -367,7 +397,15 @@ func (c *Client) init(ctx context.Context, allowRefresh bool) error {
 	if err != nil {
 		return transportProtocolError("打开 Gemini 页面", err)
 	}
-	bootstrap, err := parseBootstrap(string(body))
+	var bootstrap Bootstrap
+	if isEnterpriseURL(req.URL) {
+		bootstrap, err = parseEnterpriseBootstrap(string(body))
+		if err == nil && c.expectedEmail != "" && !strings.EqualFold(bootstrap.Email, c.expectedEmail) {
+			return errors.New("Gemini Enterprise 登录邮箱与本地账号不一致，请核对账号序号")
+		}
+	} else {
+		bootstrap, err = parseBootstrap(string(body))
+	}
 	if err == nil && bootstrap.SNlM0e == "" && !c.guest {
 		err = errBootstrapSignedOut
 	}
@@ -385,6 +423,15 @@ func (c *Client) init(ctx context.Context, allowRefresh bool) error {
 	}
 	if err := c.absorbResponseCookies(req.URL, resp); err != nil {
 		return err
+	}
+	if bootstrap.enterprise != nil {
+		// 企业版不调用个人版的偏好、用量、Gem 和临时会话接口。
+		c.bootstrapMu.Lock()
+		c.bootstrap = &bootstrap
+		c.usage.Store(nil)
+		c.abuse.Store(nil)
+		c.bootstrapMu.Unlock()
+		return nil
 	}
 	var (
 		catalog     ModelCatalog
@@ -492,6 +539,12 @@ func (c *Client) stream(ctx context.Context, request GenerateRequest, emit func(
 	model, err := c.resolveRequestModel(bootstrap.Catalog, request.Model)
 	if err != nil {
 		return err
+	}
+	if c.browser != nil {
+		return c.streamBrowser(ctx, model, request, emit)
+	}
+	if bootstrap.enterprise != nil {
+		return c.streamEnterprise(ctx, bootstrap, model, request, emit)
 	}
 	request.ModelMode = model.Mode
 	if !(model.Feature == FeatureTask && request.ThinkingExplicit && slices.Contains(bootstrap.Catalog.ChatThinkingLevels(model), request.ThinkingLevel)) {
@@ -1266,6 +1319,12 @@ func (c *Client) batchExecute(ctx context.Context, bootstrap Bootstrap, call bat
 
 // postBatch 以页面 XHR 发送单个 batchexecute RPC，返回状态为 200 的响应正文
 func (c *Client) postBatch(ctx context.Context, bootstrap Bootstrap, call batchRequest) ([]byte, error) {
+	if c.browser != nil {
+		return nil, errors.New("独立浏览器不支持网页 RPC")
+	}
+	if bootstrap.enterprise != nil {
+		return nil, errors.New("Gemini Enterprise 不支持个人版网页 RPC")
+	}
 	ctx, cancel := context.WithTimeout(ctx, rpcTimeout)
 	defer cancel()
 	started := time.Now()

@@ -6,6 +6,7 @@ import {
   ChevronRight,
   Globe,
   KeyRound,
+  LogIn,
   Power,
   PowerOff,
   ShieldCheck,
@@ -514,7 +515,11 @@ export function AccountsPage() {
                           </span>
                         </Td>
                         <Td className="whitespace-nowrap">
-                          {account.source === 'chrome' ? m.sourceChrome : m.sourceCookie}
+                          {account.source === 'browser'
+                            ? m.sourceBrowser
+                            : account.source === 'chrome'
+                              ? m.sourceChrome
+                              : m.sourceCookie}
                         </Td>
                         <Td className="whitespace-nowrap">
                           {account.tier ? tierLabel(account.tier, m.tierFree) : m.none}
@@ -646,7 +651,7 @@ export function AccountsPage() {
   )
 }
 
-// RowActions 是一行账号的更新 Cookie（失效时）、启停、重新连接与删除按钮，不改变勾选
+// RowActions 是一行账号的重新登录（浏览器账号）、更新 Cookie（失效时）、启停、重新连接与删除按钮，不改变勾选
 function RowActions({
   account,
   onDelete,
@@ -682,13 +687,31 @@ function RowActions({
   const running = action.isPending ? action.variables : undefined
   const elapsed = useElapsed(running === 'verify')
   return (
-    <span className="inline-flex items-center gap-1">
+    <span className="inline-flex flex-wrap items-center justify-end gap-1">
       {elapsed >= 1 && (
         <span role="status" className="text-xs text-foreground-muted tabular-nums">
           {elapsed}s
         </span>
       )}
-      {account.state === 'auth_required' && (
+      {account.source === 'browser' && (
+        <Tooltip label={m.reloginHint}>
+          <Button
+            asChild
+            size="sm"
+            variant={
+              account.state === 'auth_required' || account.state === 'unavailable'
+                ? 'primary'
+                : 'secondary'
+            }
+          >
+            <Link to={'/accounts/' + encodeURIComponent(account.account_id) + '#relogin'}>
+              <LogIn size={14} aria-hidden />
+              {m.relogin}
+            </Link>
+          </Button>
+        </Tooltip>
+      )}
+      {account.source !== 'browser' && account.state === 'auth_required' && (
         <Tooltip label={m.updateCookie}>
           <Button
             size="icon"

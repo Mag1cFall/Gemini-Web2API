@@ -143,6 +143,7 @@ export const accountsMessages = defineMessages({
     import: '导入账号',
     sourceChrome: 'Chrome',
     sourceCookie: 'Cookie',
+    sourceBrowser: '浏览器登录',
     never: '从未',
     none: '无',
     notFound: '账号不存在',
@@ -226,6 +227,8 @@ export const accountsMessages = defineMessages({
     updateCookieTitle: '更新 {id} 的 Cookie',
     updateCookieHint: '粘贴新 Cookie，保留该账号原有的代理与停用状态',
     cookieUpdated: 'Cookie 已更新',
+    relogin: '重新登录',
+    reloginHint: '在浏览器窗口重新登录原 Google 账号并刷新会话，保留当前账号 ID、代理与配置',
   },
   'zh-TW': {
     title: '全部帳號',
@@ -242,6 +245,7 @@ export const accountsMessages = defineMessages({
     import: '匯入帳號',
     sourceChrome: 'Chrome',
     sourceCookie: 'Cookie',
+    sourceBrowser: '瀏覽器登入',
     never: '從未',
     none: '無',
     notFound: '帳號不存在',
@@ -325,6 +329,8 @@ export const accountsMessages = defineMessages({
     updateCookieTitle: '更新 {id} 的 Cookie',
     updateCookieHint: '貼上新 Cookie，保留此帳號原有的代理與停用狀態',
     cookieUpdated: 'Cookie 已更新',
+    relogin: '重新登入',
+    reloginHint: '在瀏覽器視窗重新登入原 Google 帳號並更新工作階段，保留目前帳號 ID、代理與設定',
   },
   en: {
     title: 'All accounts',
@@ -341,6 +347,7 @@ export const accountsMessages = defineMessages({
     import: 'Import account',
     sourceChrome: 'Chrome',
     sourceCookie: 'Cookie',
+    sourceBrowser: 'Browser sign-in',
     never: 'Never',
     none: 'None',
     notFound: 'Account not found',
@@ -427,6 +434,9 @@ export const accountsMessages = defineMessages({
     updateCookieTitle: 'Update cookie for {id}',
     updateCookieHint: 'Paste new cookies; existing proxy and account settings are preserved',
     cookieUpdated: 'Cookie updated',
+    relogin: 'Sign in again',
+    reloginHint:
+      'Sign in again with the same Google account in a browser window; preserves account ID, proxy and settings',
   },
   ja: {
     title: 'すべてのアカウント',
@@ -443,6 +453,7 @@ export const accountsMessages = defineMessages({
     import: 'アカウントをインポート',
     sourceChrome: 'Chrome',
     sourceCookie: 'Cookie',
+    sourceBrowser: 'ブラウザログイン',
     never: '未使用',
     none: 'なし',
     notFound: 'アカウントが見つかりません',
@@ -529,6 +540,9 @@ export const accountsMessages = defineMessages({
     updateCookieTitle: '{id} の Cookie を更新',
     updateCookieHint: '新しい Cookie を貼り付けます。プロキシなどの設定はそのまま維持されます',
     cookieUpdated: 'Cookie を更新しました',
+    relogin: '再ログイン',
+    reloginHint:
+      'ブラウザウィンドウで同じ Google アカウントに再ログインしてセッションを更新します（アカウント ID・プロキシ・設定は維持されます）',
   },
   ko: {
     title: '전체 계정',
@@ -545,6 +559,7 @@ export const accountsMessages = defineMessages({
     import: '계정 가져오기',
     sourceChrome: 'Chrome',
     sourceCookie: '쿠키',
+    sourceBrowser: '브라우저 로그인',
     never: '사용 기록 없음',
     none: '없음',
     notFound: '계정을 찾을 수 없습니다',
@@ -631,6 +646,9 @@ export const accountsMessages = defineMessages({
     updateCookieTitle: '{id}의 쿠키 업데이트',
     updateCookieHint: '새 쿠키를 붙여넣으면 기존 프록시와 계정 설정이 유지됩니다',
     cookieUpdated: '쿠키가 업데이트되었습니다',
+    relogin: '다시 로그인',
+    reloginHint:
+      '브라우저 창에서 같은 Google 계정으로 다시 로그인해 세션을 갱신합니다(계정 ID, 프록시, 설정 유지)',
   },
   fr: {
     title: 'Tous les comptes',
@@ -647,6 +665,7 @@ export const accountsMessages = defineMessages({
     import: 'Importer un compte',
     sourceChrome: 'Chrome',
     sourceCookie: 'Cookie',
+    sourceBrowser: 'Connexion via navigateur',
     never: 'Jamais',
     none: 'Aucun',
     notFound: 'Compte introuvable',
@@ -734,6 +753,9 @@ export const accountsMessages = defineMessages({
     updateCookieHint:
       'Collez les nouveaux cookies ; le proxy et les réglages existants sont conservés',
     cookieUpdated: 'Cookies mis à jour',
+    relogin: 'Se réauthentifier',
+    reloginHint:
+      'Reconnectez le même compte Google dans une fenêtre de navigateur ; l’identifiant, le proxy et les réglages sont conservés',
   },
   de: {
     title: 'Alle Konten',
@@ -750,6 +772,7 @@ export const accountsMessages = defineMessages({
     import: 'Konto importieren',
     sourceChrome: 'Chrome',
     sourceCookie: 'Cookie',
+    sourceBrowser: 'Browser-Anmeldung',
     never: 'Nie',
     none: 'Keine',
     notFound: 'Konto nicht gefunden',
@@ -837,6 +860,9 @@ export const accountsMessages = defineMessages({
     updateCookieHint:
       'Neue Cookies einfügen; bestehender Proxy und Kontoeinstellungen bleiben erhalten',
     cookieUpdated: 'Cookie aktualisiert',
+    relogin: 'Erneut anmelden',
+    reloginHint:
+      'Im Browserfenster erneut mit demselben Google-Konto anmelden; Konto-ID, Proxy und Einstellungen bleiben erhalten',
   },
 })
 
@@ -844,7 +870,8 @@ export const accountsMessages = defineMessages({
 export const importMessages = defineMessages({
   'zh-CN': {
     title: '导入账号',
-    description: '从本机 Chrome Profile、指纹浏览器、Cookie 或远程配对导入 Gemini 账号',
+    description:
+      '通过浏览器登录、本机 Chrome Profile、指纹浏览器、Cookie 或远程配对导入 Gemini 账号',
     chromeTitle: '从 Chrome 导入',
     chromeUnsupported: '当前系统不支持直接读取本机 Chrome，请使用指纹浏览器、Cookie 或远程配对导入',
     browserTitle: '从指纹浏览器导入',
@@ -951,7 +978,7 @@ export const importMessages = defineMessages({
   en: {
     title: 'Import account',
     description:
-      'Import a Gemini account from a local Chrome profile, a fingerprint browser, a cookie or remote pairing',
+      'Sign in with a browser or import from a local Chrome profile, a fingerprint browser, a cookie or remote pairing',
     chromeTitle: 'Import from Chrome',
     chromeUnsupported:
       'Direct local Chrome import is only available on Windows; use a fingerprint browser, a cookie or remote pairing instead',

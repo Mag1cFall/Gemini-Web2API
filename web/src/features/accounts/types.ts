@@ -3,7 +3,7 @@ export type AccountState =
   'initializing' | 'ready' | 'cooldown' | 'auth_required' | 'unavailable' | 'disabled'
 
 // AccountSource 是账户导入来源
-export type AccountSource = 'chrome' | 'cookie' | 'guest'
+export type AccountSource = 'chrome' | 'cookie' | 'guest' | 'browser'
 
 // UsageWindow 是官网用量窗口，used_ratio 为已用比例
 export interface UsageWindow {
