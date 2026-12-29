@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -81,6 +82,120 @@ func TestContinuationFailureClassification(t *testing.T) {
 		if regenerate != tc.regenerate || quota != tc.quota || rateLimit != tc.rateLimit {
 			t.Errorf("%#v: regenerate=%t quota=%t rateLimit=%t", tc.err, regenerate, quota, rateLimit)
 		}
+	}
+}
+
+func TestContinuationOutputMismatchEvictsVisibleSession(t *testing.T) {
+	const key = "resp_continuation_visible_mismatch"
+	conversations.mu.Lock()
+	conversations.states[key] = conversationEntry{snapshot: gemini.ConversationSnapshot{CID: "c_localmcp_test", RID: "rid", RCID: "rcid"}, accountID: "acc-1", expiresAt: time.Now().Add(time.Hour)}
+	conversations.mu.Unlock()
+	t.Cleanup(func() { conversations.delete(key) })
+	srv, _ := newLocalTestUpstream(t, func(_ int, w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(localTestStreamBody("", strings.Repeat("visible ", 100), "cf41b0e0dd7d53e5", "4 Hydrogen")))
+	})
+	pool := balancer.NewAccountPool(time.Minute, time.Minute)
+	pool.Add(newInitializedLocalClient(t, "acc-1", srv, false), "acc-1")
+	bridge := ToolBridge{Choice: "required", Definitions: []ToolDefinition{{Name: "tool", Parameters: json.RawMessage(`{"type":"object"}`)}}}
+	projection := newStreamProjection(bridge, false)
+	_, _, err := runGenerationAttempts(
+		context.Background(), pool, key, sessionContinue, "gemini-4-hydrogen", key,
+		generationMedia{}, 0, bridge,
+		func(*gemini.Client, bool) (string, []gemini.FileData, error) { return "hello", nil, nil },
+		func(event gemini.Event) error {
+			return projection.project(event, func(gemini.Event) error { return nil })
+		},
+		projection,
+	)
+	if err == nil || !isOutputMismatchError(err) {
+		t.Fatalf("expected visible continuation output mismatch, got %v", err)
+	}
+	if _, _, _, ok := conversations.get(key); ok {
+		t.Fatal("visible continuation output mismatch must evict the session key")
+	}
+}
+
+func TestContinuationVisibleOrdinaryErrorKeepsSession(t *testing.T) {
+	const key = "resp_continuation_visible_transport"
+	conversations.mu.Lock()
+	conversations.states[key] = conversationEntry{snapshot: gemini.ConversationSnapshot{CID: "cid_visible_transport", RID: "rid", RCID: "rcid"}, accountID: "acc-1", expiresAt: time.Now().Add(time.Hour)}
+	conversations.mu.Unlock()
+	t.Cleanup(func() { conversations.delete(key) })
+	srv, _ := newLocalTestUpstream(t, func(_ int, w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = w.Write([]byte("upstream transport failure"))
+	})
+	pool := balancer.NewAccountPool(time.Minute, time.Minute)
+	pool.Add(newInitializedLocalClient(t, "acc-1", srv, false), "acc-1")
+	projection := newStreamProjection(ToolBridge{}, false)
+	projection.visibleOutput = true
+	_, _, err := runGenerationAttempts(
+		context.Background(), pool, key, sessionContinue, "gemini-4-hydrogen", key,
+		generationMedia{}, 0, ToolBridge{},
+		func(*gemini.Client, bool) (string, []gemini.FileData, error) { return "hello", nil, nil },
+		func(event gemini.Event) error {
+			return projection.project(event, func(gemini.Event) error { return nil })
+		},
+		projection,
+	)
+	if err == nil || isOutputMismatchError(err) {
+		t.Fatalf("expected ordinary upstream error, got %v", err)
+	}
+	if _, _, _, ok := conversations.get(key); !ok {
+		t.Fatal("ordinary visible-output error must keep the session key")
+	}
+}
+
+func TestContinuationHistoryOutputMismatchEvictsAllSiblingKeys(t *testing.T) {
+	prev := continueSession.Swap(true)
+	t.Cleanup(func() { continueSession.Store(prev) })
+
+	bridge := ToolBridge{Choice: "required", Definitions: []ToolDefinition{{Name: "tool", Parameters: json.RawMessage(`{"type":"object"}`)}}}
+	userTurn := historyTurn{Role: "user", Text: "start"}
+	replyTurn := historyTurn{Role: "assistant", Text: "ok"}
+	turns := []historyTurn{userTurn, replyTurn, {Role: "user", Text: "next"}}
+	ctx := context.WithValue(context.Background(), clientSessionKey{}, "client_evict_siblings")
+	principal := historyPrincipal(ctx)
+
+	v2Key := historyKeys(principal, "sys", bridge, []historyTurn{userTurn}, replyTurn)[0]
+	v4Key := historyNormalizedKeys(principal, "sys", bridge, []historyTurn{userTurn}, replyTurn)[0]
+	v3Key := historyFlexibleKeys(principal, "sys", bridge, []historyTurn{userTurn}, replyTurn)[0]
+	const cid = "c_localmcp_test"
+	conversations.mu.Lock()
+	conversations.temporary[cid] = temporaryChat{}
+	conversations.mu.Unlock()
+	conversations.put(gemini.NewConversationStateFrom(gemini.ConversationSnapshot{CID: cid, RID: "rid", RCID: "rcid"}), "acc-1", 1000, v2Key, v4Key, v3Key)
+	t.Cleanup(func() {
+		conversations.delete(v2Key)
+		conversations.mu.Lock()
+		delete(conversations.temporary, cid)
+		conversations.mu.Unlock()
+	})
+
+	key, changed := continuedHistoryMatch(ctx, "sys", bridge, turns)
+	if key != v2Key || changed {
+		t.Fatalf("expected v2 match before mismatch, got key=%q changed=%v", key, changed)
+	}
+	srv, _ := newLocalTestUpstream(t, func(_ int, w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(localTestStreamBody("thinking...", "plain answer without tool call", "cf41b0e0dd7d53e5", "4 Hydrogen")))
+	})
+	pool := balancer.NewAccountPool(time.Minute, time.Minute)
+	pool.Add(newInitializedLocalClient(t, "acc-1", srv, false), "acc-1")
+	projection := newStreamProjection(bridge, true)
+	_, _, err := runGenerationAttempts(
+		ctx, pool, key, sessionContinue, "gemini-4-hydrogen", "resp_evict_siblings",
+		generationMedia{}, 0, bridge,
+		func(*gemini.Client, bool) (string, []gemini.FileData, error) { return "next", nil, nil },
+		func(event gemini.Event) error {
+			return projection.project(event, func(gemini.Event) error { return nil })
+		},
+		projection,
+	)
+	if err == nil || !isOutputMismatchError(err) {
+		t.Fatalf("expected visible thinking continuation output mismatch, got %v", err)
+	}
+	if gotKey, _ := continuedHistoryMatch(ctx, "sys", bridge, turns); gotKey != "" {
+		t.Fatalf("expected all sibling hist_* keys evicted after visible output mismatch, still matched %q", gotKey)
 	}
 }
 

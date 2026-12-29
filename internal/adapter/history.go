@@ -23,10 +23,6 @@ import (
 // historyKeyPrefix 是按对话历史续接网页会话的会话键前缀
 const historyKeyPrefix = "hist_"
 
-// redeclareToolsThreshold 是续接会话重新附带完整工具定义的累计上下文水位（tokens）；
-// 官网 Task 模式在 ~250K–280K tokens 会触发服务端自动压缩并丢弃首轮工具定义，提前重申可避免失忆后无法调工具。
-const redeclareToolsThreshold = 200_000
-
 type clientSessionKey struct{}
 
 // A client session isolates implicit history matching per client session without pinning new conversations to one account.
@@ -341,13 +337,7 @@ func stripSchemaDefaults(raw json.RawMessage, defaults map[string][]byte) (json.
 	return canonicalJSON(encoded), true
 }
 
-// continuedHistoryKey 返回请求历史到最后一个 assistant 轮为止的会话键，该键已登记到网页会话时可按增量续接，否则或续接官网会话开关关闭时返回空
-func continuedHistoryKey(ctx context.Context, system string, bridge ToolBridge, turns []historyTurn) string {
-	key, _ := continuedHistoryMatch(ctx, system, bridge, turns)
-	return key
-}
-
-// continuedHistoryMatch 在 continuedHistoryKey 基础上区分精确命中与仅工具定义变化的命中（toolsChanged=true）
+// continuedHistoryMatch 返回请求历史到最后一个 assistant 轮为止的会话键，并区分精确命中与仅工具定义变化的命中（toolsChanged=true）。
 func continuedHistoryMatch(ctx context.Context, system string, bridge ToolBridge, turns []historyTurn) (string, bool) {
 	if !continueSession.Load() {
 		return "", false
@@ -375,16 +365,9 @@ func continuedHistoryMatch(ctx context.Context, system string, bridge ToolBridge
 	return "", false
 }
 
-// historyToolsDeclared 判断续接轮次能否省略工具 JSON 定义而仅写“沿用前文”；
-// 工具定义发生变化或累计上下文达到官网服务端压缩警戒水位时必须重新声明完整工具定义。
+// historyToolsDeclared 仅在实际续接历史会话且工具未变时沿用前文的完整定义。
 func historyToolsDeclared(continuation bool, sessionKey string, toolsChanged bool) bool {
-	if !continuation || !isHistoryKey(sessionKey) || toolsChanged {
-		return false
-	}
-	if _, _, contextTokens, ok := conversations.get(sessionKey); ok && contextTokens >= redeclareToolsThreshold {
-		return false
-	}
-	return true
+	return continuation && isHistoryKey(sessionKey) && !toolsChanged
 }
 
 // rememberHistory 把请求历史加上本轮回答后的会话键登记到本轮网页会话，供不带会话标识的客户端下一轮续接；回答按客户端可能回传的几种渲染各登记一次，projection 为流式请求的输出投影，非流式为 nil，turns 为空表示请求带有会话标识，续接官网会话开关关闭时不登记

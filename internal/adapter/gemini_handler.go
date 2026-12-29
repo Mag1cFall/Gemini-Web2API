@@ -184,10 +184,11 @@ func GeminiRouterHandler(pool *balancer.AccountPool, store *requestdb.Store) gin
 		sessionKey := conversationKey(request.PreviousResponseID, request.ConversationID, c.GetHeader("X-Conversation-ID"))
 		var system string
 		var turns []historyTurn
+		var toolsChanged bool
 		if sessionKey == "" {
 			system = geminiSystemText(request.SystemInstruction)
 			turns = geminiHistoryTurns(request.Contents)
-			sessionKey = continuedHistoryKey(c.Request.Context(), system, bridge, turns)
+			sessionKey, toolsChanged = continuedHistoryMatch(c.Request.Context(), system, bridge, turns)
 		}
 		responseID := fmt.Sprintf("resp_%d", time.Now().UnixNano())
 		streaming := method == "streamGenerateContent"
@@ -199,9 +200,7 @@ func GeminiRouterHandler(pool *balancer.AccountPool, store *requestdb.Store) gin
 			}
 			result, accountID, err := runGeneration(
 				c.Request.Context(), pool, key, policy, model, responseID, generationMedia{aspectRatio: bridge.AspectRatio, thinkingExplicit: thinkingExplicit}, thinkingLevel, bridge,
-				func(client *gemini.Client, continuation bool) (string, []gemini.FileData, error) {
-					return buildGeminiPrompt(c, client, request, continuation, bridge.declared(continuation && isHistoryKey(key)))
-				}, onEvent, projection,
+				geminiHistoryPrompt(c, request, key, toolsChanged, bridge), onEvent, projection,
 			)
 			c.Set("account_id", accountID)
 			return result, err
@@ -426,6 +425,13 @@ func geminiToolNames(contents []GeminiContent) map[string]string {
 		labelToolCalls(names, turn)
 	}
 	return names
+}
+
+// geminiHistoryPrompt 供 Gemini 和 Interactions 在每次生成尝试时按实际续接状态构造提示词。
+func geminiHistoryPrompt(c *gin.Context, request GeminiGenerateContentRequest, key string, toolsChanged bool, bridge ToolBridge) func(*gemini.Client, bool) (string, []gemini.FileData, error) {
+	return func(client *gemini.Client, continuation bool) (string, []gemini.FileData, error) {
+		return buildGeminiPrompt(c, client, request, continuation, bridge.declared(historyToolsDeclared(continuation, key, toolsChanged)))
+	}
 }
 
 func buildGeminiPrompt(c *gin.Context, client *gemini.Client, request GeminiGenerateContentRequest, continuation bool, bridge ToolBridge) (string, []gemini.FileData, error) {

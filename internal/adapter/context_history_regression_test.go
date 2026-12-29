@@ -1,10 +1,12 @@
 package adapter
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -12,6 +14,7 @@ import (
 	"github.com/Mag1cFall/Gemini-Web2API/internal/balancer"
 	"github.com/Mag1cFall/Gemini-Web2API/internal/claude"
 	"github.com/Mag1cFall/Gemini-Web2API/internal/gemini"
+	"github.com/Mag1cFall/Gemini-Web2API/internal/requestdb"
 	"github.com/gin-gonic/gin"
 )
 
@@ -65,17 +68,17 @@ func TestClaudeClientSessionIsolatesHistoryWithoutPinningNewConversations(t *tes
 		delete(conversations.temporary, cid)
 	})
 	conversations.put(gemini.NewConversationStateFrom(gemini.ConversationSnapshot{CID: cid, RID: "r_test", RCID: "rc_test"}), "a", 42, previous)
-	if key := continuedHistoryKey(chat.Request.Context(), "", ToolBridge{}, turns); key != previous {
+	if key, _ := continuedHistoryMatch(chat.Request.Context(), "", ToolBridge{}, turns); key != previous {
 		t.Fatal("an exact parent under the same stable session should still continue")
 	}
 	for _, c := range []*gin.Context{contextFor("fixture-key-a", otherID, ""), contextFor("fixture-key-b", id, "")} {
-		if scope(c) == route || continuedHistoryKey(c.Request.Context(), "", ToolBridge{}, turns) != "" {
+		if key, _ := continuedHistoryMatch(c.Request.Context(), "", ToolBridge{}, turns); scope(c) == route || key != "" {
 			t.Fatal("another session or API key must not inherit the parent or account affinity")
 		}
 	}
 
 	turns[0].Text = "rebuilt input with a changed prefix"
-	if key := continuedHistoryKey(chat.Request.Context(), "", ToolBridge{}, turns); key != "" {
+	if key, _ := continuedHistoryMatch(chat.Request.Context(), "", ToolBridge{}, turns); key != "" {
 		t.Fatal("a stable session must not make an unverified parent eligible for delta continuation")
 	}
 	pool := balancer.NewAccountPool(time.Minute, time.Hour)
@@ -253,10 +256,10 @@ func TestHistoryToolRoundTripThroughRegistry(t *testing.T) {
 			}
 			check := func(turns []historyTurn, step string) {
 				t.Helper()
-				if otherKey := continuedHistoryKey(other, "fixture-"+api, bridge, turns); otherKey != "" {
+				if otherKey, _ := continuedHistoryMatch(other, "fixture-"+api, bridge, turns); otherKey != "" {
 					t.Fatalf("unrelated API key reused parent: %q", otherKey)
 				}
-				key := continuedHistoryKey(ctx, "fixture-"+api, bridge, turns)
+				key, _ := continuedHistoryMatch(ctx, "fixture-"+api, bridge, turns)
 				state, owner, _, ok := conversations.get(key)
 				if !ok || owner != account || state.Snapshot().RCID != "rc_"+step {
 					t.Fatalf("echo did not locate %s: key=%q owner=%q", step, key, owner)
@@ -311,6 +314,131 @@ func TestHistoryToolRoundTripThroughRegistry(t *testing.T) {
 			chat = append(chat, ChatMessage{Role: "assistant", Content: json.RawMessage(`"done"`)}, ChatMessage{Role: "user", Content: json.RawMessage(`"next"`)})
 			anthropic = append(anthropic, claude.Message{Role: "assistant", Content: json.RawMessage(`"done"`)}, claude.Message{Role: "user", Content: json.RawMessage(`"next"`)})
 			check(turns(), "answer")
+		})
+	}
+}
+
+func TestProtocolHistoryToolDeclarationPrompts(t *testing.T) {
+	prev := continueSession.Swap(true)
+	t.Cleanup(func() { continueSession.Store(prev) })
+	// 仅记录发给本地模拟上游的表单；网页客户端、历史匹配与 HTTP 处理器均走实际代码。
+	prompts := make(chan string, 1)
+	submitted := make(chan struct{}, 1)
+	upstream, _ := newLocalTestUpstream(t, func(_ int, w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-submitted:
+			_, _ = w.Write([]byte(localTestStreamBody("", "OK", "cf41b0e0dd7d53e5", "4 Hydrogen")))
+		case <-r.Context().Done():
+		}
+	})
+	capture := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Query().Has("SID") {
+			_ = r.ParseForm()
+			if body := r.PostForm.Encode(); strings.Contains(body, "fixtureturn") {
+				prompts <- body
+				submitted <- struct{}{}
+			}
+		}
+		upstream.Config.Handler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(capture.Close)
+	const account = "tool-history-http-fixture"
+	pool := balancer.NewAccountPool(time.Minute, time.Hour)
+	pool.Add(newInitializedLocalClient(t, account, capture, false), account)
+	t.Cleanup(func() {
+		conversations.mu.Lock()
+		defer conversations.mu.Unlock()
+		for k, e := range conversations.states {
+			if e.accountID == account {
+				delete(conversations.states, k)
+			}
+		}
+	})
+	store, err := requestdb.Open(filepath.Join(t.TempDir(), "responses.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { store.Close() })
+	router := gin.New()
+	router.POST("/responses", ResponsesHandler(pool, store))
+	router.POST("/models/*action", GeminiRouterHandler(pool, nil))
+	router.POST("/interactions", InteractionsHandler(pool, nil))
+	const model = "gemini-4-hydrogen"
+	for _, api := range []string{"responses", "gemini", "interactions"} {
+		t.Run(api, func(t *testing.T) {
+			var messages []gin.H
+			tools := []string{"lookup", "lookup", "search"}
+			if api == "responses" {
+				tools = append(tools, "fetch") // 第四轮改工具并转入后台。
+			}
+			for turn, tool := range tools {
+				path := "/" + api
+				definition := gin.H{"name": tool, "description": "fullDefinitionMarker", "parameters": gin.H{"type": "object"}}
+				input := fmt.Sprintf("fixtureturn%d", turn)
+				req := gin.H{"model": model, "store": false}
+				switch api {
+				case "gemini":
+					path = "/models/" + model + ":generateContent"
+					if turn > 0 {
+						messages = append(messages, gin.H{"role": "model", "parts": []gin.H{{"text": "OK"}}})
+					}
+					messages = append(messages, gin.H{"role": "user", "parts": []gin.H{{"text": input}}})
+					req = gin.H{"contents": messages, "tools": []gin.H{{"functionDeclarations": []gin.H{definition}}}}
+				case "responses":
+					if turn == 3 {
+						req["store"], req["background"] = true, true
+					}
+					if turn > 0 {
+						messages = append(messages, gin.H{"role": "assistant", "content": "OK"})
+					}
+					messages = append(messages, gin.H{"role": "user", "content": input})
+				case "interactions":
+					if turn > 0 {
+						messages = append(messages, gin.H{"type": "model_output", "content": []gin.H{{"type": "text", "text": "OK"}}})
+					}
+					messages = append(messages, gin.H{"type": "user_input", "content": []gin.H{{"type": "text", "text": input}}})
+				}
+				if api != "gemini" {
+					definition["type"] = "function"
+					req["input"], req["tools"] = messages, []gin.H{definition}
+				}
+				data, err := json.Marshal(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				ctx, cancel := context.WithTimeout(balancer.ContextWithAPIKey(t.Context(), api), 5*time.Second)
+				r := httptest.NewRequestWithContext(ctx, http.MethodPost, path, strings.NewReader(string(data)))
+				w := httptest.NewRecorder()
+				router.ServeHTTP(w, r)
+				cancel()
+				if w.Code != http.StatusOK {
+					t.Fatalf("turn %d: HTTP %d: %s", turn, w.Code, w.Body.String())
+				}
+				if turn == 3 {
+					id := w.Header().Get("X-Response-ID")
+					deadline := time.Now().Add(5 * time.Second)
+					for {
+						row, err := store.Response(t.Context(), id)
+						if err != nil || row.Status == "failed" || time.Now().After(deadline) {
+							t.Fatalf("background response: status=%q err=%v", row.Status, err)
+						}
+						if row.Status == "completed" {
+							break
+						}
+						time.Sleep(5 * time.Millisecond)
+					}
+				}
+				select {
+				case prompt := <-prompts:
+					if !strings.Contains(prompt, input) || !strings.Contains(prompt, tool) ||
+						(turn > 0 && strings.Contains(prompt, "fixtureturn0")) ||
+						strings.Contains(prompt, "fullDefinitionMarker") != (turn != 1) {
+						t.Fatalf("turn %d: wrong transcript or declaration (first turn present=%v, full=%v)", turn, strings.Contains(prompt, "fixtureturn0"), strings.Contains(prompt, "fullDefinitionMarker"))
+					}
+				default:
+					t.Fatalf("turn %d: no prompt reached the fixture", turn)
+				}
+			}
 		})
 	}
 }

@@ -63,7 +63,7 @@ func TestHistoryContinuationMatchesSchemaDefaultToolArguments(t *testing.T) {
 		{Role: "user", Content: json.RawMessage(`[{"type":"tool_result","tool_use_id":"call_1","content":"ok"}]`)},
 	})
 	ctx := context.WithValue(context.Background(), clientSessionKey{}, "client_fixture")
-	if got := continuedHistoryKey(ctx, "sys", bridge, echoed); got != key {
+	if got, _ := continuedHistoryMatch(ctx, "sys", bridge, echoed); got != key {
 		t.Fatalf("expected continuation hit when client echoes schema default replace_all=false, got %q want %q", got, key)
 	}
 
@@ -73,7 +73,7 @@ func TestHistoryContinuationMatchesSchemaDefaultToolArguments(t *testing.T) {
 		{Role: "assistant", Content: json.RawMessage(`[{"type":"tool_use","id":"call_1","name":"Edit","input":{"replace_all":true,"file_path":"privacy.rs","old_string":"a","new_string":"b"}}]`)},
 		{Role: "user", Content: json.RawMessage(`[{"type":"tool_result","tool_use_id":"call_1","content":"ok"}]`)},
 	})
-	if got := continuedHistoryKey(ctx, "sys", bridge, changed); got != "" {
+	if got, _ := continuedHistoryMatch(ctx, "sys", bridge, changed); got != "" {
 		t.Fatalf("expected miss when non-default replace_all=true differs, got %q", got)
 	}
 
@@ -246,7 +246,7 @@ func TestClaudeRebuildArchivesHistoryAboveReplayInlineLimitAndKeepsSystemInline(
 	}
 }
 
-func TestHistoryContinuationRedeclaresToolsAtHighContextAndOnToolChanges(t *testing.T) {
+func TestHistoryContinuationRedeclaresToolsOnlyOnChange(t *testing.T) {
 	prev := continueSession.Swap(true)
 	t.Cleanup(func() { continueSession.Store(prev) })
 
@@ -265,52 +265,31 @@ func TestHistoryContinuationRedeclaresToolsAtHighContextAndOnToolChanges(t *test
 	exactKey := historyKeys("client_tools", "sys", baseBridge, []historyTurn{userTurn}, replyTurn)[0]
 	flexKey := historyFlexibleKeys("client_tools", "sys", baseBridge, []historyTurn{userTurn}, replyTurn)[0]
 
-	const cidLow = "c_low_context_fixture"
-	const cidHigh = "c_high_context_fixture"
+	const cid = "c_context_tools_fixture"
 	conversations.mu.Lock()
-	conversations.temporary[cidLow] = temporaryChat{}
-	conversations.temporary[cidHigh] = temporaryChat{}
+	conversations.temporary[cid] = temporaryChat{}
 	conversations.mu.Unlock()
 	t.Cleanup(func() {
 		conversations.mu.Lock()
 		defer conversations.mu.Unlock()
 		delete(conversations.states, exactKey)
 		delete(conversations.states, flexKey)
-		delete(conversations.temporary, cidLow)
-		delete(conversations.temporary, cidHigh)
+		delete(conversations.temporary, cid)
 	})
-
-	conversations.put(gemini.NewConversationStateFrom(gemini.ConversationSnapshot{CID: cidLow, RID: "r_1", RCID: "rc_1"}), "acc", 50_000, exactKey, flexKey)
 
 	turns := []historyTurn{userTurn, replyTurn, {Role: "user", Text: "next"}}
 	ctx := context.WithValue(context.Background(), clientSessionKey{}, "client_tools")
 
-	// Same tools at low context: exact hit, tools remain declared.
-	key, changed := continuedHistoryMatch(ctx, "sys", baseBridge, turns)
-	if key != exactKey || changed {
-		t.Fatalf("expected exact match with toolsChanged=false, got key=%q changed=%v", key, changed)
-	}
-	if !historyToolsDeclared(true, key, changed) {
-		t.Fatalf("expected declared=true for low-context unchanged continuation")
-	}
-
-	// ToolSearch adds a tool: flexible hit keeps continuation and forces tool re-declaration.
-	key, changed = continuedHistoryMatch(ctx, "sys", expandedBridge, turns)
-	if key != flexKey || !changed {
-		t.Fatalf("expected flexible match with toolsChanged=true, got key=%q changed=%v", key, changed)
-	}
-	if historyToolsDeclared(true, key, changed) {
-		t.Fatalf("expected declared=false when tool definitions changed")
-	}
-
-	// High context (>= redeclareToolsThreshold): even unchanged tools must re-declare.
-	conversations.put(gemini.NewConversationStateFrom(gemini.ConversationSnapshot{CID: cidHigh, RID: "r_2", RCID: "rc_2"}), "acc", redeclareToolsThreshold, exactKey, flexKey)
-	key, changed = continuedHistoryMatch(ctx, "sys", baseBridge, turns)
-	if key != exactKey || changed {
-		t.Fatalf("expected exact match at high context, got key=%q changed=%v", key, changed)
-	}
-	if historyToolsDeclared(true, key, changed) {
-		t.Fatalf("expected declared=false when contextTokens >= redeclareToolsThreshold")
+	for _, tokens := range []int{50_000, 250_000} {
+		conversations.put(gemini.NewConversationStateFrom(gemini.ConversationSnapshot{CID: cid, RID: "r_1", RCID: "rc_1"}), "acc", tokens, exactKey, flexKey)
+		key, changed := continuedHistoryMatch(ctx, "sys", baseBridge, turns)
+		if key != exactKey || changed || !historyToolsDeclared(true, key, changed) {
+			t.Fatalf("%d tokens: unchanged tools must stay declared on an exact match: key=%q changed=%v", tokens, key, changed)
+		}
+		key, changed = continuedHistoryMatch(ctx, "sys", expandedBridge, turns)
+		if key != flexKey || !changed || historyToolsDeclared(true, key, changed) {
+			t.Fatalf("%d tokens: changed tools must be redeclared on a flexible match: key=%q changed=%v", tokens, key, changed)
+		}
 	}
 }
 

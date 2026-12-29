@@ -788,6 +788,9 @@ func runGenerationAttempts(
 			if retrying {
 				continue
 			}
+			if sessionKey != "" && !newSession && visibleOutput() && isOutputMismatchError(err) {
+				conversations.delete(sessionKey)
+			}
 			return generationResult{}, accountID, err
 		}
 		if isQuota {

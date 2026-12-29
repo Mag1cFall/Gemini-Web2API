@@ -85,6 +85,30 @@ func (r *conversationRegistry) get(key string) (*gemini.ConversationState, strin
 	return gemini.NewConversationStateFrom(entry.snapshot), entry.accountID, entry.contextTokens, true
 }
 
+// delete 驱逐会话键及指向同一网页会话（CID）的全部键与别名，防止已输出的错误回答继续被续接。
+func (r *conversationRegistry) delete(key string) {
+	if key == "" {
+		return
+	}
+	lookup, _ := r.resolveAlias(key)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	entry, ok := r.states[lookup]
+	if !ok {
+		entry, ok = r.states[key]
+	}
+	delete(r.states, lookup)
+	delete(r.states, key)
+	if !ok || entry.snapshot.CID == "" {
+		return
+	}
+	for k, value := range r.states {
+		if value.snapshot.CID == entry.snapshot.CID {
+			delete(r.states, k)
+		}
+	}
+}
+
 // 验证历史工具和续期在同一把锁内完成；不让被拒绝的压缩请求刷新会话。
 func (r *conversationRegistry) lookup(key string, rejectToolHistory bool) (conversationEntry, bool) {
 	if key == "" {

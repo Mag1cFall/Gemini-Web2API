@@ -66,6 +66,8 @@ type ResponsesRequest struct {
 	Store              *bool           `json:"store,omitempty"`
 	Background         bool            `json:"background,omitempty"`
 	Metadata           json.RawMessage `json:"metadata,omitempty"`
+	// toolsChanged 仅记录本次隐式续接的匹配结果，前后台生成共用，不进入请求 JSON。
+	toolsChanged bool
 }
 
 // ResponsesHandler 处理 OpenAI Responses API，store 不为 false 的响应写入账本库，background 为 true 时立即返回 queued
@@ -125,7 +127,7 @@ func ResponsesHandler(pool *balancer.AccountPool, store *requestdb.Store) gin.Ha
 		var turns []historyTurn
 		if sessionKey == "" {
 			turns = responsesHistoryTurns(request.Input)
-			sessionKey = continuedHistoryKey(c.Request.Context(), request.Instructions, bridge, turns)
+			sessionKey, request.toolsChanged = continuedHistoryMatch(c.Request.Context(), request.Instructions, bridge, turns)
 		}
 		rebuilt, instructionsChanged := rebuiltResponsesRequest(c.Request.Context(), store, request, conversationID)
 		if rebuilt == nil && request.PreviousResponseID != "" && sessionKey == "" {
@@ -266,7 +268,7 @@ func responsesPrompt(c *gin.Context, request ResponsesRequest, rebuilt *Response
 		request = *rebuilt
 	}
 	return func(client *gemini.Client, continuation bool) (string, []gemini.FileData, error) {
-		return buildResponsesPrompt(c, client, request, continuation, bridge.declared(continuation && isHistoryKey(sessionKey)))
+		return buildResponsesPrompt(c, client, request, continuation, bridge.declared(historyToolsDeclared(continuation, sessionKey, request.toolsChanged)))
 	}
 }
 
