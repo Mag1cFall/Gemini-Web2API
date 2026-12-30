@@ -387,10 +387,11 @@ func startAttempt(ctx context.Context, pool *balancer.AccountPool, gate *outputG
 				}
 			}
 		}
+		// 会话失效必须退出就绪队列。能否重放请求仍由原来的重试策略决定。
 		switch {
 		case attempt.err == nil:
 			pool.ReportSuccess(accountID, model)
-		case attemptCtx.Err() == nil && retryableAccountError(attempt.err) && !isOutputMismatchError(attempt.err):
+		case attemptCtx.Err() == nil && (retryableAccountError(attempt.err) || errors.Is(attempt.err, gemini.ErrSignedOut)) && !isOutputMismatchError(attempt.err):
 			if usageLimitError(attempt.err) {
 				_, _ = client.FetchUsage(attemptCtx)
 			}

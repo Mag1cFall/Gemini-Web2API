@@ -91,15 +91,24 @@ func (c *Client) channelHeaders(bootstrap Bootstrap, modelHeader []byte, request
 
 // sapisidHash 按官网页面以 SAPISID、__Secure-1PAPISID 与 __Secure-3PAPISID 计算 Authorization 值
 func (c *Client) sapisidHash(now time.Time) string {
+	return c.originAuthorization(now, geminiOrigin)
+}
+
+// 两个站点使用各自的 Origin，凭据只取当前客户端的账号快照。
+func (c *Client) originAuthorization(now time.Time, origin string) string {
 	stamp := strconv.FormatInt(now.Unix(), 10)
-	hash := func(name string) string {
-		c.cookieMu.Lock()
-		value := c.cookies[cookieKey(Cookie{Domain: ".google.com", Path: "/", Name: name})].Value
-		c.cookieMu.Unlock()
-		sum := sha1.Sum([]byte(stamp + " " + value + " " + geminiOrigin))
-		return stamp + "_" + hex.EncodeToString(sum[:])
+	c.cookieMu.Lock()
+	defer c.cookieMu.Unlock()
+	var items []string
+	for _, pair := range [][2]string{{"SAPISID", "SAPISIDHASH"}, {"__Secure-1PAPISID", "SAPISID1PHASH"}, {"__Secure-3PAPISID", "SAPISID3PHASH"}} {
+		value := c.cookies[cookieKey(Cookie{Domain: ".google.com", Path: "/", Name: pair[0]})].Value
+		if origin == enterpriseOrigin && value == "" {
+			continue
+		}
+		sum := sha1.Sum([]byte(stamp + " " + value + " " + origin))
+		items = append(items, pair[1]+" "+stamp+"_"+hex.EncodeToString(sum[:]))
 	}
-	return "SAPISIDHASH " + hash("SAPISID") + " SAPISID1PHASH " + hash("__Secure-1PAPISID") + " SAPISID3PHASH " + hash("__Secure-3PAPISID")
+	return strings.Join(items, " ")
 }
 
 // encodeJSPB 把 JSPB 数组按下标 n 对应字段 n+1 编码为 protobuf：null 省略，整数写 varint，字符串写长度字段，整数切片写 packed 字段，其余数组写嵌套消息

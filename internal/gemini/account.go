@@ -21,9 +21,13 @@ type Cookie struct {
 
 // AccountSource 表示账号固定身份和 Cookie 持久化入口
 type AccountSource struct {
-	ID       string
-	Cookies  []Cookie
-	Language string
+	ID string
+	// ExpectedEmail 用于核对企业版跳转后的账号身份。
+	ExpectedEmail string
+	// 独立浏览器类型的账号只保存配置目录和目标站点。
+	BrowserProfile, BrowserTarget string
+	Cookies                       []Cookie
+	Language                      string
 	// AuthUser 是目标账号在多账号 Cookie 中的序号，对应官网地址 /u/N，0 为默认账号
 	AuthUser int
 	// Chrome 是账号绑定的 Chrome 主版本，0 为版本池中最新的版本

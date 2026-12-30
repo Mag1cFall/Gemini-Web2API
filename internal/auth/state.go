@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/Mag1cFall/Gemini-Web2API/internal/browserchat"
 	"github.com/Mag1cFall/Gemini-Web2API/internal/gemini"
 )
 
@@ -46,16 +47,19 @@ type BoundSession struct {
 
 // Metadata 保存账号固定身份
 type Metadata struct {
-	ID             string         `json:"id"`
-	Email          string         `json:"email,omitempty"`
-	Proxy          string         `json:"proxy,omitempty"`
-	Source         ImportSource   `json:"source,omitempty"`
-	Language       string         `json:"language,omitempty"`
-	AuthUser       int            `json:"authUser,omitempty"`
-	OAuth          *OAuthMaterial `json:"oauth,omitempty"`
-	BoundSession   *BoundSession  `json:"boundSession,omitempty"`
-	PairingRenewal string         `json:"pairingRenewal,omitempty"`
-	Disabled       bool           `json:"disabled,omitempty"`
+	// 重新登录时只切换当前账号目录下的随机子目录，不移动正在使用的 Chromium 配置。
+	BrowserProfileID string         `json:"browserProfileId,omitempty"`
+	BrowserTarget    string         `json:"browserTarget,omitempty"`
+	ID               string         `json:"id"`
+	Email            string         `json:"email,omitempty"`
+	Proxy            string         `json:"proxy,omitempty"`
+	Source           ImportSource   `json:"source,omitempty"`
+	Language         string         `json:"language,omitempty"`
+	AuthUser         int            `json:"authUser,omitempty"`
+	OAuth            *OAuthMaterial `json:"oauth,omitempty"`
+	BoundSession     *BoundSession  `json:"boundSession,omitempty"`
+	PairingRenewal   string         `json:"pairingRenewal,omitempty"`
+	Disabled         bool           `json:"disabled,omitempty"`
 }
 
 // StorageState 是兼容 Playwright 的认证状态文件
@@ -143,6 +147,37 @@ func expandPaths(paths []string) ([]string, error) {
 	return result, nil
 }
 
+func browserProfile(path string, m Metadata) string {
+	root := filepath.Dir(path)
+	if m.BrowserProfileID != "" {
+		root = filepath.Join(root, m.BrowserProfileID)
+	}
+	return filepath.Join(root, "profile")
+}
+
+func validateState(path string, state StorageState) error {
+	m := state.Metadata
+	if m.BrowserTarget == "" {
+		if m.BrowserProfileID != "" {
+			return fmt.Errorf("浏览器目录只能用于独立浏览器账号")
+		}
+		if len(state.Cookies) == 0 {
+			return fmt.Errorf("认证状态 %s 没有 Cookie", path)
+		}
+		return nil
+	}
+	if !browserchat.ValidProfileID(m.ID) || m.BrowserProfileID != "" && (!browserchat.ValidProfileID(m.BrowserProfileID) || m.BrowserProfileID == m.ID) {
+		return fmt.Errorf("独立浏览器账号目录标识无效")
+	}
+	if info, err := os.Lstat(filepath.Dir(path)); err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("独立浏览器账号目录无效")
+	}
+	if !browserchat.ValidTarget(m.BrowserTarget) || m.ID != filepath.Base(filepath.Dir(path)) || m.Email == "" || m.Source.Browser != "browser" || m.OAuth != nil || m.BoundSession != nil || m.PairingRenewal != "" || len(state.Cookies) != 0 || !browserchat.ValidProfile(browserProfile(path, m)) {
+		return fmt.Errorf("独立浏览器账号配置无效或缺少配置目录")
+	}
+	return nil
+}
+
 // Load 读取一个认证状态文件
 func Load(path string) (*File, error) {
 	absPath, err := filepath.Abs(strings.TrimSpace(path))
@@ -158,8 +193,8 @@ func Load(path string) (*File, error) {
 	if err := json.Unmarshal(data, &state); err != nil {
 		return nil, fmt.Errorf("解析认证状态 %s: %w", absPath, err)
 	}
-	if len(state.Cookies) == 0 {
-		return nil, fmt.Errorf("认证状态 %s 没有 Cookie", absPath)
+	if err := validateState(absPath, state); err != nil {
+		return nil, err
 	}
 	if state.Origins == nil {
 		state.Origins = []json.RawMessage{}
@@ -195,8 +230,8 @@ func New(path string, state StorageState) (*File, error) {
 	if err != nil {
 		return nil, fmt.Errorf("解析认证状态路径 %q: %w", path, err)
 	}
-	if len(state.Cookies) == 0 {
-		return nil, fmt.Errorf("认证状态没有 Cookie")
+	if err := validateState(absPath, state); err != nil {
+		return nil, err
 	}
 	if strings.TrimSpace(state.Metadata.ID) == "" {
 		return nil, fmt.Errorf("认证状态缺少账号标识")
@@ -221,13 +256,20 @@ func (f *File) Account() LoadedAccount {
 
 	proxyURL := strings.TrimSpace(f.state.Metadata.Proxy)
 	source := gemini.AccountSource{
-		ID:       f.state.Metadata.ID,
-		Cookies:  GeminiCookies(f.state.Cookies),
-		Language: f.state.Metadata.Language,
-		AuthUser: f.state.Metadata.AuthUser,
-		Chrome:   gemini.ChromeVersion(f.state.Metadata.ID),
+		ID:            f.state.Metadata.ID,
+		ExpectedEmail: f.state.Metadata.Email,
+		Cookies:       GeminiCookies(f.state.Cookies),
+		Language:      f.state.Metadata.Language,
+		AuthUser:      f.state.Metadata.AuthUser,
+		Chrome:        gemini.ChromeVersion(f.state.Metadata.ID),
 	}
-	source.Save = f.SaveCookies
+	if f.state.Metadata.BrowserTarget != "" {
+		source.BrowserProfile = browserProfile(f.path, f.state.Metadata)
+		source.BrowserTarget = f.state.Metadata.BrowserTarget
+		source.DisableTelemetry = true
+	} else {
+		source.Save = f.SaveCookies
+	}
 	return LoadedAccount{
 		ID: source.ID, ProxyURL: proxyURL, Source: source,
 		OAuth: f.state.Metadata.OAuth, BoundSession: f.state.Metadata.BoundSession,

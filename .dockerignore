@@ -5,6 +5,9 @@ data
 build
 web/node_modules
 internal/webui/dist
+dist
+**/auth/browser-*/profile
+**/storage-state.json
 *.exe
 *.log
 .env

@@ -101,6 +101,7 @@ func catalogOf(accounts []balancer.CatalogAccount) []CatalogModel {
 		contextWindow := client.ContextWindow()
 		if def, err := client.ResolveModel(gemini.DefaultModelID); err == nil && !config.IsModelHidden(def.ID, def.PredefinedGem) {
 			hasOpenDefault = true
+			defaults.TextOnly = defaults.TextOnly || def.TextOnly
 			if account.Ready {
 				defaults.AccountCount++
 				defaults.Accounts = append(defaults.Accounts, account.ID)
@@ -117,11 +118,14 @@ func catalogOf(accounts []balancer.CatalogAccount) []CatalogModel {
 				defaultVotes[model.ID]++
 			}
 			availability := byID[model.ID]
+			textOnly := availability.TextOnly || model.TextOnly
 			predefined := availability.PredefinedGem || model.PredefinedGem
 			if availability.ID == "" || len(model.ThinkingLevels) > len(availability.ThinkingLevels) {
 				availability.Model = model
 				availability.AliasOf = model.AliasOf
 			}
+			// 同一公开 ID 可能由不同账号处理，公布所有候选均能接受的输入类型。
+			availability.TextOnly = textOnly
 			availability.PredefinedGem = predefined
 			byID[model.ID] = availability
 			group := gemini.ModelGroup(model.ID)
@@ -329,6 +333,9 @@ func openAIModelObject(model CatalogModel) gin.H {
 
 // inputModalities 返回模型接受的输入类型：图片、视频与音乐工具接受文字与参考图，对话模型另接受音频、视频与文件附件
 func inputModalities(model gemini.Model) []string {
+	if model.TextOnly {
+		return []string{"text"}
+	}
 	switch model.Feature {
 	case gemini.FeatureImage, gemini.FeatureVideo, gemini.FeatureMusic:
 		return []string{"text", "image"}

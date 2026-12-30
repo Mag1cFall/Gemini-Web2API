@@ -101,6 +101,9 @@ func (h *handler) accountViewsFrom(pool balancer.PoolStatus) []accountView {
 			views[index].Email = client.Email()
 			views[index].Abuse = client.AbuseStatus()
 		}
+		if h.Accounts != nil && account.Source == "browser" && views[index].Email == "" {
+			views[index].Email = h.Accounts.BrowserEmail(account.AccountID)
+		}
 		if h.Accounts != nil && account.FixedProxy != "" {
 			views[index].FixedProxyID = h.Accounts.PoolProxyID(account.FixedProxy)
 		}

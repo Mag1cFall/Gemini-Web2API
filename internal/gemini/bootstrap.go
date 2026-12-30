@@ -12,6 +12,7 @@ import (
 
 // Bootstrap 表示首页和模型目录共同产生的运行参数
 type Bootstrap struct {
+	enterprise *enterprisePage
 	// SNlM0e 为登录会话的表单令牌，访客会话为空
 	SNlM0e string
 	BL     string

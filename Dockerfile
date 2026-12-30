@@ -32,6 +32,15 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=30s \
 ENTRYPOINT ["sh", "-c", "if [ \"$(id -u)\" = 0 ]; then chown -R gemini:gemini /data && exec setpriv --reuid=gemini --regid=gemini --init-groups \"$@\"; fi; exec \"$@\"", "entrypoint"]
 CMD ["gemini-web2api", "--open-ui=false"]
 
+# 独立浏览器登录用的可选镜像。RFB 只使用容器内的 Unix socket。
+FROM runtime AS browser
+RUN apt-get update && apt-get install -y --no-install-recommends chromium chromium-sandbox tigervnc-standalone-server x11-xkb-utils xkb-data fonts-liberation fonts-noto-cjk \
+    && rm -rf /var/lib/apt/lists/* \
+    && install -d -m 1777 /tmp/.X11-unix
+COPY --from=build /out/gemini-web2api /usr/local/bin/gemini-web2api
+ENV GEMINI_BROWSER_LOGIN_REMOTE=true
+USER 1000:1000
+
 FROM runtime AS release
 ARG TARGETARCH
 COPY release/linux-$TARGETARCH/gemini-web2api /usr/local/bin/gemini-web2api

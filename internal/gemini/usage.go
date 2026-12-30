@@ -155,6 +155,9 @@ func (c *Client) fetchUsage(ctx context.Context, allowRefresh bool) (UsageInfo, 
 	if err != nil {
 		return UsageInfo{}, err
 	}
+	if c.browser != nil || bootstrap.enterprise != nil {
+		return UsageInfo{}, ErrUsageUnavailable
+	}
 	body, err := c.postBatch(ctx, bootstrap, batchRequest{rpcID: usageRPC, payload: "[]", sourcePath: "/usage", language: bootstrap.Language, extension: "[0]"})
 	renew := false
 	switch {

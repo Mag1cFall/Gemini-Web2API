@@ -46,14 +46,15 @@ type Deps struct {
 
 type handler struct {
 	Deps
-	sessions  sessionStore
-	attempts  loginAttempts
-	pairing   pairingTokens
-	snapshots browserSnapshots
-	tasks     accountTasks
-	eventsMu  sync.Mutex
-	snapAt    time.Time
-	snap      eventSnapshot
+	sessions     sessionStore
+	attempts     loginAttempts
+	pairing      pairingTokens
+	loginWindows browserLogins
+	snapshots    browserSnapshots
+	tasks        accountTasks
+	eventsMu     sync.Mutex
+	snapAt       time.Time
+	snap         eventSnapshot
 }
 
 // eventSnapshot 保存单次 SSE 快照刷新中 6 项状态的序列化字节与变更序号，多连接在同一秒内复用
@@ -76,6 +77,7 @@ func Mount(router *gin.Engine, deps Deps) {
 	api.GET("/auth/session", h.session)
 	api.POST("/auth/login", h.login)
 	api.POST("/auth/logout", h.logout)
+	h.mountBrowserLogin(api)
 	api.GET("/status", func(c *gin.Context) { c.JSON(http.StatusOK, h.status()) })
 	api.GET("/events", h.events)
 	api.GET("/accounts", func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"accounts": h.accountViews()}) })

@@ -119,7 +119,7 @@ func (h *handler) ping(ctx context.Context, request *logging.Request, client *ge
 		if report {
 			h.Pool.ReportSuccess(account, model)
 		}
-	case report && ctx.Err() == nil && (!errors.As(err, &protocolErr) || protocolErr.Retryable):
+	case report && ctx.Err() == nil && (!errors.As(err, &protocolErr) || protocolErr.Retryable || errors.Is(err, gemini.ErrSignedOut)):
 		h.Pool.ReportFailure(account, model, err)
 	}
 	return err
