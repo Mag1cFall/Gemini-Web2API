@@ -252,7 +252,7 @@ func startBackgroundResponse(c *gin.Context, pool *balancer.AccountPool, store *
 		if err != nil {
 			return nil, err
 		}
-		rememberHistory(pool, result, request.Instructions, run.bridge, run.turns, nil)
+		rememberHistory(ctx, pool, result, request.Instructions, run.bridge, run.turns, nil)
 		applyRequestFields(response, request)
 		return func() { saveResponse(ctx, store, request, run.id, run.created, response) }, nil
 	}, func(ctx context.Context, background *gin.Context, err error) func() {
@@ -717,6 +717,9 @@ func ResponsesInputTokensHandler(pool *balancer.AccountPool, store *requestdb.St
 		}
 		contextTokens, continuation := 0, false
 		if key := conversationKey(request.PreviousResponseID, conversationID, c.GetHeader("X-Conversation-ID")); key != "" {
+			if request.PreviousResponseID == "" {
+				key, _ = conversations.resolveAlias(key)
+			}
 			if _, _, tokens, ok := conversations.get(key); ok {
 				contextTokens, continuation = tokens, true
 			} else if request.PreviousResponseID != "" {

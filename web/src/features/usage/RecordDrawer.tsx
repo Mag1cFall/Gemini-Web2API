@@ -10,7 +10,7 @@ import {
 } from '@/features/requests/RequestParts'
 import { RequestStateBadge } from '@/features/requests/RequestStateBadge'
 import { useUsageFormat } from '@/features/usage/format'
-import { usageMessages } from '@/features/usage/messages'
+import { continuationModeLabel, usageMessages } from '@/features/usage/messages'
 import { latencyTone } from '@/features/usage/model'
 import type { UsageRecord } from '@/features/usage/types'
 import { serverText, useMessages } from '@/lib/i18n'
@@ -40,6 +40,17 @@ export function RecordDrawer({
     { label: m.duration, value: f.duration(record.duration_ms) },
     { label: m.firstEvent, value: f.duration(record.first_event_ms) },
     { label: m.queue, value: f.duration(record.queue_ms) },
+    {
+      label: m.continuationMode,
+      value: continuationModeLabel(m, record.continuation_mode),
+    },
+    ...(record.rebuild_reason
+      ? [{ label: m.rebuildReason, value: serverText(record.rebuild_reason) }]
+      : []),
+    {
+      label: m.sentPromptBytes,
+      value: record.sent_prompt_bytes === undefined ? '—' : f.integer(record.sent_prompt_bytes),
+    },
     { label: m.toolCalls, value: f.integer(record.tool_calls) },
     { label: m.input, value: f.integer(record.input_tokens) },
     { label: m.reasoning, value: f.integer(record.reasoning_tokens) },

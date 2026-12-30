@@ -153,10 +153,11 @@ func speechWithFailover(c *gin.Context, pool *balancer.AccountPool, modelID stri
 		}
 		c.Set("account_id", accountID)
 		trace.AccountReady(accountID, modelID)
+		started := time.Now()
 		audio, err := client.Speech(ctx, input, "", format)
 		err = cancelledError(ctx, err)
 		if err == nil {
-			pool.ReportSuccess(accountID, modelID)
+			pool.ReportSuccessAt(accountID, modelID, started)
 			release()
 			return audio, nil
 		}

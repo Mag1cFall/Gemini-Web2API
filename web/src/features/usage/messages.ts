@@ -1,8 +1,35 @@
 import { defineMessages } from '@/lib/i18n'
 
+export function continuationModeLabel(m: (typeof usageMessages)['zh-CN'], mode?: string) {
+  switch (mode) {
+    case 'new':
+      return m.continuationNew
+    case 'delta':
+      return m.continuationDelta
+    case 'branch':
+      return m.continuationBranch
+    case 'rebuild':
+      return m.continuationRebuild
+    case '':
+    case undefined:
+      return '—'
+    default:
+      return mode
+  }
+}
+
 // usageMessages 是用量页的文案
 export const usageMessages = defineMessages({
   'zh-CN': {
+    continuationRate: '续接命中率',
+    continuationRateHelp: '在有续接意图的请求中，增量续接或从父轮分支的比例。不含新会话。',
+    continuationMode: '续接方式',
+    rebuildReason: '重建原因',
+    sentPromptBytes: '发送的提示词字节数',
+    continuationNew: '新会话',
+    continuationDelta: '增量续接',
+    continuationBranch: '父轮分支',
+    continuationRebuild: '完整重建',
     title: '用量',
     description: '公开 API 请求的数量、结果、Token、耗时与估算费用，记录保留 90 天',
     loading: '正在加载用量…',
@@ -155,6 +182,15 @@ export const usageMessages = defineMessages({
     emptyFilteredHelp: '调整筛选或时间范围后再试。',
   },
   'zh-TW': {
+    continuationRate: '續接命中率',
+    continuationRateHelp: '在有續接意圖的請求中，增量續接或從父輪分支的比例。不含新工作階段。',
+    continuationMode: '續接方式',
+    rebuildReason: '重建原因',
+    sentPromptBytes: '傳送的提示詞位元組數',
+    continuationNew: '新工作階段',
+    continuationDelta: '增量續接',
+    continuationBranch: '父輪分支',
+    continuationRebuild: '完整重建',
     title: '用量',
     description: '公開 API 請求的數量、結果、Token、耗時與估算費用，紀錄保留 90 天',
     loading: '正在載入用量…',
@@ -307,6 +343,16 @@ export const usageMessages = defineMessages({
     emptyFilteredHelp: '調整篩選或時間範圍後再試。',
   },
   en: {
+    continuationRate: 'Continuation hit rate',
+    continuationRateHelp:
+      'Share of continuation requests that resumed directly or branched from a parent turn. New chats are excluded.',
+    continuationMode: 'Continuation mode',
+    rebuildReason: 'Rebuild reason',
+    sentPromptBytes: 'Sent prompt bytes',
+    continuationNew: 'New chat',
+    continuationDelta: 'Direct continuation',
+    continuationBranch: 'Parent-turn branch',
+    continuationRebuild: 'Full rebuild',
     title: 'Usage',
     description:
       'Public API request counts, outcomes, tokens, latency and estimated cost, kept for 90 days',
@@ -463,6 +509,16 @@ export const usageMessages = defineMessages({
     emptyFilteredHelp: 'Adjust the filters or the time range and try again.',
   },
   ja: {
+    continuationRate: '会話継続のヒット率',
+    continuationRateHelp:
+      '継続リクエストのうち、直接継続または親ターンから分岐した割合。新規チャットは含みません。',
+    continuationMode: '継続方式',
+    rebuildReason: '再構築の理由',
+    sentPromptBytes: '送信プロンプトのバイト数',
+    continuationNew: '新規チャット',
+    continuationDelta: '直接継続',
+    continuationBranch: '親ターンから分岐',
+    continuationRebuild: '完全再構築',
     title: '使用量',
     description:
       '公開 API リクエストの件数・結果・トークン・所要時間・推定費用。記録は 90 日間保持',
@@ -620,6 +676,16 @@ export const usageMessages = defineMessages({
     emptyFilteredHelp: 'フィルターか期間を変えてもう一度お試しください。',
   },
   ko: {
+    continuationRate: '대화 이어가기 적중률',
+    continuationRateHelp:
+      '이어가기 요청 중 바로 이어가거나 이전 턴에서 분기한 비율입니다. 새 대화는 제외합니다.',
+    continuationMode: '이어가기 방식',
+    rebuildReason: '재구성 이유',
+    sentPromptBytes: '전송한 프롬프트 바이트',
+    continuationNew: '새 대화',
+    continuationDelta: '바로 이어가기',
+    continuationBranch: '이전 턴에서 분기',
+    continuationRebuild: '전체 재구성',
     title: '사용량',
     description: '공개 API 요청의 건수, 결과, 토큰, 소요 시간, 예상 비용. 기록은 90일간 보관',
     loading: '사용량을 불러오는 중…',
@@ -774,6 +840,16 @@ export const usageMessages = defineMessages({
     emptyFilteredHelp: '필터나 기간을 조정한 뒤 다시 시도하세요.',
   },
   fr: {
+    continuationRate: 'Taux de reprise',
+    continuationRateHelp:
+      'Part des demandes de reprise poursuivies directement ou depuis un tour parent. Les nouvelles conversations sont exclues.',
+    continuationMode: 'Mode de reprise',
+    rebuildReason: 'Motif de reconstruction',
+    sentPromptBytes: 'Octets de prompt envoyés',
+    continuationNew: 'Nouvelle conversation',
+    continuationDelta: 'Reprise directe',
+    continuationBranch: 'Branche du tour parent',
+    continuationRebuild: 'Reconstruction complète',
     title: 'Utilisation',
     description:
       'Nombre, résultats, jetons, latence et coût estimé des requêtes de l’API publique, conservés 90 jours',
@@ -936,6 +1012,16 @@ export const usageMessages = defineMessages({
     emptyFilteredHelp: 'Modifiez les filtres ou la période, puis réessayez.',
   },
   de: {
+    continuationRate: 'Fortsetzungsquote',
+    continuationRateHelp:
+      'Anteil der Fortsetzungsanfragen, die direkt oder ab einem früheren Gesprächsschritt fortgesetzt wurden. Neue Chats zählen nicht.',
+    continuationMode: 'Fortsetzungsmodus',
+    rebuildReason: 'Grund für den Neuaufbau',
+    sentPromptBytes: 'Gesendete Prompt-Bytes',
+    continuationNew: 'Neuer Chat',
+    continuationDelta: 'Direkte Fortsetzung',
+    continuationBranch: 'Abzweigung vom früheren Schritt',
+    continuationRebuild: 'Vollständiger Neuaufbau',
     title: 'Nutzung',
     description:
       'Anzahl, Ergebnisse, Tokens, Latenz und geschätzte Kosten der Anfragen an die öffentliche API, 90 Tage gespeichert',

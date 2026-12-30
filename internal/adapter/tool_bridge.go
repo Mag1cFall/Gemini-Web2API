@@ -69,8 +69,9 @@ type ToolBridge struct {
 	SearchLocation string
 	// Truncated 表示回答达到输出上限而截断，解析时不要求必需的工具调用，正文不按枚举与 JSON Schema 校验
 	Truncated bool
-	// Corrected 表示上一次回答声称工具不可用而作废，本次生成在提示词末尾附带纠正说明
-	Corrected bool
+	// readRequested 仅为 Claude 的明确执行请求启用；correction 是当前重试的纠正原因。
+	readRequested bool
+	correction    toolCorrectionKind
 }
 
 // declared 返回标记工具定义是否已在会话中发送的副本
@@ -79,23 +80,104 @@ func (b ToolBridge) declared(value bool) ToolBridge {
 	return b
 }
 
-// declaredSummary 在续接轮次列出已声明的工具名与必填参数，避免模型在多轮对话中遗漏必填字段
+var declaredSummaryTypes = map[string]string{
+	"string":  "str",
+	"integer": "int",
+	"number":  "num",
+	"boolean": "bool",
+	"array":   "arr",
+	"object":  "obj",
+}
+
+// declaredSummary 在续接轮次列出已声明工具的紧凑全参签名，不展开 description 或嵌套 schema。
 func (b ToolBridge) declaredSummary() string {
 	summaries := make([]string, 0, len(b.Definitions))
 	for _, definition := range b.Definitions {
 		var schema struct {
+			Properties map[string]struct {
+				Type json.RawMessage   `json:"type"`
+				Enum []json.RawMessage `json:"enum"`
+			} `json:"properties"`
 			Required []string `json:"required"`
 		}
-		if len(definition.Parameters) > 0 {
-			_ = json.Unmarshal(definition.Parameters, &schema)
-		}
-		if len(schema.Required) > 0 {
-			summaries = append(summaries, fmt.Sprintf("%s(%s)", definition.Name, strings.Join(schema.Required, ", ")))
-		} else {
+		if len(definition.Parameters) == 0 || json.Unmarshal(definition.Parameters, &schema) != nil {
 			summaries = append(summaries, definition.Name)
+			continue
 		}
+		formatParam := func(name string, optional bool) string {
+			prop := schema.Properties[name]
+			if optional {
+				name += "?"
+			}
+			hint := declaredSummaryEnum(prop.Enum)
+			if hint == "" {
+				hint = declaredSummaryType(prop.Type)
+			}
+			if hint != "" {
+				return name + ":" + hint
+			}
+			return name
+		}
+		parameters := make([]string, 0, len(schema.Required)+len(schema.Properties))
+		required := make(map[string]struct{}, len(schema.Required))
+		for _, name := range schema.Required {
+			required[name] = struct{}{}
+			parameters = append(parameters, formatParam(name, false))
+		}
+		optionalNames := make([]string, 0, len(schema.Properties))
+		for name := range schema.Properties {
+			if _, exists := required[name]; !exists {
+				optionalNames = append(optionalNames, name)
+			}
+		}
+		slices.Sort(optionalNames)
+		for _, name := range optionalNames {
+			parameters = append(parameters, formatParam(name, true))
+		}
+		if len(parameters) == 0 {
+			summaries = append(summaries, definition.Name)
+			continue
+		}
+		summaries = append(summaries, fmt.Sprintf("%s(%s)", definition.Name, strings.Join(parameters, ", ")))
 	}
 	return strings.Join(summaries, ", ")
+}
+
+func declaredSummaryType(raw json.RawMessage) string {
+	var single string
+	if json.Unmarshal(raw, &single) == nil {
+		return declaredSummaryTypes[single]
+	}
+	var types []string
+	if json.Unmarshal(raw, &types) != nil {
+		return ""
+	}
+	result := make([]string, 0, len(types))
+	for _, typeName := range types {
+		if short := declaredSummaryTypes[typeName]; short != "" && !slices.Contains(result, short) {
+			result = append(result, short)
+		}
+	}
+	return strings.Join(result, "|")
+}
+
+func declaredSummaryEnum(values []json.RawMessage) string {
+	if len(values) == 0 || len(values) > 6 {
+		return ""
+	}
+	result := make([]string, 0, len(values))
+	for _, raw := range values {
+		value := strings.TrimSpace(string(raw))
+		if len(value) == 0 || len(value) > 32 || value[0] == '{' || value[0] == '[' {
+			return ""
+		}
+		result = append(result, value)
+	}
+	joined := strings.Join(result, "|")
+	if len(joined) > 96 {
+		return ""
+	}
+	return joined
 }
 
 // truncated 返回标记回答是否因输出上限截断的副本

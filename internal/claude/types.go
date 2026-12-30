@@ -22,6 +22,9 @@ type ClaudeRequest struct {
 	OutputFormat       *OutputFormat   `json:"output_format,omitempty"`
 	ConversationID     string          `json:"conversation_id,omitempty"`
 	PreviousResponseID string          `json:"previous_response_id,omitempty"`
+	Metadata           struct {
+		UserID string `json:"user_id"`
+	} `json:"metadata,omitempty"`
 	// ContextManagement 为本服务在本地执行的上下文编辑策略
 	ContextManagement *ContextManagement `json:"context_management,omitempty"`
 }

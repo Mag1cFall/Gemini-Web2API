@@ -299,7 +299,7 @@ func (d *FrameDecoder) decodePayload(payload []any, state *ConversationState, em
 		}
 
 		thought, _ := stringAt(candidate, 37, 0, 0)
-		thought = normalizeSnapshot(thought)
+		thought = dedupeThoughtSnapshot(normalizeSnapshot(thought))
 		if event, changed := diffSnapshot(EventThought, candidateIndex, d.thoughts[candidateIndex], thought); changed {
 			d.thoughts[candidateIndex] = thought
 			if err := emit(event); err != nil {
@@ -545,7 +545,7 @@ func trimTranscriptEnd(text string) string {
 func visibleContent(candidate []any, raw string) (string, []codeSnapshot, []Citation) {
 	raw = stripFollowUps(stripProhibitToolCalling(expandImageResults(candidate, renderWidgets(candidate, stripContentCards(candidate, raw)))))
 	tables := citationTables(candidate)
-	prepared := stripOfficialMarkers(markCitations(restoreAutolinks(expandDocuments(candidate, stripChameleon(raw))), tables))
+	prepared := stripOfficialMarkers(markCitations(restoreAutolinks(unwrapSearchLinks(expandDocuments(candidate, stripChameleon(raw)))), tables))
 	text, codes := parseStructuredContent(prepared)
 	text = trimTranscriptEnd(text)
 	for index, code := range codes {
@@ -1219,6 +1219,79 @@ func expandDocuments(candidate []any, raw string) string {
 	})
 }
 
+// searchLinkPattern 匹配官网将未核验链接改写为 Google 搜索的 Markdown 链接目标部分 ](https://www.google.com/search?q=...)
+var searchLinkPattern = regexp.MustCompile(`\]\((https?://(?:www\.)?google\.com/search\?((?:[^()\s]|\([^()\s]*\))+))\)`)
+
+// localFileTargetPattern 匹配不带路径分隔符但形如本地文件名或带行号锚点的目标
+var localFileTargetPattern = regexp.MustCompile(`^[^\s/]+\.[A-Za-z0-9]{1,16}(?:#[^\s]*)?(?::\d+(?:-\d+)?)?$`)
+
+var pendingSearchLinkPrefixes = []string{
+	"](https://www.google.com/search?q=",
+	"](http://www.google.com/search?q=",
+	"](https://google.com/search?q=",
+	"](http://google.com/search?q=",
+}
+
+// unwrapSearchLinks 把围栏代码块以外官网将未核验链接改写的 ](https://www.google.com/search?q=...) 还原为原始链接或本地文件路径
+func unwrapSearchLinks(text string) string {
+	if !strings.Contains(text, "google.com/search?") {
+		return text
+	}
+	return transformRanges(text, markdownRanges(text, false), func(prose string) string {
+		var result strings.Builder
+		cursor := 0
+		for _, match := range searchLinkPattern.FindAllStringSubmatchIndex(prose, -1) {
+			target, ok := unwrapSearchLinkTarget(prose[match[2]:match[3]])
+			if !ok {
+				continue
+			}
+			result.WriteString(prose[cursor:match[0]])
+			result.WriteString("](")
+			result.WriteString(target)
+			result.WriteByte(')')
+			cursor = match[1]
+		}
+		result.WriteString(prose[cursor:])
+		return result.String()
+	})
+}
+
+func unwrapSearchLinkTarget(rawURL string) (string, bool) {
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return "", false
+	}
+	host := strings.ToLower(parsed.Hostname())
+	if host != "www.google.com" && host != "google.com" || parsed.Path != "/search" {
+		return "", false
+	}
+	query := parsed.Query()
+	if len(query) != 1 || !query.Has("q") {
+		return "", false
+	}
+	target := query.Get("q")
+	if target == "" || strings.ContainsAny(target, " \t\r\n") || !looksLikeLinkTarget(target) {
+		return "", false
+	}
+	return target, true
+}
+
+func looksLikeLinkTarget(target string) bool {
+	lower := strings.ToLower(target)
+	for _, prefix := range []string{"https://", "http://", "mailto:", "file://", "vscode://", "vscode-insiders://", "cursor://"} {
+		if strings.HasPrefix(lower, prefix) {
+			return true
+		}
+	}
+	if strings.HasPrefix(target, "/") || strings.HasPrefix(target, "./") || strings.HasPrefix(target, "../") || strings.HasPrefix(target, "#") {
+		return true
+	}
+	if strings.Contains(target, "/") || len(target) >= 3 && target[1] == ':' && (target[2] == '/' || target[2] == '\\') {
+		return true
+	}
+	return localFileTargetPattern.MatchString(target)
+}
+
 // autolinkPattern 匹配 Markdown 链接 [文字](地址)，地址中可以有一层成对的括号
 var autolinkPattern = regexp.MustCompile(`\[([^\[\]\s]+)\]\(((?:[^()\s]|\([^()\s]*\))+)\)`)
 
@@ -1401,6 +1474,9 @@ func stripUnquotedMarkers(line string) string {
 // pendingTailStart 返回代码以外正文末尾尚未写完的 Markdown 链接、官网渲染标记或禁止调用工具块前缀的起点，没有时返回正文长度
 func pendingTailStart(text string) int {
 	pos := pendingLinkStart(text)
+	if searchLink := pendingSearchLinkStart(text); searchLink < pos {
+		pos = searchLink
+	}
 	if marker := pendingMarkerStart(text); marker < pos {
 		pos = marker
 	}
@@ -1408,6 +1484,39 @@ func pendingTailStart(text string) int {
 		pos = prohibit
 	}
 	return pos
+}
+
+// pendingSearchLinkStart 返回围栏代码块以外正文末尾尚未闭合的 ](https://www.google.com/search?q=... 起点，避免流式提前输出未还原的搜索跳转链接
+func pendingSearchLinkStart(text string) int {
+	for _, span := range markdownRanges(text, false) {
+		if span[1] != len(text) {
+			continue
+		}
+		seg := text[span[0]:]
+		lineOffset := strings.LastIndexByte(seg, '\n') + 1
+		line := seg[lineOffset:]
+		pos := len(line)
+		for _, prefix := range pendingSearchLinkPrefixes {
+			if idx := strings.LastIndex(line, prefix); idx >= 0 {
+				rest := line[idx+len(prefix):]
+				if !strings.ContainsAny(rest, ")\t\r\n ") && idx < pos {
+					pos = idx
+				}
+			}
+			for size := min(len(line), len(prefix)-1); size >= 2; size-- {
+				if strings.HasSuffix(line, prefix[:size]) {
+					if idx := len(line) - size; idx < pos {
+						pos = idx
+					}
+					break
+				}
+			}
+		}
+		if pos < len(line) {
+			return span[0] + lineOffset + pos
+		}
+	}
+	return len(text)
 }
 
 // pendingMarkerStart 返回代码与引号以外正文末尾尚未写完的 [cite_start]、[cite: N] 或 <StyleElicitation /> 起点
@@ -1695,4 +1804,49 @@ func normalizeSnapshot(value string) string {
 		return value
 	}
 	return outsideCode(value, snapshotReplacer.Replace)
+}
+
+var thoughtBlankLinePattern = regexp.MustCompile(`\r?\n[ \t]*\r?\n+`)
+
+// dedupeThoughtSnapshot 去掉 Gemini Web -task 思考快照中反复追加的重复段落，保留首次出现顺序
+func dedupeThoughtSnapshot(value string) string {
+	if value == "" {
+		return ""
+	}
+	trailingBlank := thoughtBlankLinePattern.FindStringIndex(value) != nil &&
+		strings.HasSuffix(value, "\n\n") || strings.HasSuffix(value, "\r\n\r\n")
+	rawParts := thoughtBlankLinePattern.Split(value, -1)
+	parts := make([]string, 0, len(rawParts))
+	for _, part := range rawParts {
+		trimmed := strings.TrimSpace(part)
+		if trimmed != "" {
+			parts = append(parts, trimmed)
+		}
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	seen := make(map[string]struct{}, len(parts))
+	kept := make([]string, 0, len(parts))
+	for i, part := range parts {
+		if _, dup := seen[part]; dup {
+			continue
+		}
+		// 末尾尚未以空行结束的段落若仍是已出现段落的前缀，暂不输出，避免上游分片重复时破坏前缀单调性
+		if i == len(parts)-1 && !trailingBlank && hasSeenPrefix(kept, part) {
+			continue
+		}
+		seen[part] = struct{}{}
+		kept = append(kept, part)
+	}
+	return strings.Join(kept, "\n\n")
+}
+
+func hasSeenPrefix(kept []string, candidate string) bool {
+	for _, prev := range kept {
+		if strings.HasPrefix(prev, candidate) {
+			return true
+		}
+	}
+	return false
 }

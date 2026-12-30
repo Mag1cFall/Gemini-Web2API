@@ -34,7 +34,7 @@ CMD ["gemini-web2api", "--open-ui=false"]
 
 FROM runtime AS release
 ARG TARGETARCH
-COPY release/linux-$TARGETARCH/gemini-web2api /usr/local/bin/gemini-web2api
+COPY --chmod=755 release/linux-$TARGETARCH/gemini-web2api /usr/local/bin/gemini-web2api
 
 FROM runtime
 COPY --from=build /out/gemini-web2api /usr/local/bin/gemini-web2api

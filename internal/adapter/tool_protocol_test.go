@@ -7,6 +7,19 @@ import (
 	"testing"
 )
 
+// TestToolBridgeDeclaredSummary 验证续接轮次使用紧凑全参签名：必填参数保持 Schema 顺序，其余参数按名称排序，类型和短 enum 保留，非法 Schema 与无参工具只显示工具名。
+func TestToolBridgeDeclaredSummary(t *testing.T) {
+	bridge := ToolBridge{Definitions: []ToolDefinition{
+		{Name: "Read", Parameters: json.RawMessage(`{"type":"object","properties":{"limit":{"type":"integer"},"mode":{"type":"string","enum":["fast","safe"]},"path":{"type":"string"},"ratio":{"type":["number","null"]},"meta":{"type":"object"}},"required":["path","missing","limit"]}`)},
+		{Name: "ListAgents", Parameters: json.RawMessage(`{"type":"object"}`)},
+		{Name: "Broken", Parameters: json.RawMessage(`{"type":"object"`)},
+	}}
+	want := `Read(path:str, missing, limit:int, meta?:obj, mode?:"fast"|"safe", ratio?:num), ListAgents, Broken`
+	if got := bridge.declaredSummary(); got != want {
+		t.Fatalf("declared summary %q, want %q", got, want)
+	}
+}
+
 // TestToolBridgeParsesCallBlocks 验证调用块的参数取代码块原文：引号、反斜杠与换行不转义，外层代码块更长或过短、上游以反斜杠转义方括号、工具名带空格或下划线前缀、缺少参数结尾、参数不在代码块中与漏写开头围栏时都还原为声明的工具调用
 func TestToolBridgeParsesCallBlocks(t *testing.T) {
 	bridge := ToolBridge{Choice: "auto", Definitions: []ToolDefinition{{Name: "bash", Parameters: json.RawMessage(`{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}`)}}}

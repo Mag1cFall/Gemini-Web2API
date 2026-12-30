@@ -10,7 +10,7 @@ import { Table, Td, Th } from '@/components/ui/table'
 import { Tooltip } from '@/components/ui/tooltip'
 import { RequestStateBadge } from '@/features/requests/RequestStateBadge'
 import { useUsageFormat } from '@/features/usage/format'
-import { usageMessages } from '@/features/usage/messages'
+import { continuationModeLabel, usageMessages } from '@/features/usage/messages'
 import { latencyTone } from '@/features/usage/model'
 import { usePreference } from '@/features/usage/preference'
 import { recordsParams, type RecordsScope, useUsageRecords } from '@/features/usage/queries'
@@ -21,7 +21,15 @@ import { fill, plural, useI18n, useMessages } from '@/lib/i18n'
 
 // Column 是请求记录表可开关的列
 type Column =
-  'model' | 'account' | 'api_key' | 'protocol' | 'tokens' | 'latency' | 'queue' | 'attempts'
+  | 'model'
+  | 'account'
+  | 'api_key'
+  | 'protocol'
+  | 'tokens'
+  | 'latency'
+  | 'queue'
+  | 'continuation'
+  | 'attempts'
 
 // allColumns 是可开关列的显示顺序
 const allColumns: Column[] = [
@@ -32,6 +40,7 @@ const allColumns: Column[] = [
   'tokens',
   'latency',
   'queue',
+  'continuation',
   'attempts',
 ]
 
@@ -134,6 +143,12 @@ const RecordsGrid = memo(function RecordsGrid({
             {f.duration(record.queue_ms)}
           </Td>
         )
+      case 'continuation':
+        return (
+          <Td key={column} className="whitespace-nowrap">
+            {continuationModeLabel(m, record.continuation_mode)}
+          </Td>
+        )
       case 'attempts':
         return (
           <Td
@@ -234,7 +249,7 @@ export function RecordsTable({
   const [pageSize, setPageSize] = usePreference('pageSize', 20, isPageSize)
   const [visible, setVisible] = usePreference<Column[]>(
     'columns',
-    ['model', 'account', 'api_key', 'protocol', 'tokens', 'latency', 'attempts'],
+    ['model', 'account', 'api_key', 'protocol', 'tokens', 'latency', 'continuation', 'attempts'],
     isColumns,
   )
   const key = pagingKey + '\n' + String(pageSize)
@@ -280,6 +295,7 @@ export function RecordsTable({
       tokens: m.tokens,
       latency: m.duration,
       queue: m.queue,
+      continuation: m.continuationMode,
       attempts: m.attempts,
     }),
     [m],

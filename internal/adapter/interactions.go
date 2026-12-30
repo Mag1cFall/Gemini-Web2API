@@ -194,7 +194,7 @@ func InteractionsHandler(pool *balancer.AccountPool, store *requestdb.Store) gin
 		} else {
 			run.system = geminiSystemText(generate.SystemInstruction)
 			run.turns = geminiHistoryTurns(generate.Contents)
-			run.sessionKey = continuedHistoryKey(run.system, bridge, run.turns)
+			run.sessionKey, run.toolsChanged = continuedHistoryMatch(c.Request.Context(), run.system, bridge, run.turns)
 		}
 		switch {
 		case request.Background && !request.Stream:
@@ -242,6 +242,7 @@ type interactionRun struct {
 	includeThoughts  bool
 	cache            *geminiCache
 	sessionKey       string
+	toolsChanged     bool
 	policy           sessionPolicy
 	system           string
 	turns            []historyTurn
@@ -251,9 +252,7 @@ type interactionRun struct {
 func (run interactionRun) execute(c *gin.Context, ctx context.Context, pool *balancer.AccountPool, onEvent func(gemini.Event) error, projection *streamProjection) (gin.H, gin.H, error) {
 	result, accountID, err := runGeneration(
 		ctx, pool, run.sessionKey, run.policy, run.model, run.id, generationMedia{aspectRatio: run.bridge.AspectRatio, thinkingExplicit: run.thinkingExplicit}, run.thinkingLevel, run.bridge,
-		func(client *gemini.Client, continuation bool) (string, []gemini.FileData, error) {
-			return buildGeminiPrompt(c, client, run.generate, continuation, run.bridge.declared(continuation && isHistoryKey(run.sessionKey)))
-		}, onEvent, projection,
+		geminiHistoryPrompt(c, run.generate, run.sessionKey, run.toolsChanged, run.bridge), onEvent, projection,
 	)
 	c.Set("account_id", accountID)
 	if err != nil {
@@ -267,7 +266,7 @@ func (run interactionRun) execute(c *gin.Context, ctx context.Context, pool *bal
 		return nil, nil, err
 	}
 	if run.policy == sessionCreate {
-		rememberHistory(pool, result, run.system, run.bridge, run.turns, projection)
+		rememberHistory(ctx, pool, result, run.system, run.bridge, run.turns, projection)
 	}
 	object := run.object(interactionStatus(response), result.Accumulator.Usage)
 	object["steps"] = insertInteractionMCPSteps(interactionSteps(geminiResponseParts(response), result.Accumulator.Primary().Citations, run.id), result.MCPCalls)

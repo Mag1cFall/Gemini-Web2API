@@ -37,3 +37,4 @@ go.work
 
 # Reference files
 reference*/
+.agent-bridge/

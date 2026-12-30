@@ -136,6 +136,8 @@ func NewRouter(deps Deps) *gin.Engine {
 		case strings.HasPrefix(path, "/api/"):
 			admin.NotFound(c)
 		default:
+			// NoRoute 预设 404；无压缩资源可能直接写正文。先改默认状态，不提前发送响应头。
+			c.Status(http.StatusOK)
 			webuiHandler.ServeHTTP(c.Writer, c.Request)
 		}
 	})
