@@ -97,7 +97,7 @@ func TestFixedConversationAliasAdvancesEachTurn(t *testing.T) {
 }
 
 func TestContinuationRequiresConfirmedParent(t *testing.T) {
-	r := conversationRegistry{states: make(map[string]conversationEntry), active: make(map[string]int), ttl: time.Hour,
+	r := conversationRegistry{states: make(map[string]conversationEntry), sending: make(map[string]int), ttl: time.Hour,
 		temporary: map[string]temporaryChat{"c_A": {}, "c_B": {}}, // keep the unit test entirely in memory
 	}
 	a := gemini.ConversationSnapshot{CID: "c_A", RID: "r_A", RCID: "rc_A"}
@@ -105,38 +105,79 @@ func TestContinuationRequiresConfirmedParent(t *testing.T) {
 	put := func(s gemini.ConversationSnapshot, claim *tipClaim) {
 		r.putClaim(gemini.NewConversationStateFrom(s), "test", 0, claim, s.CID)
 	}
-	begin := func(s gemini.ConversationSnapshot, wantBranch bool) *tipClaim {
+	begin := func(s gemini.ConversationSnapshot, allowBranch, wantBranch bool) (*tipClaim, func()) {
 		t.Helper()
-		branch, claim, err := r.beginContinuation(s)
-		if err != nil || branch != wantBranch {
-			t.Fatalf("begin %s/%s: branch=%t err=%v; want branch=%t", s.CID, s.RID, branch, err, wantBranch)
+		branch, claim, release, err := r.beginContinuation(s, allowBranch)
+		if err != nil || branch != wantBranch || claim == nil || release == nil {
+			t.Fatalf("begin %s/%s: branch=%t claim=%v release=%t err=%v; want branch=%t", s.CID, s.RID, branch, claim, release != nil, err, wantBranch)
 		}
-		return claim
+		return claim, release
+	}
+	reject := func(s gemini.ConversationSnapshot, allowBranch bool, message string) {
+		t.Helper()
+		before, n := r.states[s.CID].pendingTip, r.sending[s.CID]
+		branch, claim, release, err := r.beginContinuation(s, allowBranch)
+		var pe *gemini.ProtocolError
+		if !errors.Is(err, gemini.ErrConversationLost) || !errors.As(err, &pe) || pe.HTTPStatus != 409 || pe.Message != message || branch || claim != nil || release != nil {
+			t.Fatalf("unexpected rejection: branch=%t claim=%v release=%t err=%v", branch, claim, release != nil, err)
+		}
+		if r.states[s.CID].pendingTip != before || r.sending[s.CID] != n {
+			t.Fatal("local rejection changed the pending tip or took a send ticket")
+		}
 	}
 	put(a, nil)
 	put(b, nil)
-	first := begin(a, false)
-	begin(b, false)         // a different session is independent
-	retry := begin(a, true) // no successful answer for first (cancelled)
-	if retry == first {
-		t.Fatal("retry reused a previous send ticket")
+	old := a
+	old.RID, old.RCID = "r_old", "rc_old"
+	const taskError = "Task 不支持从旧回答分支续接，请重建会话"
+	reject(old, false, taskError)
+	defer r.hold(a.CID)()
+	defer r.hold(a.CID)() // a second request still preparing is not an overlapping send
+	first, done := begin(a, false, false)
+	reject(a, false, taskError)
+	if !first.solo || r.states[a.CID].pendingTip != first || r.sending[a.CID] != 1 {
+		t.Fatal("rejected task or concurrent prepare spoiled the admitted solo task")
 	}
+	_, otherDone := begin(b, false, false)
+	otherDone()
+	done()
 	next := a
 	next.RID, next.RCID = "r_next", "rc_next"
+	put(next, first)
+	cancelled, done := begin(next, true, false)
+	done() // no winning result: release the count but do not confirm the parent
+	retry, done := begin(next, true, true)
+	if retry == cancelled || !retry.solo {
+		t.Fatal("retry must own a fresh solo ticket")
+	}
+	done()
 	put(next, retry)
-	linear := begin(next, false) // normal linear fast path is restored
+	linear, doneA := begin(next, true, false)
+	overlap, doneB := begin(next, true, true)
+	if overlap.solo || r.sending[a.CID] != 2 {
+		t.Fatal("two admitted sends did not overlap")
+	}
+	doneA()
+	doneA()
+	if r.sending[a.CID] != 1 {
+		t.Fatal("double release stole another sender's ticket")
+	}
 	lagging := next
 	lagging.RID, lagging.RCID = "r_late", "rc_late"
-	r.active[next.CID] = 2
-	overlap := begin(next, true)
-	delete(r.active, next.CID)
-	put(lagging, linear) // a tardy completion must not erase the newer pending send
-	begin(lagging, true)
-	put(next, overlap) // even a successful overlapping turn is not proof of the final tip
-	begin(next, true)
-	sparse := next
-	sparse.RCID = ""
-	if _, _, err := r.beginContinuation(sparse); !errors.Is(err, gemini.ErrConversationLost) {
-		t.Fatalf("uncertain incomplete parent must not use the CID-only path: %v", err)
+	put(lagging, linear) // older completion must not confirm the tip
+	if r.states[a.CID].pendingTip != uncertainTip {
+		t.Fatal("tardy completion confirmed the tip")
+	}
+	doneB()
+	put(next, overlap)
+	for _, sparse := range []gemini.ConversationSnapshot{
+		{CID: next.CID, RID: next.RID}, {CID: next.CID, RCID: next.RCID},
+	} {
+		reject(sparse, true, "无法确认上一轮回答，请发送完整对话重建会话")
+	}
+	_, done = begin(next, true, true)
+	done()
+	if len(r.sending) != 0 {
+		t.Fatalf("send tickets not cleared: %v", r.sending)
 	}
 }

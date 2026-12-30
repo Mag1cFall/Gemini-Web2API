@@ -707,7 +707,7 @@ func (c *Client) stream(ctx context.Context, request GenerateRequest, emit func(
 		return failed(err)
 	}
 	if request.BeginContinuation != nil && !request.researchConfirm {
-		request.Branch, err = request.BeginContinuation(request.Conversation.Snapshot())
+		request.Branch, err = request.BeginContinuation(request.Conversation.Snapshot(), request.Feature != FeatureTask)
 		if err != nil {
 			go session.terminate()
 			return err

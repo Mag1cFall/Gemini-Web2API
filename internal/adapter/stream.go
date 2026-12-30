@@ -1043,6 +1043,12 @@ func runGenerationWithClient(
 		return nil
 	}
 	var claim *tipClaim
+	var releaseSend func()
+	defer func() {
+		if releaseSend != nil {
+			releaseSend()
+		}
+	}()
 	var createdSessions []gemini.ConversationSnapshot
 	var localReqID string
 	var localToolCalledFn func() bool
@@ -1071,8 +1077,11 @@ func runGenerationWithClient(
 		ImageCount:       media.imageCount,
 		Files:            files,
 		Conversation:     conversation,
-		BeginContinuation: func(parent gemini.ConversationSnapshot) (branch bool, err error) {
-			branch, claim, err = conversations.beginContinuation(parent)
+		BeginContinuation: func(parent gemini.ConversationSnapshot, allowBranch bool) (branch bool, err error) {
+			if releaseSend != nil { // Client 内部重发时，上一轮已退出收发。
+				releaseSend()
+			}
+			branch, claim, releaseSend, err = conversations.beginContinuation(parent, allowBranch)
 			if parent.CID != "" {
 				if err != nil {
 					trace.Progress("DEBUG", accountID, "网页会话父轮未确认，拒绝增量续接")

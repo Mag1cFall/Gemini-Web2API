@@ -27,7 +27,9 @@ type conversationRegistry struct {
 	temporary map[string]temporaryChat
 	// active 记录正在处理中的 CID 引用计数，定时清理跳过进行中的会话
 	active map[string]int
-	mu     sync.Mutex
+	// sending 只计已获准发送的续接，不包含准备阶段和本地拒绝的请求。
+	sending map[string]int
+	mu      sync.Mutex
 }
 
 // temporaryChat 是待删除的网页会话所属账号、模型信息与最近一次生成结束的时间
@@ -60,6 +62,7 @@ var conversations = conversationRegistry{
 	ttl:       30 * time.Minute,
 	temporary: make(map[string]temporaryChat),
 	active:    make(map[string]int),
+	sending:   make(map[string]int),
 }
 
 // continueSession 是设置页的续接官网会话开关，关闭时每个请求新建网页会话
@@ -137,25 +140,37 @@ type tipClaim struct{ solo bool }
 var uncertainTip = &tipClaim{}
 
 // beginContinuation 仅从已确认的网页尾部线性续接。发送后上游可能已前进，即使客户端取消；只有下一次成功登记的回答才能重新确认尾部。
-func (r *conversationRegistry) beginContinuation(parent gemini.ConversationSnapshot) (branch bool, claim *tipClaim, err error) {
-	if parent.CID == "" {
-		return false, nil, nil
+func (r *conversationRegistry) beginContinuation(parent gemini.ConversationSnapshot, allowBranch bool) (branch bool, claim *tipClaim, release func(), err error) {
+	cid := parent.CID
+	if cid == "" {
+		return false, nil, nil, nil
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	tip, known := r.states[parent.CID]
-	solo := r.active[parent.CID] <= 1
+	tip, known := r.states[cid]
+	solo := r.sending[cid] == 0
 	linear := known && tip.pendingTip == nil && time.Now().Before(tip.expiresAt) && solo &&
 		tip.snapshot.RID == parent.RID && tip.snapshot.RCID == parent.RCID
+	if !linear && !allowBranch {
+		return false, nil, nil, &gemini.ProtocolError{HTTPStatus: 409, Message: "Task 不支持从旧回答分支续接，请重建会话", Cause: gemini.ErrConversationLost}
+	}
 	if !linear && (parent.RID == "" || parent.RCID == "") {
-		return false, nil, &gemini.ProtocolError{HTTPStatus: 409, Message: "无法确认上一轮回答，请发送完整对话重建会话", Cause: gemini.ErrConversationLost}
+		return false, nil, nil, &gemini.ProtocolError{HTTPStatus: 409, Message: "无法确认上一轮回答，请发送完整对话重建会话", Cause: gemini.ErrConversationLost}
 	}
 	claim = &tipClaim{solo: solo}
 	if known {
 		tip.pendingTip = claim
-		r.states[parent.CID] = tip
+		r.states[cid] = tip
 	}
-	return !linear, claim, nil
+	r.sending[cid]++
+	return !linear, claim, sync.OnceFunc(func() {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		r.sending[cid]--
+		if r.sending[cid] == 0 {
+			delete(r.sending, cid)
+		}
+	}), nil
 }
 
 // rememberWinner 在请求成功后登记最终被采用的回答。显式线性会话名每轮前移，历史键和前序响应 ID 仍指向原快照。

@@ -5,12 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/Mag1cFall/Gemini-Web2API/internal/balancer"
 	"github.com/Mag1cFall/Gemini-Web2API/internal/gemini"
+	"github.com/Mag1cFall/Gemini-Web2API/internal/requestdb"
 )
 
 func TestAttemptSuccessPreservesCooldownSetAfterStart(t *testing.T) {
@@ -82,6 +84,84 @@ func TestContinuationFailureClassification(t *testing.T) {
 		if regenerate != tc.regenerate || quota != tc.quota || rateLimit != tc.rateLimit {
 			t.Errorf("%#v: regenerate=%t quota=%t rateLimit=%t", tc.err, regenerate, quota, rateLimit)
 		}
+	}
+}
+
+func TestContinuationAdmissionOnRestoreRetryAndCancel(t *testing.T) {
+	const cid, account = "c_admission_tst", "admission-fixture"
+	store, err := requestdb.Open(filepath.Join(t.TempDir(), "sessions.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	prev := continueSession.Swap(true)
+	conversations.mu.Lock()
+	oldStore := conversations.store
+	conversations.mu.Unlock()
+	t.Cleanup(func() {
+		conversations.delete(cid)
+		conversations.mu.Lock()
+		conversations.store = oldStore
+		conversations.mu.Unlock()
+		continueSession.Store(prev)
+		if err := store.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	store.SaveSessions([]requestdb.StoredSession{{Key: cid, CID: cid, RID: "r_parent", RCID: "rc_parent", Account: account, ExpiresAt: time.Now().Add(time.Hour)}})
+	srv, polls := newLocalTestUpstream(t, func(attempt int, w http.ResponseWriter, _ *http.Request) {
+		if attempt == 1 {
+			w.WriteHeader(http.StatusUnauthorized) // enter the client's internal restream path
+			return
+		}
+		body := strings.ReplaceAll(localTestStreamBody("", "OK", "cf41b0e0dd7d53e5", "4 Hydrogen"), "c_localmcp_test", cid)
+		if attempt == 3 {
+			body = strings.ReplaceAll(body, "r_localmcp_test", "r_cancelled_tst")
+		}
+		_, _ = w.Write([]byte(body))
+	})
+	client := newInitializedLocalClient(t, account, srv, true)
+	client.SetRefresh(func(context.Context) ([]gemini.Cookie, error) {
+		return []gemini.Cookie{{Name: "__Secure-1PSID", Value: "fixture", Domain: ".google.com", Path: "/", Secure: true}}, nil
+	})
+	pool := balancer.NewAccountPool(time.Minute, time.Hour)
+	pool.Add(client, account)
+	configureSessionStore(pool, store)
+	run := func(ctx context.Context, model string, emit func(gemini.Event) error) (generationResult, error) {
+		return runGenerationWithClient(ctx, pool, client, account, cid, false, model, "", generationMedia{}, 0, ToolBridge{},
+			func(*gemini.Client, bool) (string, []gemini.FileData, error) { return "next", nil, nil }, nil, emit)
+	}
+	tip := func() *tipClaim {
+		t.Helper()
+		conversations.mu.Lock()
+		defer conversations.mu.Unlock()
+		if n, ok := conversations.sending[cid]; ok {
+			t.Fatalf("request left a send count: %d", n)
+		}
+		return conversations.states[cid].pendingTip
+	}
+	if _, err := run(t.Context(), "gemini-4-hydrogen-task-local", nil); !errors.Is(err, gemini.ErrConversationLost) || polls.Load() != 0 || tip() != uncertainTip {
+		t.Fatalf("Task after restore: polls=%d err=%v", polls.Load(), err)
+	}
+	const model = "gemini-4-hydrogen"
+	result, err := run(t.Context(), model, nil)
+	if err != nil || polls.Load() != 2 || result.claim == nil || !result.claim.solo || tip() != result.claim {
+		t.Fatalf("internal retry: polls=%d claim=%v err=%v", polls.Load(), result.claim, err)
+	}
+	conversations.rememberWinner(pool, result, account, "")
+	if tip() != nil {
+		t.Fatal("successful solo retry did not confirm the new tip")
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	_, err = run(ctx, model, func(event gemini.Event) error {
+		if event.Kind == gemini.EventText {
+			cancel()
+			return ctx.Err()
+		}
+		return nil
+	})
+	if !errors.Is(err, context.Canceled) || polls.Load() != 3 || tip() == nil {
+		t.Fatalf("cancel after upstream text: polls=%d err=%v", polls.Load(), err)
 	}
 }
 

@@ -79,7 +79,19 @@ func TestStreamBranchAndAbort(t *testing.T) {
 		wantStops int
 	}{
 		{name: "task branch", req: GenerateRequest{Feature: FeatureTask, Branch: true}, wantErr: ErrConversationLost},
-		{name: "late task branch", req: GenerateRequest{Feature: FeatureTask, BeginContinuation: func(ConversationSnapshot) (bool, error) { return true, nil }}, wantErr: ErrConversationLost},
+		{name: "late task branch", req: GenerateRequest{Feature: FeatureTask, BeginContinuation: func(ConversationSnapshot, bool) (bool, error) { return true, nil }}, wantErr: ErrConversationLost},
+		{name: "task admission", req: GenerateRequest{Feature: FeatureTask, BeginContinuation: func(_ ConversationSnapshot, allowBranch bool) (bool, error) {
+			if allowBranch {
+				return false, errors.New("task admission allowed branching")
+			}
+			return false, conversationLostError("Task 不支持从旧回答分支续接，请重建会话")
+		}}, wantErr: ErrConversationLost},
+		{name: "regular admission", req: GenerateRequest{BeginContinuation: func(_ ConversationSnapshot, allowBranch bool) (bool, error) {
+			if !allowBranch {
+				return false, errors.New("regular admission prohibited branching")
+			}
+			return true, nil
+		}}},
 		{name: "regular branch", req: GenerateRequest{Branch: true}},
 		{name: "new turn mismatch", mismatch: true, wantErr: ErrModelMismatch, wantStops: 1},
 		{name: "prior turn mismatch", req: GenerateRequest{Conversation: NewConversationStateFrom(ConversationSnapshot{CID: "c_test", RID: "r_test"})}, mismatch: true, wantErr: ErrModelMismatch},
