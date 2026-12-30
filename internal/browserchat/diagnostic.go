@@ -13,6 +13,10 @@ type pageWaitError struct{ reason string }
 func (e *pageWaitError) Error() string { return e.reason }
 func (e *pageWaitError) Unwrap() error { return context.DeadlineExceeded }
 
+// ErrComposerFill identifies resource and editing failures before submission.
+// A different account would render the same prompt in the same worker.
+var ErrComposerFill = errors.New("Gemini composer fill failed")
+
 type actionFailure struct {
 	op  string
 	err error
@@ -20,6 +24,18 @@ type actionFailure struct {
 
 func (e *actionFailure) Error() string { return fmt.Sprintf("Gemini %s: %s", e.op, e.err) }
 func (e *actionFailure) Unwrap() error { return e.err }
+func (e *actionFailure) Is(target error) bool {
+	if target != ErrComposerFill || e.op != "fill" {
+		return false
+	}
+	_, cause := actionDiagnostic(e)
+	switch cause {
+	case "timeout", "Chromium connection closed", "Chromium connection interrupted", "cannot fill Gemini composer", "Gemini page script error":
+		return true
+	}
+	return false
+}
+
 func actionDiagnostic(err error) (string, string) {
 	var action *actionFailure
 	op := "navigation"

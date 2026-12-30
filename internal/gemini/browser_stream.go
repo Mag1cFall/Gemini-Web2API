@@ -3,6 +3,7 @@ package gemini
 import (
 	"context"
 	"os"
+	"regexp"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -72,6 +73,31 @@ func shortBrowserPrefix(previous, suffix string) bool {
 	}
 	r, _ := utf8.DecodeRuneInString(suffix)
 	return strings.ContainsRune(" ，。！？：；,!?;:\n", r)
+}
+
+// 企业版渲染代码块后，innerText 会把语言和两个图标名拼到参数前面。
+// 仅移除调用参数开头完整匹配的控件，保留普通正文、代码示例和围栏内的原始值。
+var browserArgHeader = regexp.MustCompile(`(\[Arg:[^\]\r\n]+\][ \t\n]*)(?:纯文本|純文字|Plain text|Plaintext)\nnotes\ncontent_copy\n`)
+
+func browserToolSnapshot(text string) string {
+	if !strings.Contains(text, "\nnotes\ncontent_copy\n") || !strings.Contains(text, "[Call:") {
+		return text
+	}
+	var b strings.Builder
+	last := 0
+	for _, m := range browserArgHeader.FindAllStringSubmatchIndex(text, -1) {
+		prefix := text[:m[0]]
+		if strings.LastIndex(prefix, "[Call:") <= strings.LastIndex(prefix, "[/Call]") || InFencedCode(text, m[0]) {
+			continue
+		}
+		b.WriteString(text[last:m[3]])
+		last = m[1]
+	}
+	if last == 0 {
+		return text
+	}
+	b.WriteString(text[last:])
+	return b.String()
 }
 
 type browserChatFunc func(context.Context, func(string) error) error

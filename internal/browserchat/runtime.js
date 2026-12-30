@@ -66,13 +66,68 @@
   }
   // A stale button caption must not override a conflicting accessible label.
   if (a.enterprise && (!enabled(picker) || label(picker).split(/[:：]/).at(-1).trim() !== a.name)) return pending('Gemini model selection not confirmed')
-  const value = () => (box.value ?? box.innerText ?? '').replace(/\r\n?/g,'\n').replace(/^[\u200b\ufeff]+|[\u200b\ufeff]+$/g,'').trim()
+  // Chromium represents an empty row as <div><br></div>. innerText counts
+  // both the block boundary and its placeholder, adding a spurious newline.
+  const editorText = root => {
+    if (root.childNodes.length === 1 && root.firstChild.nodeName === 'BR') return ''
+    let text = '', previousBlock = false
+    for (const child of root.childNodes) {
+      const block = child.nodeName === 'DIV' || child.nodeName === 'P'
+      if (child.previousSibling && (block || previousBlock)) text += '\n'
+      if (child.nodeType === Node.TEXT_NODE) text += child.data
+      else if (child.nodeName === 'BR') text += '\n'
+      else if (child.nodeType === Node.ELEMENT_NODE) text += editorText(child)
+      previousBlock = block
+    }
+    return text
+  }
+  const clean = text => text.replace(/\r\n?/g,'\n').replace(/^[\u200b\ufeff]+|[\u200b\ufeff]+$/g,'').trim()
+  const value = () => clean(box.value ?? editorText(box))
+  const matchesPrompt = () => {
+    const actual = value(), expected = a.prompt.trim()
+    if (actual === expected) return true
+    // Rich text insertion may use NBSP to display consecutive spaces. Keep
+    // every indentation column, tab and line break in the comparison.
+    return box.isContentEditable && actual.length === expected.length &&
+      actual.replace(/\u00a0/g, (ch, i) => expected[i] === ' ' ? ' ' : ch) === expected
+  }
   if (a.op==='fill') {
     if (value()) return {error:'Gemini composer already contains a draft'}
     box.focus({preventScroll:true})
     if (document.activeElement!==box) return wait
+    // Chromium's insertText runs a separate edit (including the page's input
+    // handlers) for each line. Large agent prompts can exhaust the renderer.
+    if (a.prompt.length >= 8192 || a.prompt.split('\n', 65).length > 64) {
+      const event = {bubbles:true, inputType:'insertText', data:a.prompt}
+      if (box.dispatchEvent(new InputEvent('beforeinput',{...event,cancelable:true}))) {
+        if (box instanceof HTMLTextAreaElement) {
+          Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set.call(box,a.prompt)
+        } else {
+          // Keep the editor's empty paragraph, if any. A single plain text
+          // node preserves source code literally, including HTML and tabs.
+          const root = box.childNodes.length === 1 && box.firstChild.nodeName === 'P' ? box.firstChild : box
+          const text = document.createTextNode(a.prompt)
+          root.style.whiteSpace = 'pre-wrap'
+          root.replaceChildren(text)
+          document.getSelection()?.collapse(text,text.length)
+        }
+        box.dispatchEvent(new InputEvent('input',event))
+      }
+      // A controlled input may handle beforeinput itself. The send action
+      // rechecks the final value in either case. Never insert a second copy.
+      return {}
+    }
     // A managed textarea may cancel execCommand. Never insert a second copy.
-    const inserted = document.execCommand('insertText',false,a.prompt)
+    // 普通折叠空白的编辑器会把 Tab 写成空格。只在插入时保留原始空白。
+    const preserve = box.isContentEditable && /[\t]| {2}/.test(a.prompt)
+    const previous = box.style.whiteSpace
+    let inserted
+    try {
+      if (preserve) box.style.whiteSpace = 'pre-wrap'
+      inserted = document.execCommand('insertText',false,a.prompt)
+    } finally {
+      if (preserve) box.style.whiteSpace = previous
+    }
     if (!inserted && !value() && box instanceof HTMLTextAreaElement) {
       Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set.call(box,a.prompt)
       box.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'insertText',data:a.prompt}))
@@ -80,7 +135,7 @@
     return {}
   }
   if (a.op==='send') {
-    if (value()!==a.prompt.trim()) return {error:'Gemini composer text mismatch'}
+    if (!matchesPrompt()) return {error:'Gemini composer text mismatch'}
     const send = buttons.filter(e => enabled(e) && !e.closest('[role=dialog], model-response, app-chat-turns-agent') && /^(submit( prompt| message| question)?|send( message| prompt| query)?|发送(消息|提示|提示词)?|提交(提示|问题)?|傳送(訊息)?)$/i.test(label(e)))
     if (send.length!==1) return pending('Gemini send button not ready')
     const before = turns().length

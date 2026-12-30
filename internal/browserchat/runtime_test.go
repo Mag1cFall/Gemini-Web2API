@@ -41,6 +41,131 @@ const runtimeHTML = `<!doctype html><meta charset=utf-8>
  setTimeout(()=>{node.querySelector('.msg-text').innerText+=' part';button.setAttribute('aria-label','Send')},2300)
 }</script>`
 
+// TestComposerMultiline checks the renderer before clicking send, including
+// empty paragraphs, pasted indentation and a controlled editor changing text.
+func TestComposerMultiline(t *testing.T) {
+	exe := testChromium(t)
+	const question = "You are a helpful AI assistant.\n\n# Rules\n\n  - one  two\n    - nested\n\n\n\treturn '你好🦊'\n\n<|im_start|>user\nhi\n<|im_end|>\n<|im_start|>assistant\n"
+	const original = `<div contenteditable=true id=editor style="height:80px"></div>`
+	const div = `<div contenteditable=true id=editor style="height:80px;white-space:pre-wrap"></div>`
+	for _, tc := range []struct{ name, editor, alter string }{
+		{"rich", original, ""}, {"prewrap", div, ""}, {"paragraph", `<div contenteditable=true id=editor><p><br></p></div>`, ""}, {"textarea", `<textarea id=editor></textarea>`, ""},
+		{"lost text", div, `editor.firstChild.deleteData(0, 1)`}, {"extra text", div, `editor.append('x')`}, {"lost blank line", div, `editor.querySelector('div:has(br)').remove()`}, {"lost indentation", div, `editor.querySelectorAll('div')[2].textContent=' - one  two'`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			html := strings.Replace(runtimeHTML, original, tc.editor, 1) + `<script>let sends=0;reply=()=>{sends++}</script>`
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, html) }))
+			defer server.Close()
+			ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+			defer cancel()
+			r := Runtime{Executable: exe, Target: Enterprise, Profile: t.TempDir(), Proxy: "http://127.0.0.1:1"}
+			err := r.withPage(ctx, server.URL, func(p *runtimePage) error {
+				a := runtimeAction{"enterprise": true, "email": "bot@example.test", "model": "gemini-pro", "name": "Pro", "prompt": question}
+				for _, op := range []string{"open", "choose", "fill"} {
+					if _, err := p.action(ctx, a, op); err != nil {
+						return err
+					}
+				}
+				if tc.alter != "" {
+					if err := p.call(ctx, "Runtime.evaluate", map[string]any{"expression": tc.alter}, nil); err != nil {
+						return err
+					}
+				}
+				_, err := p.action(ctx, a, "send")
+				want := 1
+				if tc.alter != "" {
+					want = 0
+					if !errors.Is(err, ErrComposerMismatch) {
+						t.Errorf("modified prompt: %v", err)
+					}
+				} else if err != nil {
+					return err
+				}
+				var count struct{ Result struct{ Value int } }
+				if err := p.call(ctx, "Runtime.evaluate", map[string]any{"expression": "sends", "returnByValue": true}, &count); err != nil {
+					return err
+				}
+				if count.Result.Value != want {
+					t.Errorf("clicked %d times, want %d", count.Result.Value, want)
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestAgentComposer(t *testing.T) {
+	exe := testChromium(t)
+	prompt := "Agent context\n" + strings.Repeat("  - 例子\n\treturn 'a  b'\n\n", 4096) + "<script>invalid()</script> 🦊"
+	const original = `<div contenteditable=true id=editor style="height:80px"></div>`
+	for _, tc := range []struct{ name, editor, before string }{
+		{"rich", original, ""},
+		{"paragraph", `<div contenteditable=true id=editor><p><br></p></div>`, ""},
+		{"textarea", `<textarea id=editor></textarea>`, ""},
+		{"intercepted", original, `editor.onbeforeinput=e=>{e.preventDefault();editor.textContent=e.data.slice(0,-1)}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			html := strings.Replace(runtimeHTML, original, tc.editor, 1) + `<script>
+			let clicks=0, events=0, exact=false;reply=()=>clicks++
+			editor.oninput=e=>{events++;exact=(editor.value??editor.innerText)===e.data}
+			` + tc.before + `</script>`
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, html) }))
+			defer server.Close()
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancel()
+			r := Runtime{Executable: exe, Target: Enterprise, Profile: t.TempDir(), Proxy: "http://127.0.0.1:1"}
+			err := r.withPage(ctx, server.URL, func(p *runtimePage) error {
+				a := runtimeAction{"enterprise": true, "email": "bot@example.test", "model": "gemini-pro", "name": "Pro", "prompt": prompt}
+				for _, op := range []string{"open", "choose", "fill"} {
+					if _, err := p.action(ctx, a, op); err != nil {
+						return err
+					}
+				}
+				_, err := p.action(ctx, a, "send")
+				check := "clicks===1 && events===1 && exact && !editor.querySelector('script')"
+				if tc.before != "" {
+					check = "clicks===0 && events===0"
+					if !errors.Is(err, ErrComposerMismatch) {
+						t.Errorf("intercepted fill: %v", err)
+					}
+				} else if err != nil {
+					return err
+				}
+				var state struct{ Result struct{ Value bool } }
+				if err := p.call(ctx, "Runtime.evaluate", map[string]any{"expression": check, "returnByValue": true}, &state); err != nil {
+					return err
+				}
+				if !state.Result.Value {
+					t.Errorf("editor failed %s", check)
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestComposerFillFailure(t *testing.T) {
+	for _, tc := range []struct {
+		op   string
+		err  error
+		want bool
+	}{
+		{"fill", context.DeadlineExceeded, true}, {"fill", errors.New("Chromium connection closed"), true},
+		{"fill", errSignInLink, false}, {"fill", context.Canceled, false}, {"send", context.DeadlineExceeded, false},
+		{"fill", &pageWaitError{reason: "Gemini model selection not confirmed"}, false},
+	} {
+		if errors.Is(&actionFailure{tc.op, tc.err}, ErrComposerFill) != tc.want {
+			t.Errorf("unexpected classification for %s %v", tc.op, tc.err)
+		}
+	}
+}
+
 func TestRuntimeOrigin(t *testing.T) {
 	p := runtimePage{origin: "https://gemini.google.com"}
 	if !errors.Is(p.validateURL("https://accounts.google.com/ServiceLogin"), ErrLoginRequired) {

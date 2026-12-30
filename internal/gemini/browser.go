@@ -27,6 +27,13 @@ func openBrowserSession(src AccountSource, proxy string) (browserSession, error)
 }
 
 func browserError(err error) error {
+	if errors.Is(err, browserchat.ErrComposerFill) {
+		return &ProtocolError{HTTPStatus: 502, Code: 502, Cause: browserchat.ErrComposerFill, Message: "浏览器填入内容失败，请求尚未发送（Gemini composer fill failed）"}
+	}
+	if errors.Is(err, browserchat.ErrComposerMismatch) {
+		// 输入尚未提交，切换相同浏览器的其他账号会重复触发同一错误。
+		return &ProtocolError{HTTPStatus: 502, Code: 502, Cause: browserchat.ErrComposerMismatch, Message: "浏览器输入框内容与请求不一致，已停止发送（Gemini composer text mismatch）"}
+	}
 	if errors.Is(err, browserchat.ErrLoginRequired) {
 		return &ProtocolError{HTTPStatus: 401, Code: 401, Message: "浏览器登录已失效，请重新执行浏览器登录", Cause: ErrSignedOut}
 	}
@@ -92,11 +99,16 @@ func (c *Client) streamBrowser(ctx context.Context, model Model, req GenerateReq
 		event.Phase = PhaseGenerating
 		return guard.Emit(event)
 	}
+	enterprise := c.Tier() == "enterprise"
 	chat := func(ctx context.Context, update func(string) error) error {
+		if enterprise && req.ClientTools {
+			publishSnapshot := update
+			update = func(text string) error { return publishSnapshot(browserToolSnapshot(text)) }
+		}
 		return c.browser.Chat(ctx, c.expectedEmail, model.ID, req.Prompt, update)
 	}
 	var err error
-	if c.Tier() == "enterprise" {
+	if enterprise {
 		err = stableBrowserChat(ctx, chat, publish)
 	} else {
 		err = chat(ctx, publish)

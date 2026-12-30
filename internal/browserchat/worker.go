@@ -29,15 +29,17 @@ type workerRequest struct {
 	AuthUser                         int
 }
 type workerReply struct {
-	Identity *Identity `json:",omitempty"`
-	Snapshot string    `json:",omitempty"`
-	Window   bool      `json:",omitempty"`
-	Done     bool      `json:",omitempty"`
-	Login    bool      `json:",omitempty"`
-	Multiple bool      `json:",omitempty"`
-	Pending  bool      `json:",omitempty"`
-	Mismatch bool      `json:",omitempty"`
-	Error    string    `json:",omitempty"`
+	Identity         *Identity `json:",omitempty"`
+	Snapshot         string    `json:",omitempty"`
+	Window           bool      `json:",omitempty"`
+	Done             bool      `json:",omitempty"`
+	Login            bool      `json:",omitempty"`
+	Multiple         bool      `json:",omitempty"`
+	Pending          bool      `json:",omitempty"`
+	Mismatch         bool      `json:",omitempty"`
+	ComposerMismatch bool      `json:",omitempty"`
+	FillFailed       bool      `json:",omitempty"`
+	Error            string    `json:",omitempty"`
 }
 
 func workerSocket() string            { return os.Getenv(workerEnv) }
@@ -67,6 +69,12 @@ func workerCall(ctx context.Context, req workerRequest, handle func(workerReply)
 				return ctx.Err()
 			}
 			return errors.New("独立浏览器服务连接中断")
+		}
+		if reply.FillFailed {
+			return ErrComposerFill
+		}
+		if reply.ComposerMismatch {
+			return ErrComposerMismatch
 		}
 		if reply.Mismatch {
 			return ErrBrowserMismatch
@@ -231,6 +239,9 @@ func (s *workerSessions) serveBrowser(parent context.Context, c net.Conn, root, 
 			}
 		}
 		result.Login = true
+	} else if errors.Is(err, ErrComposerMismatch) {
+		result.ComposerMismatch = true
+		result.Error = "独立浏览器操作失败（send）：" + ErrComposerMismatch.Error()
 	} else if errors.Is(err, ErrBrowserMismatch) {
 		result.Mismatch = true
 	} else if errors.Is(err, ErrMultiplePages) {
@@ -246,6 +257,7 @@ func (s *workerSessions) serveBrowser(parent context.Context, c net.Conn, root, 
 		if req.Op == "chat" || req.Op == "inspect" {
 			log.Printf("browser %s: stage=%s reason=%s", req.Op, op, cause)
 		}
+		result.FillFailed = errors.Is(err, ErrComposerFill)
 		result.Error = "独立浏览器操作失败（" + op + "）：" + cause
 	}
 	_ = send(result)

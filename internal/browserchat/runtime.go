@@ -11,6 +11,9 @@ import (
 )
 
 var ErrLoginRequired = errors.New("Gemini login required")
+
+// ErrComposerMismatch 表示浏览器在点击发送前发现输入内容有变。
+var ErrComposerMismatch = errors.New("Gemini composer text mismatch")
 var errSignInLink = fmt.Errorf("Gemini sign-in link: %w", ErrLoginRequired)
 
 type Model struct{ ID, Name string }
@@ -217,6 +220,9 @@ func (p *runtimePage) performAction(ctx context.Context, a runtimeAction, op str
 				result.Wait = true
 			}
 			if result.Error != "" {
+				if op == "send" && result.Error == ErrComposerMismatch.Error() {
+					return runtimeResult{}, ErrComposerMismatch
+				}
 				if op == "choose" && result.Error == "requested Gemini model unavailable" && time.Since(started) < 4*time.Second {
 					result.Wait = true
 				} else {

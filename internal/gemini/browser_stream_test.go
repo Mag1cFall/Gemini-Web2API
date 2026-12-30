@@ -12,6 +12,27 @@ import (
 	"github.com/Mag1cFall/Gemini-Web2API/internal/browserchat"
 )
 
+func TestBrowserToolSnapshot(t *testing.T) {
+	const header = "纯文本\nnotes\ncontent_copy\n"
+	const start = "[Call:lookup]\n[Arg:name]\n"
+	const end = "\n[/Arg]\n[/Call]"
+	const pair = start + header + "sample\n[/Arg]\n[Arg:region]\n\nPlain text\nnotes\ncontent_copy\nnorth" + end
+	want := start + "sample\n[/Arg]\n[Arg:region]\n\nnorth" + end
+	if got := browserToolSnapshot(pair); got != want {
+		t.Fatalf("two arguments: %q", got)
+	}
+	for _, text := range []string{
+		header + "正文", "[Arg:name]\n" + header + "sample", start + "sample" + end,
+		start + "```\n" + header + "sample\n```" + end, "```text\n" + pair + "\n```",
+		start + "sample\n" + header + "literal" + end, start + "纯文本\nnotes\ncontent_", start + "纯文本\nnotes\ncopy\nvalue" + end,
+		start + "ok" + end + "\n[Arg:name]\n" + header + "sample",
+	} {
+		if got := browserToolSnapshot(text); got != text {
+			t.Fatalf("altered literal %q", text)
+		}
+	}
+}
+
 func TestBrowserStability(t *testing.T) {
 	for _, x := range []struct {
 		value string
