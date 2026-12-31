@@ -141,6 +141,10 @@ func ResponsesHandler(pool *balancer.AccountPool, store *requestdb.Store) gin.Ha
 		}
 		responseID := fmt.Sprintf("resp_%d", time.Now().UnixNano())
 		created := time.Now().Unix()
+		if hasTrailingCompactionTrigger(request.Input) {
+			handleResponsesCompactionTrigger(c, pool, store, request, responseID, created)
+			return
+		}
 		media := generationMedia{requireImage: bridge.RequireImageGeneration, aspectRatio: bridge.AspectRatio, thinkingExplicit: thinkingExplicit}
 		if request.Background && !request.Stream {
 			startBackgroundResponse(c, pool, store, request, responsesRun{
