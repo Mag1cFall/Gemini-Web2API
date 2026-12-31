@@ -720,10 +720,16 @@ func (c *Client) stream(ctx context.Context, request GenerateRequest, emit func(
 		if taskTermsDone != nil {
 			defer close(taskTermsDone)
 		}
+		// 对齐官网 WebChannel 顺序：先发 ofs=0（会话配置），待服务端 200 ACK 后再发 ofs=1（用户输入），
+		// 避免单次 count=2 合并包在后端初始化竞争时偶发丢失 req1 导致流卡在心跳无回答。
 		err := session.send(streamCtx,
 			[]any{[]any{[]any{1, model.Hash, bootstrap.Language, streamRequestID}, 0, nil, nil, nil, nil, nil, []any{nil, nil, nil, nil, []any{inner, nil, nil, 1}}}},
-			[]any{nil, []any{1, nil, nil, nil, nil, nil, nil, nil, []any{inputPrompt}}},
 		)
+		if err == nil {
+			err = session.send(streamCtx,
+				[]any{nil, []any{1, nil, nil, nil, nil, nil, nil, nil, []any{inputPrompt}}},
+			)
+		}
 		if err == nil {
 			c.emitTurnSendTelemetry(bootstrap, model, sendAt)
 		}
@@ -831,16 +837,25 @@ func (c *Client) stream(ctx context.Context, request GenerateRequest, emit func(
 		go c.cancelGeneration(session, bootstrap, snapshot.CID, snapshot.RID, decoder.metadata.ControlToken, model, request.ThinkingLevel)
 		return ctx.Err()
 	}
-	go session.close()
 	if request.researchPlan != nil {
 		*request.researchPlan = decoder.researchConfirm
 	}
-	if err == nil && decoder.background && !request.researchConfirm {
-		err = c.awaitTurn(ctx, decodeState, nil, model, request.ThinkingLevel, pollProgress, request.researchPlan, guard.Emit)
-	}
+	longBackground := model.Feature == FeatureVideo || model.Feature == FeatureDeepResearch || model.Feature == FeatureTask || request.researchPlan != nil
+	willRecoverInterrupted := false
 	if snapshot := decodeState.Snapshot(); streamInterrupted(err) && !temporaryChat && !c.guest && !request.researchConfirm && snapshot.CID != "" && snapshot.RID != next.RID {
+		willRecoverInterrupted = true
+	}
+	// 流中断且准备进入 hNvQHb 恢复时，严禁提前发送 session.close()（channelEndMessage + terminate），防止误杀仍在后台生成的轮次
+	if !willRecoverInterrupted {
+		go session.close()
+	}
+	if err == nil && decoder.background && !request.researchConfirm {
+		err = c.awaitTurn(ctx, decodeState, nil, model, request.ThinkingLevel, longBackground, pollProgress, request.researchPlan, guard.Emit)
+	}
+	if willRecoverInterrupted {
 		trace.Stage("生成流中断，读取会话取回回答", "原因", err)
-		recovered := c.awaitTurn(ctx, decodeState, decoder, model, request.ThinkingLevel, pollProgress, request.researchPlan, guard.Emit)
+		recovered := c.awaitTurn(ctx, decodeState, decoder, model, request.ThinkingLevel, longBackground, pollProgress, request.researchPlan, guard.Emit)
+		go session.terminate()
 		var decodedErr *turnDecodedError
 		switch {
 		case recovered == nil || ctx.Err() != nil:

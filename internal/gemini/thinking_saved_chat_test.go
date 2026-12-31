@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"net/url"
-	"strconv"
 	"strings"
 	"testing"
 )
@@ -83,7 +82,7 @@ func sentGenerateInner(t *testing.T, stub *telemetryStubClient) []any {
 			continue
 		}
 		form, err := url.ParseQuery(string(recorded.Body))
-		if err != nil || form.Get("count") != strconv.Itoa(2) {
+		if err != nil || form.Get("ofs") != "0" || form.Get("req0___data__") == "" {
 			continue
 		}
 		var config any

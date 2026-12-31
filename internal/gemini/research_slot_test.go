@@ -50,7 +50,7 @@ func TestAwaitTurnAfterSlotYield(t *testing.T) {
 	ctx = WithSlotYieldController(ctx, func() (func(), bool) {
 		return func() {}, true
 	})
-	if err := client.awaitTurn(ctx, NewConversationState(), nil, Model{ID: "gemini-video"}, 0, nil, nil, func(Event) error { return nil }); err == nil {
+	if err := client.awaitTurn(ctx, NewConversationState(), nil, Model{ID: "gemini-video"}, 0, true, nil, nil, func(Event) error { return nil }); err == nil {
 		t.Fatal("expected context canceled error")
 	}
 	if _, ok := client.TryAcquireRequest(); !ok {
@@ -83,7 +83,7 @@ func TestAwaitTurnKeepsHeldSlot(t *testing.T) {
 		return func() { restored = true }, false
 	})
 	state := NewConversationStateFrom(ConversationSnapshot{CID: "c_1", RID: "r_1"})
-	if err := client.awaitTurn(ctx, state, nil, Model{ID: "gemini-video"}, 0, nil, nil, func(Event) error { return nil }); err != nil {
+	if err := client.awaitTurn(ctx, state, nil, Model{ID: "gemini-video"}, 0, true, nil, nil, func(Event) error { return nil }); err != nil {
 		t.Fatalf("awaitTurn failed: %v", err)
 	}
 	if !restored {
@@ -129,7 +129,7 @@ func TestAwaitTurnCancelDoesNotReacquireSlot(t *testing.T) {
 				releaseResearch()
 			}
 		}()
-		done <- client.awaitTurn(ctx, NewConversationStateFrom(ConversationSnapshot{CID: "c_1", RID: "r_1"}), nil, Model{ID: "gemini-deep-research"}, 0, nil, nil, func(Event) error { return nil })
+		done <- client.awaitTurn(ctx, NewConversationStateFrom(ConversationSnapshot{CID: "c_1", RID: "r_1"}), nil, Model{ID: "gemini-deep-research"}, 0, true, nil, nil, func(Event) error { return nil })
 	}()
 
 	<-yielded
