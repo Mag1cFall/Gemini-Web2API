@@ -525,8 +525,9 @@ func (c *Client) stream(ctx context.Context, request GenerateRequest, emit func(
 	}
 	request.Files = append([]FileData(nil), request.Files...)
 	if utf8.RuneCountInString(request.Prompt) > MaxPromptLength {
-		request.Files = append(request.Files, FileData{Data: []byte(request.Prompt), FileName: "message.txt", MimeType: "text/plain"})
-		request.Prompt = LongPromptInstruction
+		inlinePrompt, chunks := SplitLongPrompt(request.Prompt, "", len(request.Files), "message")
+		request.Files = append(request.Files, chunks...)
+		request.Prompt = inlinePrompt
 	}
 	if c.guest && len(request.Files) > 0 {
 		return ErrGuestAttachments

@@ -403,14 +403,26 @@ func renderTranscript(turns []transcriptTurn, suffix string) string {
 	return builder.String()
 }
 
-// transcriptPrompt 把转录与协议说明写成提示词；超过官网输入上限时转录写入 message.txt 附件，工具与输出格式的协议说明留在提示词正文
+// transcriptPrompt 把转录与协议说明写成提示词；超过官网输入上限时仅将较早的历史前缀按安全分片（每片 <= 240 KiB）写入附件，
+// 最新对话尾部与工具/输出协议说明留在内联提示词正文，避免官网截断超大单附件导致失忆与死循环
 func transcriptPrompt(turns []transcriptTurn, suffix string, files []gemini.FileData) (string, []gemini.FileData) {
 	prompt := renderTranscript(turns, suffix)
-	if strings.TrimSpace(suffix) == "" || utf8.RuneCountInString(prompt) <= gemini.MaxPromptLength {
+	if utf8.RuneCountInString(prompt) <= gemini.MaxPromptLength {
 		return prompt, files
 	}
 	body := renderTranscript(turns, "")
-	return gemini.LongPromptInstruction + suffix, append(files, gemini.FileData{Data: []byte(body), FileName: "message.txt", MimeType: "text/plain"})
+	tailSuffix := ""
+	const assistantMarker = "<|im_start|>assistant\n"
+	if trimmed := strings.TrimSpace(suffix); trimmed != "" {
+		if strings.HasSuffix(body, assistantMarker) {
+			body = strings.TrimSuffix(body, assistantMarker)
+			tailSuffix = fmt.Sprintf("<|im_start|>system\n%s\n<|im_end|>\n%s", trimmed, assistantMarker)
+		} else {
+			tailSuffix = suffix
+		}
+	}
+	inlinePrompt, chunks := gemini.SplitLongPrompt(body, tailSuffix, len(files), "history")
+	return inlinePrompt, append(files, chunks...)
 }
 
 // transcriptBlock 返回一轮对话在转录中的角色块
