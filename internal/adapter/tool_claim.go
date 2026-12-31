@@ -49,6 +49,14 @@ func toolRefusalOpening(text string) bool {
 	return utf8.RuneCountInString(text) <= toolRefusalMaxRunes && toolRefusalPredicate.MatchString(text)
 }
 
+// toolSuspiciousOpeningCue 匹配可能演化为工具额度声称或能力拒答的开头触发词；未命中时可在短前缀后提前放行流式首字
+var toolSuspiciousOpeningCue = regexp.MustCompile(`(?i)无法|不能|没法|没有办法|不具备|没有权限|无权|抱歉|对不起|很遗憾|额度|配额|上限|限额|次数|用尽|耗尽|剩余|\b(cannot|can't|can not|unable|no longer able|do not have|don't have|have no|sorry|apolog|unfortunately|limit|quota|budget|allowance|exhausted|used up|run out|ran out|maximum|max |reached|exceeded|no more|zero |0 remaining)\b|вичерпа|досягн|закінчи|використа|ліміт|кількіст|квот|исчерпа|достигн|законч|израсходова|лимит`)
+
+// suspiciousToolOpening 报告正文开头是否包含潜在的工具不可用或额度耗尽线索
+func suspiciousToolOpening(text string) bool {
+	return toolSuspiciousOpeningCue.MatchString(text)
+}
+
 // toolCorrection 返回重新生成时附在提示词末尾的纠正说明，列出本次请求的真实工具名
 func (b ToolBridge) toolCorrection() string {
 	names := make([]string, 0, len(b.Definitions))
