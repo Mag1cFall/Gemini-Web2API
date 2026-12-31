@@ -62,6 +62,12 @@ type channel struct {
 	responded bool
 }
 
+// maxChannelResumes 是 WebChannel 下行长轮询遭遇网络闪断时按 AID 自动续传的最大连续重连次数
+var maxChannelResumes = 3
+
+// channelResumeBaseDelay 是 WebChannel 断线续传的基础退避间隔（测试中可调短）
+var channelResumeBaseDelay = time.Second
+
 // streamRecord 是生成流中的一条记录：生成载荷、Bard 错误码、上游状态错误或本轮收尾
 type streamRecord struct {
 	payload  []any
@@ -284,28 +290,54 @@ func (ch *channel) terminate() {
 	resp.Body.Close()
 }
 
-// records 长轮询下行帧并依次交给 yield：生成载荷、错误与收尾；本轮在续接令牌帧、收尾帧或服务端关闭会话时结束
+// records 长轮询下行帧并依次交给 yield：生成载荷、错误与收尾；遇到可恢复网络闪断时按最后 AID 自动重连续传，避免中断后误杀会话
 func (ch *channel) records(ctx context.Context, trace *logging.Request, yield func(streamRecord) error) error {
+	resumes := 0
 	for {
 		ch.mu.Lock()
-		query := "gsessionid=" + channelEscape(ch.gsessionid) + "&VER=8&RID=rpc&SID=" + channelEscape(ch.sid) + "&AID=" + strconv.Itoa(ch.aid) + "&CI=0&TYPE=xmlhttp&zx=" + channelZX() + "&t=1"
+		aidBefore := ch.aid
+		query := "gsessionid=" + channelEscape(ch.gsessionid) + "&VER=8&RID=rpc&SID=" + channelEscape(ch.sid) + "&AID=" + strconv.Itoa(aidBefore) + "&CI=0&TYPE=xmlhttp&zx=" + channelZX() + "&t=1"
 		ch.mu.Unlock()
 		resp, err := ch.client.channelRequest(ctx, http.MethodGet, query, "", false)
-		if err != nil {
-			return err
-		}
-		if resp.StatusCode != http.StatusOK {
+		var done bool
+		if err == nil {
+			if resp.StatusCode != http.StatusOK {
+				resp.Body.Close()
+				return responseStatusError(resp, "接收回答")
+			}
+			if !ch.responded {
+				ch.responded = true
+				trace.UpstreamResponse(resp.StatusCode)
+			}
+			done, err = ch.readFrames(ctx, tracedReader{reader: resp.Body, trace: trace}, trace, yield)
 			resp.Body.Close()
-			return responseStatusError(resp, "接收回答")
 		}
-		if !ch.responded {
-			ch.responded = true
-			trace.UpstreamResponse(resp.StatusCode)
-		}
-		done, err := ch.readFrames(ctx, tracedReader{reader: resp.Body, trace: trace}, trace, yield)
-		resp.Body.Close()
-		if done || err != nil {
+		if done {
 			return err
+		}
+		if err == nil {
+			resumes = 0
+			continue
+		}
+		// 仅在上下文未取消且为可恢复网络闪断时按最后 AID 续传，已收到新帧时重置重试计数
+		ch.mu.Lock()
+		aidAfter := ch.aid
+		ch.mu.Unlock()
+		if aidAfter > aidBefore {
+			resumes = 0
+		}
+		if ctx.Err() != nil || !errors.Is(err, ErrTransport) || resumes >= maxChannelResumes {
+			return err
+		}
+		resumes++
+		delay := channelResumeBaseDelay << (resumes - 1)
+		trace.Stage("生成流断线重连", "次数", resumes, "AID", aidAfter, "等待", delay, "原因", err)
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
 		}
 	}
 }
@@ -326,6 +358,9 @@ func (ch *channel) readFrames(ctx context.Context, reader io.Reader, trace *logg
 			return false, transportProtocolError("接收回答", err)
 		}
 		for _, item := range items {
+			if len(item) < 2 {
+				continue
+			}
 			id, _ := strconv.Atoi(string(item[0]))
 			ch.mu.Lock()
 			ch.aid = max(ch.aid, id)
