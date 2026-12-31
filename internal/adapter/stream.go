@@ -74,8 +74,14 @@ type outputMismatchError struct {
 // correctableKey 是请求上下文中报告本次回答能否作废并带纠正说明重新生成的函数
 type correctableKey struct{}
 
-// toolOpeningHoldBytes 是带工具的回答开头扣住正文的字节数，期间没有出现声称或拒答的谓语才开始实时输出
+// toolOpeningHoldBytes 是带工具的回答开头出现可疑拒答/额度线索时最多扣住正文的字节数
 const toolOpeningHoldBytes = 600
+
+// toolOpeningFastReleaseBytes 是带工具的回答开头未出现任何拒答或额度线索时的快速放行字节阈值，降低首字延迟
+const toolOpeningFastReleaseBytes = 96
+
+// toolOpeningClauseReleaseBytes 是带工具的回答首句已出现句末标点或换行且无拒答线索时的提前放行字节阈值
+const toolOpeningClauseReleaseBytes = 48
 
 func (e *outputMismatchError) Error() string { return e.err.Error() }
 func (e *outputMismatchError) Unwrap() error { return e.err }
@@ -110,7 +116,8 @@ type streamProjection struct {
 
 func newStreamProjection(bridge ToolBridge, includeThought bool) *streamProjection {
 	disallowHostedTools := bridge.disallowsHostedTools()
-	holdAll := len(bridge.JSONSchema) > 0 || len(bridge.Enum) > 0 || bridge.WebSearch || bridge.RequireImageGeneration || bridge.RequireCodeExecution || bridge.RequireHostedTool || disallowHostedTools || fakeStream.Load()
+	// 仅在强制要求搜索（RequireWebSearch）时整包缓冲正文；客户端仅声明可选 web_search（如 Codex 默认挂载）时放行实时正文流，待上游真正推送 EventCitations 再按需收口
+	holdAll := len(bridge.JSONSchema) > 0 || len(bridge.Enum) > 0 || bridge.RequireWebSearch || bridge.RequireImageGeneration || bridge.RequireCodeExecution || bridge.RequireHostedTool || disallowHostedTools || fakeStream.Load()
 	return &streamProjection{
 		bridge:         bridge,
 		bufferText:     len(bridge.Definitions) > 0 || holdAll,
@@ -142,7 +149,7 @@ func (p *streamProjection) project(event gemini.Event, emit func(gemini.Event) e
 	if event.Candidate != 0 {
 		return nil
 	}
-	if event.Kind == gemini.EventCode || event.Kind == gemini.EventMedia || event.Kind == gemini.EventMCPTool {
+	if event.Kind == gemini.EventCode || event.Kind == gemini.EventMedia || event.Kind == gemini.EventMCPTool || (event.Kind == gemini.EventCitations && p.bridge.WebSearch) {
 		p.bufferText = true
 		p.gateCalls = false
 		return nil
@@ -162,7 +169,7 @@ func (p *streamProjection) project(event gemini.Event, emit func(gemini.Event) e
 	if event.Kind == gemini.EventText && p.gateCalls {
 		safe, held, call := splitCallGate(p.sentText.String(), p.heldText+event.Delta)
 		p.gateCalls = !call
-		if opening := safe + held; p.holdOpening && !call && (p.quotaClaim || len(opening) < toolOpeningHoldBytes || p.excuseOpening(opening)) {
+		if opening := safe + held; p.holdOpening && !call && p.shouldHoldOpening(opening) {
 			p.heldText = opening
 			return nil
 		}
@@ -190,6 +197,30 @@ func (p *streamProjection) project(event gemini.Event, emit func(gemini.Event) e
 		return nil
 	}
 	return p.send(event, emit)
+}
+
+// shouldHoldOpening 判断带工具请求的正文开头是否仍需暂扣：命中额度/拒答谓语时持续暂扣；出现可疑触发词时扣满 toolOpeningHoldBytes；正常作答在首个短分句或达到快速放行字节数后立即放行
+func (p *streamProjection) shouldHoldOpening(opening string) bool {
+	if p.quotaClaim || p.excuseOpening(opening) {
+		return true
+	}
+	if len(opening) >= toolOpeningHoldBytes {
+		return false
+	}
+	if suspiciousToolOpening(opening) {
+		return true
+	}
+	if len(opening) >= toolOpeningFastReleaseBytes {
+		return false
+	}
+	return len(opening) < toolOpeningClauseReleaseBytes || !hasClauseBoundary(opening)
+}
+
+func hasClauseBoundary(text string) bool {
+	return strings.ContainsAny(text, "\n。！？；") ||
+		strings.Contains(text, ". ") ||
+		strings.Contains(text, "! ") ||
+		strings.Contains(text, "? ")
 }
 
 // excuseOpening 报告扣住的正文开头是否出现额度声称或不超过 toolRefusalMaxRunes 个字符的拒答谓语，出现额度声称时记入 quotaClaim
